@@ -294,17 +294,23 @@ python3 -m unittest discover -s .github/tests -v
   `CONFIG_MFD_RK8XX_I2C`，缺少 `CONFIG_MFD_RK8XX_SPI` 时稳压器全部缺失，eMMC 和 SD 卡
   控制器无法初始化，内核停在 `Waiting for root device`。核对方法：从镜像的内核里取出
   最终生效的配置（`IKCFG_ST` 之后是 gzip 压缩的配置），对照设备树中已启用的设备逐项检查。
+- **板级片段里写 `=y` 不等于最终生效。** 基础配置里为 `=m` 的符号会限制依赖它的符号。
+  Rock 5B 的 `CONFIG_TYPEC_TCPM`、`CONFIG_TYPEC_FUSB302`、`CONFIG_PHY_ROCKCHIP_USBDP` 因为
+  基础配置里 `CONFIG_TYPEC=m` 而全部变成模块，要连同 `CONFIG_TYPEC=y` 一起写。改板级
+  配置后先看 `rock5b-kernel-verify` 的「Check critical config symbols」步骤，再触发完整构建。
 
 ## 当前状态（2026-12-06）
 
-- 最新提交 `389f92a`：开启 RK806 电源管理芯片的 SPI 驱动（修复无法启动），并开启 HDMI
-  输出和 USB-C 接口的驱动。内核补丁仍为上游 ysp 的 109 个补丁，自 `c23a0df` 起未再改动。
+- 最新提交开启 RK806 电源管理芯片的 SPI 驱动（修复无法启动），并开启 HDMI 输出和 USB-C
+  接口的驱动。`389f92a` 之后，`cc02b21` 的 `rock5b-kernel-verify` 失败：USB-C 的三个符号
+  在最终配置里是 `=m`，随后补上 `CONFIG_TYPEC=y`。内核补丁仍为上游 ysp 的 109 个补丁，
+  自 `c23a0df` 起未再改动。
 - 实机串口日志（2026-12-06，镜像 `haos_rock5b-18.5.dev476273582910001`）显示：DDR 初始化、
   SPL、ATF、U-Boot 和内核启动都正常，内核停在 `Waiting for root device`，原因是上面说的
   驱动缺失。
 - `rock5b-image-build`（`full` 阶段）上一次在 `c8db685` 上通过，运行编号为 `47627358291`。
   该运行产出的镜像不能启动。
-- 包含启动修复的镜像要等 `389f92a` 的构建完成并发布后才会在 `rock5b-dev` 上。
+- 包含启动修复的镜像要等最新提交的构建完成并发布后才会在 `rock5b-dev` 上。
 
 未完成的事项：
 
