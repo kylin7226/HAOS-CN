@@ -127,23 +127,43 @@ class StableBuildTests(unittest.TestCase):
         script = workflow_script("rock5b-image-build.yml", "Select build channel")
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
-            env = dict(os.environ, GITHUB_OUTPUT=str(output), CHANNEL="stable", STAGE="config",
-                       UPSTREAM_REF="", PUSH_MESSAGE="")
+            env = dict(os.environ, GITHUB_OUTPUT=str(output), INPUT_CHANNEL="stable",
+                       INPUT_STAGE="config", UPSTREAM_REF="", EVENT_NAME="workflow_call",
+                       HEAD_MESSAGE="", COMMITS="null")
             result = run("bash", "-c", script, env=env, cwd=ROOT)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("stage=full\n", output.read_text())
             self.assertNotIn("build=true", output.read_text())
             self.assertIn("overlay_sha=", output.read_text())
             output.write_text("")
-            env["CHANNEL"] = "dev"
+            env["INPUT_CHANNEL"] = "dev"
             result = run("bash", "-c", script, env=env, cwd=ROOT)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("upstream_ref=18.5\n", output.read_text())
             self.assertIn("build=true\n", output.read_text())
             for channel, stage, ref in (("invalid", "full", "18.5"), ("dev", "invalid", "18.5"),
                                          ("dev", "full", "18.5\nchannel=stable")):
-                env.update(CHANNEL=channel, STAGE=stage, UPSTREAM_REF=ref)
+                env.update(INPUT_CHANNEL=channel, INPUT_STAGE=stage, UPSTREAM_REF=ref)
                 self.assertNotEqual(run("bash", "-c", script, env=env, cwd=ROOT).returncode, 0)
+
+    def test_push_markers_are_read_from_every_commit_of_the_push(self):
+        script = workflow_script("rock5b-image-build.yml", "Select build channel")
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            for messages, channel, stage in (
+                    (["fix [stage:full]", "docs"], "dev", "full"),
+                    (["[stage:kernel]", "[stage:fullish]", "[stage:packages]"], "dev", "kernel"),
+                    (["a", "b"], "dev", "config"),
+                    (["it's \"q\" $(id) [release:stable]"], "stable", "full")):
+                with self.subTest(messages=messages):
+                    output.write_text("")
+                    env = dict(os.environ, GITHUB_OUTPUT=str(output), INPUT_CHANNEL="",
+                               INPUT_STAGE="", UPSTREAM_REF="", EVENT_NAME="push",
+                               HEAD_MESSAGE=messages[-1],
+                               COMMITS=json.dumps([{"message": m} for m in messages]))
+                    result = run("bash", "-c", script, env=env, cwd=ROOT)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"channel={channel}\nstage={stage}\n", output.read_text())
 
     def test_push_can_pin_one_official_version_without_pinning_the_schedule(self):
         script = workflow_script("rock5b-image-build.yml", "Select build channel")
@@ -156,8 +176,10 @@ class StableBuildTests(unittest.TestCase):
                     ("", "", "")):
                 with self.subTest(message=message, requested=requested):
                     output.write_text("")
-                    env = dict(os.environ, GITHUB_OUTPUT=str(output), CHANNEL="stable",
-                               STAGE="full", UPSTREAM_REF=requested, PUSH_MESSAGE=message)
+                    env = dict(os.environ, GITHUB_OUTPUT=str(output), INPUT_CHANNEL="stable",
+                               INPUT_STAGE="full", UPSTREAM_REF=requested, EVENT_NAME="push",
+                               HEAD_MESSAGE=message,
+                               COMMITS=json.dumps([{"message": message}]))
                     result = run("bash", "-c", script, env=env, cwd=ROOT)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn(f"upstream_ref={expected}\n", output.read_text())

@@ -83,16 +83,35 @@ jobs:
       - name: Select build channel
         id: selection
         env:
-          CHANNEL: ${{ inputs.channel || (contains(github.event.head_commit.message, '[release:stable]') && 'stable' || 'dev') }}
-          STAGE: ${{ inputs.stage || (contains(github.event.head_commit.message, '[stage:packages]') && 'packages' || contains(github.event.head_commit.message, '[stage:kernel]') && 'kernel' || contains(github.event.head_commit.message, '[stage:full]') && 'full' || contains(github.event.head_commit.message, '[full]') && 'full' || 'config') }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_STAGE: ${{ inputs.stage }}
           UPSTREAM_REF: ${{ inputs.upstream_ref }}
-          PUSH_MESSAGE: ${{ github.event_name == 'push' && github.event.head_commit.message || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+          COMMITS: ${{ toJSON(github.event.commits) }}
         run: |
           set -euo pipefail
+          # A push carries every commit of the push in github.event.commits, so a stage
+          # marker is honoured even when the head commit is an unrelated follow-up.
+          messages="${HEAD_MESSAGE:-}"
+          if [ "${EVENT_NAME}" = push ] && [ "${COMMITS}" != null ]; then
+            messages="$(jq -j '.[]?.message // "", "\n"' <<<"${COMMITS}")${messages}"
+          fi
+          CHANNEL="${INPUT_CHANNEL:-$(grep -qF '[release:stable]' <<<"${messages}" && echo stable || echo dev)}"
+          STAGE="${INPUT_STAGE}"
+          if [ -z "${STAGE}" ]; then
+            STAGE=config
+            for s in packages kernel full; do
+              if grep -qF -- "[stage:${s}]" <<<"${messages}" \
+                 || { [ "${s}" = full ] && grep -qF '[full]' <<<"${messages}"; }; then
+                STAGE="${s}"
+              fi
+            done
+          fi
           case "${CHANNEL}" in
             stable)
               STAGE=full
-              if [ -z "${UPSTREAM_REF}" ] && [[ "${PUSH_MESSAGE}" =~ \[upstream:([0-9]+\.[0-9]+(\.[0-9]+)?)\] ]]; then
+              if [ -z "${UPSTREAM_REF}" ] && [[ "${messages}" =~ \[upstream:([0-9]+\.[0-9]+(\.[0-9]+)?)\] ]]; then
                 UPSTREAM_REF="${BASH_REMATCH[1]}"
               fi
               ;;
