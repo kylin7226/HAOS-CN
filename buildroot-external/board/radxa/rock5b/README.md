@@ -14,7 +14,7 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 | 文件 | 作用 |
 |------|------|
 | `meta` | 板级元数据：`BOARD_ID=rock5b`、引导方式 `uboot`、内核文件 `Image`、混合分区表（hybrid）、boot 分区 16M、SPL 区域 16M、Supervisor 架构 `aarch64`（机型 `qemuarm-64`） |
-| `kernel.config` | 内核配置片段，与官方基础配置合并。包含存储、网络、IOMMU、MPP/RGA、Panthor、风扇、NPU 依赖等选项 |
+| `kernel.config` | 内核配置片段，与官方基础配置合并。包含存储、网络、电源管理芯片（SPI 接口）、HDMI、USB-C、IOMMU、MPP/RGA、Panthor、风扇、NPU 依赖等选项 |
 | `patches/linux/` | 内核补丁系列 `rk3588-fwport-0001..0109`，说明见 [patches/linux/README](patches/linux/README) |
 | `uboot.config` | U-Boot 配置片段：LED、NVMe/PCIe/SCSI 支持、Realtek/Gigadevice PHY |
 | `uboot-boot.ush` | 生成 `boot.scr` 的脚本：A/B 槽位选择与启动计数、读取 `haos-config.txt` 与 `cmdline.txt`、加载 `rk3588-rock-5b.dtb` 和设备树覆盖、`booti` 启动内核 |
@@ -257,8 +257,15 @@ python3 -m unittest discover -s .github/tests -v
 
 ### 已知限制
 
-- `rock5b-dev` 中 2026-12-06 之前构建的镜像开启了 EROFS 去重，按上面的原因存在个别
-  文件无法读取的可能。没有关闭去重的镜像完成构建之前，这一项无法确认。
+- 在提交 `389f92a` 之前构建的镜像不能启动，包括 `rock5b-dev` 上的
+  `haos_rock5b-18.5.dev476273582910001`。原因是内核配置缺少电源管理芯片 RK806 的 SPI 接口
+  驱动，eMMC 和 SD 卡控制器拿不到供电控制，内核启动后停在 `Waiting for root device`。
+  实机串口日志已确认 DDR 初始化、SPL、U-Boot 和内核启动本身都正常。`389f92a` 加入的修复
+  还没有在实机上验证。
+- 在提交 `c8db685`（2026-12-06）之前构建的镜像都开启了 EROFS 去重，包括 `rock5b-dev` 上
+  早于 `haos_rock5b-18.5.dev476273582910001` 的镜像，以及 `rock5b-stable` 和
+  `rock5b-18.5` 中的现有镜像。按上面的原因，这些镜像可能有个别文件无法读取，这一点没有
+  在旧镜像上确认过，不建议再使用。从 `haos_rock5b-18.5.dev476273582910001` 起已关闭去重。
 - 内核补丁系列面向 Linux 6.18.x；官方升级到其他内核大版本后需要重新移植。
 - 内核补丁系列在 `MPP_CMD_SET_REG_ADDR_OFFSET` 请求被拒绝时不向上返回错误，
   而是记录日志后继续执行，此时任务不含被拒绝的寄存器偏移。

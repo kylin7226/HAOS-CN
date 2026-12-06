@@ -289,20 +289,26 @@ python3 -m unittest discover -s .github/tests -v
 - **启用 Panthor 时必须同时启用 Mali CSF 固件。** 只打开 `CONFIG_DRM_PANTHOR` 时驱动会被
   编译进去，但 GPU 因为缺少固件无法初始化。`rock5b_defconfig` 中的
   `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF` 负责安装这份固件，不要去掉。
+- **官方基础内核配置面向 RK3566 板，RK3588 新增设备的驱动要逐项确认。** 确认时不能只看
+  总开关，还要看接口驱动。Rock 5B 的电源管理芯片 RK806 挂在 SPI 上，基础配置只开了
+  `CONFIG_MFD_RK8XX_I2C`，缺少 `CONFIG_MFD_RK8XX_SPI` 时稳压器全部缺失，eMMC 和 SD 卡
+  控制器无法初始化，内核停在 `Waiting for root device`。核对方法：从镜像的内核里取出
+  最终生效的配置（`IKCFG_ST` 之后是 gzip 压缩的配置），对照设备树中已启用的设备逐项检查。
 
 ## 当前状态（2026-12-06）
 
-- 最新提交 `c23a0df`：内核补丁已整体迁移到上游 ysp 的 109 个补丁。
-- `rock5b-kernel-verify` 和 `rock5b-image-build`（`full` 阶段）均已通过。
-- `rock5b-dev` 上的最新镜像是 `haos_rock5b-18.5.dev476003854520001`。
+- 最新提交 `389f92a`：开启 RK806 电源管理芯片的 SPI 驱动（修复无法启动），并开启 HDMI
+  输出和 USB-C 接口的驱动。内核补丁仍为上游 ysp 的 109 个补丁，自 `c23a0df` 起未再改动。
+- 实机串口日志（2026-12-06，镜像 `haos_rock5b-18.5.dev476273582910001`）显示：DDR 初始化、
+  SPL、ATF、U-Boot 和内核启动都正常，内核停在 `Waiting for root device`，原因是上面说的
+  驱动缺失。
+- `rock5b-image-build`（`full` 阶段）上一次在 `c8db685` 上通过，运行编号为 `47627358291`。
+  该运行产出的镜像不能启动。
+- 包含启动修复的镜像要等 `389f92a` 的构建完成并发布后才会在 `rock5b-dev` 上。
 
 未完成的事项：
 
-- `rock5b_defconfig` 在 2026-12-06 按官方做法做了调整（关闭 EROFS 去重、加入 `USBIP` 和
-  `SYSTEMD_LOCALED` 等，见「构建配置上的变更」），这次调整还没有经过镜像构建验证，
-  `rock5b-dev` 上的现有镜像仍是调整前的配置。改动提交后需要带 `[stage:full]` 标记
-  重新构建完整镜像。
-- 实机验证尚未进行，包括启动、网络、GPU、风扇、编解码、NPU 和在线升级。
+- 启动修复还没有在实机上验证。网络、GPU、风扇、编解码、NPU 和在线升级也都未验证。
 - 板级 README 还没有给出各项功能在实机上的验证命令。补充时按功能分组，使用只读命令，
   并说明每种输出分别意味着什么。
 - `rock5b-dev` 上 2026-11-14、2026-11-15 的镜像由临时密钥签名，不应再使用，是否删除
