@@ -1,0 +1,323 @@
+# 给 AI 工具的接手说明
+
+本文件面向接手本仓库的 AI 编码工具（以及不熟悉本项目的新贡献者），说明项目是什么、
+必须遵守的规则、改完如何验证，以及已经踩过的坑。技术细节不在这里展开，见
+[Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
+
+- 本文件最后核对：2026-12-06，对应提交 `c23a0df`。
+- 本文件与代码不一致时，以代码和 CI 为准，并顺手修正本文件。
+
+## 先读什么
+
+1. [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)：板级文件、软件栈、
+   构建、发布、维护流程、验证状态。
+2. [内核补丁说明](buildroot-external/board/radxa/rock5b/patches/linux/README)：补丁系列的
+   来源、更新方法、配置取舍。
+3. `.github/workflows/rock5b-kernel-verify.yml` 和 `rock5b-image-build.yml`：实际构建逻辑，
+   两者的头部注释解释了设计原因。
+
+## 项目是什么
+
+本仓库是 HAOS-CN（Home Assistant OS 极速版）的 fork，目标是把 Home Assistant OS 移植到
+Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operating-system 的对应标签，
+再把本仓库的 `buildroot-external/` 覆盖上去，所以本仓库里只有叠加层，没有 Buildroot、
+`scripts/`、`ota/` 等官方文件。
+
+## 分支的修改目标
+
+总目标：让 Rock 5B 能运行 HAOS-CN，并且这份移植能以较低的成本长期维护，包括自动跟进
+官方版本、出问题可以回滚、文档齐全到其他人或 AI 工具可以直接接手。
+
+`rock5b-port` 分支为此要做的事情，以及目前的进度：
+
+| 目标 | 具体要求 | 进度（2026-12-06） |
+|------|----------|--------------------|
+| 板级移植可用 | 内核、U-Boot、分区布局、启动脚本和构建配置齐全，能生成完整镜像 | CI 构建通过，实机未验证 |
+| 硬件能力可用 | 视频编解码（MPP）、2D 加速（RGA）、GPU、风扇温控、NPU 都能工作 | CI 构建通过，实机未验证 |
+| 使用主线内核 | 不使用 Rockchip 的 BSP 内核，厂商驱动以补丁方式前向移植到主线 | 已采用 Linux 6.18.58 |
+| CI 可以在 fork 上独立运行 | 不依赖私有脚本仓库；只有完整镜像的签名需要密钥 | 已实现 |
+| 发布的镜像可以回滚 | 每个镜像都有签名、在线升级包和校验值；保留按日期命名的历史版本 | 已实现 |
+| 自动跟进官方版本 | 官方发布新的正式版后，自动构建对应的 stable 镜像 | 已实现，尚未经历一次官方新版本 |
+| 修改范围受控 | 只新增 Rock 5B 相关内容，不改上游已有的板级目录 | 只改动了两个上游工作流和 `.gitignore` |
+| 文档齐全 | clone 之后可以快速修订和使用，AI 工具可以接手 | 本轮已补齐，实机验证命令待补 |
+| 实机验证通过 | 启动、网络、各项硬件功能和在线升级在板子上确认可用 | 未开始 |
+
+判断一项改动是否符合这些目标时，可以用下面几条衡量：
+
+- **内核侧的硬件能力不能为了省事而删减。** 视频编解码、RGA、GPU、风扇和 NPU 的内核
+  驱动是必须保留的。用户态的 `rockchip-mpp`、`librga`、`ffmpeg-rockchip` 是可选的，
+  因为容器可以自带这些库；它们目前都随镜像安装。
+- **优先使用主线上已有的内容。** 主线内核或官方 HAOS 已经提供的功能（例如风扇的
+  设备树节点、NPU 的设备树节点），直接使用，不再自己写补丁。
+- **改动放在规定的位置。** 板级文件放在 `buildroot-external/board/radxa/rock5b/`，
+  构建配置放在 `buildroot-external/configs/rock5b_defconfig`，软件包放在
+  `buildroot-external/package/<名称>/`，CI 放在 `.github/`。上游 HAOS-CN 的机型适配
+  提交规范也是这样要求的。
+- **每次发布的镜像都要能追溯到来源。** 镜像对应的确切提交、上游版本和签名证书要
+  记录在 `build-info.txt` 中。
+
+## 内核上的变更
+
+对照基准是官方 home-assistant/operating-system 的 18.5 版本。本分支**没有修改内核
+源码，也没有更换内核版本**，内核上的变更只有下面三类。
+
+1. **新增板级内核补丁。** `buildroot-external/board/radxa/rock5b/patches/linux/` 下的
+   109 个补丁 `rk3588-fwport-0001..0109`，来自上游 ysp 仓库，原样引入，没有逐个修改
+   补丁原文。它们提供 RK3588 的视频编解码、图像增强、AV1 解码、RGA 驱动、IOMMU 支持，
+   以及这些驱动需要的设备树节点。官方的三个全局内核补丁（ipv6、vlan、btusb）保持原样，
+   先于板级补丁应用。
+2. **追加内核配置片段。** 在官方基础配置和官方配置片段之后，追加板级的
+   `kernel.config`，按功能分为以下几组：
+
+   | 分组 | 主要选项 |
+   |------|----------|
+   | 视频编解码（MPP） | `ROCKCHIP_MPP_SERVICE`、`ROCKCHIP_MPP_PROC_FS`、`ROCKCHIP_MPP_RKVENC2`、`ROCKCHIP_MPP_RKVDEC2`、`ROCKCHIP_MPP_IEP2`、`ROCKCHIP_MPP_AV1DEC` |
+   | 2D 加速 | `ROCKCHIP_MULTI_RGA`、`ROCKCHIP_RGA_ASYNC`、`ROCKCHIP_RGA_DEBUG_FS` |
+   | GPU | `DRM_PANTHOR`；关闭主线的 Rocket NPU 驱动 `DRM_ACCEL_ROCKET` |
+   | IOMMU 与内存共享 | `IOMMU_SUPPORT`、`IOMMU_API`、`IOMMU_DMA`、`ROCKCHIP_IOMMU`、`DMA_SHARED_BUFFER`、`DMA_CMA`（256 MB）、`DMABUF_HEAPS_SYSTEM`、`DMABUF_HEAPS_CMA` |
+   | 风扇与温控 | `PWM`、`PWM_ROCKCHIP`、`SENSORS_PWM_FAN`、`THERMAL`、`CPU_THERMAL`、`THERMAL_GOV_STEP_WISE`、`ROCKCHIP_THERMAL`、`ARM_SCMI_PROTOCOL`；CPU 频率策略设为 `performance` |
+   | NPU 的依赖 | `MODULES`、`MODULE_UNLOAD`、`PM_DEVFREQ`、`DEVFREQ_GOV_SIMPLE_ONDEMAND`、`DEVFREQ_GOV_PERFORMANCE` |
+   | 存储 | `MMC_SDHCI_OF_DWCMSHC`（eMMC/SD）、`PCI`、`PCIE_ROCKCHIP_DW_HOST`、`PHY_ROCKCHIP_SNPS_PCIE3`、`NVME_CORE`、`BLK_DEV_NVME` |
+   | 网络 | `R8169`（2.5GbE 网卡） |
+   | 显示 | `DRM`、`DRM_ROCKCHIP`、`DRM_GEM_DMA_HELPER`、`MEDIA_SUPPORT`、`VIDEO_DEV` |
+   | 时钟、电源、输入 | `COMMON_CLK_ROCKCHIP`、`ROCKCHIP_IODOMAIN`、`REGULATOR_FAN53555`、`KEYBOARD_GPIO`、`KEYBOARD_GPIO_POLLED` |
+
+   其中一部分选项在官方基础配置里本来就已启用，片段是把它们显式写出来。CI 会检查
+   MPP、RGA、Panthor、风扇、IOMMU 等关键选项在最终配置中是否生效，其余选项未生效时
+   只给出警告。
+3. **更换设备树和引导固件。** 使用主线自带的 `rk3588-rock-5b` 设备树，没有单独的板级
+   设备树补丁；U-Boot 使用主线的 `rock5b-rk3588` 配置，ATF 和 DDR 初始化固件换成
+   RK3588 的版本（`rk3588_bl31_v1.40.elf`、`rk3588_ddr_lp4_2112MHz_lp5_2736MHz_v1.12.bin`）。
+   U-Boot 没有补丁。
+
+另有两项不属于内核源码，但和内核直接相关：
+
+- **NPU 驱动是树外模块。** `rknpu.ko` 不在内核源码树里，由软件包 `rknpu` 在内核编译
+  完成后针对镜像使用的内核单独编译。
+- **GPU 固件。** 在 `rock5b_defconfig` 中启用了 `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF`，
+  把 Mali CSF 固件装进系统。缺少它时 Panthor 驱动无法初始化 GPU。
+
+## 构建配置上的变更
+
+`buildroot-external/configs/rock5b_defconfig` 以官方的 `green_defconfig` 为模板，差异
+分为两部分。
+
+与 Rock 5B 直接相关的改动：
+
+- 补丁目录、内核配置片段、设备树名、镜像钩子、启动脚本、U-Boot 配置片段，都改为指向
+  本板级的文件。
+- Supervisor 机型设为 `qemuarm-64`，os-agent 的板名设为 `rock5b`。
+- 新增软件包：`ROCKCHIP_MPP`、`LIBRGA`、`RKNPU`、`FFMPEG_ROCKCHIP`、
+  `LINUX_FIRMWARE_ARM_MALI_CSF`。
+
+与 Rock 5B 没有直接关系、仍然保留的差异：
+
+- 本配置缺少 18.5 版 `green_defconfig` 中的 `LINUX_FIRMWARE_MEDIATEK_MT7920`、
+  `LINUX_FIRMWARE_MEDIATEK_MT7920_BT`、`LINUX_FIRMWARE_MEDIATEK_MT7925_BT` 三项固件。
+  18.5 的内核配置里没有 MT7920、MT7925 的驱动，补上固件也不能让对应网卡工作，
+  所以暂不跟随，等上游内核启用驱动后再加。
+- 本配置没有 `BR2_TARGET_LOCALTIME=""` 这一行。无论有没有这一行，构建脚本最后都会把
+  `/etc/localtime` 重新指向 `/mnt/overlay/etc/localtime`，结果相同。
+
+以下几项曾经与官方不同，已经按官方做法处理（2026-12-06）：
+
+- 删除了 `TARGET_ROOTFS_EROFS_DEDUPE`。官方从 18.4 起在所有机型上关闭它，原因是
+  `mkfs.erofs` 的去重功能在多种压缩算法混用时可能生成无法解压的数据块
+  （上游提交 `6db15344`，erofs/erofs-utils#57）。
+- 删除了 `BRCM_PATCHRAM_PLUS`。官方所有机型都没有这一项，本分支里也没有任何地方
+  使用这个工具。
+- 加入了 `USBIP`（官方从 18.0 起在所有机型上启用）和 `SYSTEMD_LOCALED`
+  （官方所有机型都有）。
+- 删除了不生效的 `SYSTEMD_VCONSOLE_DEFAULT_KEYMAP=""`，它依赖的 `SYSTEMD_VCONSOLE`
+  并没有启用。
+
+## 软件包上的变更
+
+本分支在 `buildroot-external/package/` 下新增了 5 个软件包，并在
+`buildroot-external/Config.in` 中登记。所有下载内容都有以包名命名的 `.hash` 校验文件。
+
+| 软件包 | 来源和固定版本 | 构建方式 | 说明 |
+|--------|----------------|----------|------|
+| `rockchip-mpp` | rockchip-linux/mpp，标签 `1.1.0` | 从源码编译（CMake），依赖 `libdrm` | 视频编解码的用户态库。其自报的版本号是 1.3.10 |
+| `librga` | airockchip/librga，提交 `2b32edcb`（版本 1.10.6） | 直接安装上游的预编译库和头文件，并自行生成 `librga.pc` | 2D 加速的用户态库。该版本没有发布标签，所以固定到提交 |
+| `ffmpeg-rockchip` | nyanmisaka/ffmpeg-rockchip，提交 `b187bf52` | 从源码编译，启用 `rkmpp`、`rkrga`、`libdrm` | 支持硬件编解码的 FFmpeg。与 Buildroot 自带的 `ffmpeg` 软件包互斥 |
+| `rknpu` | lurenJBD/rk3588-rknn-core，提交 `a6bcdb12` | 作为树外内核模块，针对镜像内核编译 | NPU 内核驱动，提供 `/dev/rknpu` |
+| `librknnrt` | airockchip/rknn-toolkit2，标签 `v2.3.2` | 只下载运行库、头文件和许可证共 5 个文件，直接安装 | NPU 用户态运行库。**可选，默认未启用**，由应用容器自带 |
+
+依赖关系：`ffmpeg-rockchip` 会自动选用 `rockchip-mpp` 和 `librga`。
+
+## 对上游已有文件的修改
+
+本分支修改的上游文件只有三个：
+
+| 文件 | 改动内容 |
+|------|----------|
+| `.github/workflows/Builder.yml` | 构建目标列表加入 `rock5b`；上游版本固定为 `18.5`；签名材料的检查改为调用 `prepare-rauc-signing.sh`（因此需要私钥）；构建前把 5 个新软件包登记到 `Config.in`；测试任务改为只在构建目标包含 `ova` 时运行 |
+| `.github/workflows/rootfs-analysis.yml` | 上游版本固定为正式发布标签；只允许分析 `generic_x86_64`（Rock 5B 没有可对照的官方镜像）；文件比较改为按内容哈希 |
+| `.gitignore` | 增加 `__pycache__/` |
+
+Rock 5B 的镜像实际由 `rock5b-image-build.yml` 构建，不经过 `Builder.yml`。
+
+## 分支与远程
+
+| 名称 | 内容 | 用途 |
+|------|------|------|
+| 分支 `rock5b-port` | Rock 5B 移植的全部代码和文档 | **日常开发在这里** |
+| 分支 `dev` | 上游 HAOS-CN 的内容，加上 `rock5b-stable-release.yml` | 仓库默认分支，只为了让定时任务能运行 |
+| 远程 `fork` | `git@github.com:kylin7226/HAOS-CN.git`（SSH） | 可写，**推送到这里** |
+| 远程 `origin` | `https://github.com/ha-china/HAOS-CN.git` | 上游，只读，不要推送 |
+
+说明：
+
+- GitHub 的定时任务只在默认分支上运行，所以 `rock5b-stable-release.yml` 在 `dev` 和
+  `rock5b-port` 上各有一份，两份内容相同。修改它时两个分支都要改。
+- `dev` 分支不包含 Rock 5B 的板级代码，不要在那里改移植相关的内容。
+
+## 必须遵守的规则
+
+1. **提交和推送需要用户明确授权。** 未授权时只修改工作区，并在汇报中说明。用户同意提交后，
+   提交和推送到 `fork` 在同一步完成，不要只提交再询问是否推送。
+2. **只推送到 `fork`**，不推送到 `origin`，不强制推送，不删除 Release 或分支，
+   除非用户明确要求。
+3. **RAUC 签名私钥不能重新生成，不能提交到仓库，不能输出到聊天或日志。** 证书和私钥
+   存放在仓库之外，CI 通过仓库 Secret `RAUC_CERTIFICATE`、`RAUC_PRIVATE_KEY` 获取。
+   换密钥会让已安装的设备无法在线升级。
+4. **不修改上游 ysp 仓库。** `yisding/rock-5b-ysp` 只是补丁系列的参考来源，只读取。
+5. **本地环境不使用 sudo，也不假设有 `gh` 命令或 GitHub 令牌。** 需要这些权限的步骤
+   交给用户，或改用不需要权限的方式。
+6. **操作被权限策略拦截时，不要换方式重试同一操作**，向用户说明原因。
+7. **没有在实机上验证过的内容，在文档和汇报中必须写明。** 目前整个移植都未经实机验证。
+8. **只做被要求的改动。** 不顺手重构，不修改与任务无关的板级目录（`panther`、`sonoff`、
+   `orangepi` 等属于上游 HAOS-CN）。
+
+## 工作方式
+
+以下是仓库维护者与 AI 工具协作时的习惯，接手后照此执行。
+
+- **先设计，再动手。** 较大的改动先给出设计方案和步骤清单，用户确认后再实现。改动完成后
+  做一次全面自检（对照目标清单、检查关联文件和文档），再汇报。
+- **用中文沟通。**
+- **关键的技术选型由用户决定**，例如内核路线、引导方式、驱动方案。AI 工具给出候选方案、
+  版本号和取舍，不要自行替用户选定。
+- **事实以实测为准。** 硬件、内核或运行环境的行为不确定时，先给用户一组可以直接粘贴执行的
+  只读命令，由用户在 Rock 5B 实机上运行并贴回输出，再根据结果决定方案。用户具备在板子上
+  采集和解读内核与设备树信息的能力。不要凭源码或设备树推断板子上的实际行为，也不要在
+  确认环境之前先写代码。
+- **结论要有依据。** 涉及版本、发布状态和构建产物时，给出 tag 或 commit 级别的依据，并说明
+  如何复核。推送或打标签成功不代表构建或发布完成，要核对实际结果。
+- **按用户给定的范围执行。** 用户给出编号清单时逐条照做，标明「先不做」的不做。
+- **不在一个难点上反复纠结。** 寻找依赖或资源第二次失败时，停下来报告阻塞点和可选方案，
+  由用户决定下一步，同时继续做不受影响的部分。每项结论用成本最低的充分检查验证一次，
+  不叠加重复的验证。
+- **本地受阻时改用 CI。** 本地因缺少工具或网络问题无法继续时，提议把构建放到 GitHub Actions，
+  不要继续修补本地环境。
+- **优先复用成熟项目。** 实现一个功能前先查找可以复用的开源项目，列出候选项目和版本号。
+  只有在没有项目覆盖时才自己实现。
+- **第三方源码固定到正式版本。** 引入第三方源码时，固定到正式发布的标签或确定的提交，
+  不跟随 `main`。推荐之前先核对上游仓库的实际状态。
+- **补丁式修复返工两轮后，提出重写方案**，而不是继续打补丁。
+- **编译产物发布到 GitHub Release**，不提交进仓库。滚动标签用于指向最新版本，按日期命名的
+  历史版本用于回滚，两者都要保留；历史版本只增加，不清理。
+
+## 排查 CI 问题
+
+- 用户反馈「CI 又报错」时，先查询当前的运行列表，确认失败的运行和对应的提交，再开始排查。
+  用户看到的可能是旧的失败记录。
+- 运行页面上的注释（annotation）不需要登录就能查看，失败原因会写在其中。
+- 需要完整的任务日志时，可以请用户授权使用其已登录的浏览器查看。不得提取浏览器的
+  cookie 或令牌，也不要让用户把凭据贴到对话里。
+- 查看日志的授权只用于查看，不包含取消运行、修改仓库设置或发布内容等写操作。
+
+## 改了什么，该怎么验证
+
+本地能做的检查只有单元测试，提交前必须通过：
+
+```bash
+python3 -m unittest discover -s .github/tests -v
+```
+
+其余验证依靠推送后的 CI。推送触发的镜像构建默认只执行 `config` 阶段，需要更多阶段时
+要在提交信息里写标记（工作流匹配的是整条提交信息）。
+
+| 改动内容 | 推送后自动运行的检查 | 需要新镜像时加的标记 |
+|----------|----------------------|----------------------|
+| `patches/linux/`、`kernel.config`、板级其他文件 | `rock5b-kernel-verify`：补丁应用、配置符号、编译内核和设备树 | `[stage:kernel]`；改了 U-Boot、启动脚本或 `meta` 时用 `[stage:full]` |
+| `configs/rock5b_defconfig` | `rock5b-kernel-verify` 和 `rock5b-image-build` 的 `config` 阶段 | `[stage:full]` |
+| `package/` 下的软件包 | `rock5b-image-build` 的 `config` 阶段 | `[stage:kernel]`（`rknpu` 在内核阶段才编译）或 `[stage:packages]` |
+| `.github/workflows/`、`.github/scripts/`、`.github/tests/` | 单元测试会在 CI 里再跑一次 | 按要验证的阶段选择 |
+
+注意：
+
+- `rock5b-image-build` 只在推送分支为 `rock5b-port`、且改动命中
+  `buildroot-external/**`、该工作流、`.github/scripts/**`、`.github/tests/**` 时触发。
+  空提交不会触发它；要重新构建，需要有一处实际改动。
+- `[stage:full]` 的构建需要数小时，并会覆盖 `rock5b-dev` 上的镜像，执行前先向用户确认。
+- CI 失败时，失败原因会以注释（annotation）的形式出现在运行页面上，不需要登录就能查看。
+
+## 本地环境的限制
+
+- 没有安装 `flex`、`bison` 和 aarch64 交叉编译器，所以本地**无法**运行 `make olddefconfig`
+  或编译内核。内核相关的验证全部交给 CI。
+- 本地没有完整构建所需的条件，完整镜像只通过 CI 构建。
+- 本地只有 `mawk`，没有 `gawk`。
+- 本地访问 cdn.kernel.org 等国际站点很慢，不要计划在本地下载内核源码。需要下载时优先
+  使用国内镜像（如清华大学镜像站）。
+- 缺少系统软件包又没有 root 权限时，可以用 `apt-get download <包名>` 下载，
+  再用 `dpkg-deb -x` 解压到用户目录，然后把其中的 `usr/bin` 加入 `PATH`。
+- 不带令牌访问 GitHub API 时，每个 IP 每小时只有 60 次请求额度。查询 CI 状态时不要频繁轮询。
+
+## 踩过的坑
+
+- **补丁应用方式有两种，结果可能不同。** CI 的 `rock5b-kernel-verify` 用 `git apply`，
+  Buildroot 用 `patch -F0`。本地试应用补丁时，两种方式都要试。
+- **本地试应用补丁时要用完整内核源码。** 如果用稀疏检出，除了 `drivers/` 和
+  `arch/arm64/`，还需要包含 `net/ipv6`、`net/8021q`、`drivers/bluetooth`（官方全局补丁
+  的目标）、所有 `Kconfig*` 文件、顶层 `Makefile`、`scripts/kconfig` 和 `arch/arm64/Makefile`。
+- **应用顺序**：先应用官方 `buildroot-external/patches/linux/`，再应用板级
+  `patches/linux/`。
+- **更新补丁系列时要整体替换。** 上游 ysp 会频繁变基并重新编号，不能混用两次导出的
+  补丁。替换后还要修改 `.github/tests/test_rock5b.py` 中写死的补丁数量（`109`，共两处），
+  否则单元测试会失败。
+- **内核大版本不能随意升级。** 官方全局补丁和板级补丁都针对 6.18.x。升级小版本时，
+  `rock5b_defconfig` 中的内核版本和 `rock5b-kernel-verify.yml` 中的 `KVER` 要一起改。
+- **stable 构建不会重复构建已完成的版本。** 如果 `rock5b-<版本>` 已包含全部四个文件，
+  定时任务会直接跳过。
+- **写文档时如实标注验证状态。** 不要把「CI 编译通过」写成「已验证」。
+- **Buildroot 的哈希校验文件必须以包名命名。** 文件名要写成 `<包名>.hash`，文件里每条
+  校验值的归档名必须与实际下载的文件名一致。命名不对时 Buildroot 会静默跳过校验，
+  构建照样成功，所以「构建通过」不能证明下载内容经过校验。
+- **启用 Panthor 时必须同时启用 Mali CSF 固件。** 只打开 `CONFIG_DRM_PANTHOR` 时驱动会被
+  编译进去，但 GPU 因为缺少固件无法初始化。`rock5b_defconfig` 中的
+  `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF` 负责安装这份固件，不要去掉。
+
+## 当前状态（2026-12-06）
+
+- 最新提交 `c23a0df`：内核补丁已整体迁移到上游 ysp 的 109 个补丁。
+- `rock5b-kernel-verify` 和 `rock5b-image-build`（`full` 阶段）均已通过。
+- `rock5b-dev` 上的最新镜像是 `haos_rock5b-18.5.dev476003854520001`。
+
+未完成的事项：
+
+- `rock5b_defconfig` 在 2026-12-06 按官方做法做了调整（关闭 EROFS 去重、加入 `USBIP` 和
+  `SYSTEMD_LOCALED` 等，见「构建配置上的变更」），这次调整还没有经过镜像构建验证，
+  `rock5b-dev` 上的现有镜像仍是调整前的配置。改动提交后需要带 `[stage:full]` 标记
+  重新构建完整镜像。
+- 实机验证尚未进行，包括启动、网络、GPU、风扇、编解码、NPU 和在线升级。
+- 板级 README 还没有给出各项功能在实机上的验证命令。补充时按功能分组，使用只读命令，
+  并说明每种输出分别意味着什么。
+- `rock5b-dev` 上 2026-11-14、2026-11-15 的镜像由临时密钥签名，不应再使用，是否删除
+  由用户决定。
+- `rock5b-stable` 和 `rock5b-18.5` 的镜像仍是迁移补丁之前构建的，等官方发布下一个
+  正式版后才会更新。
+
+## 文档同步约定
+
+| 改动了什么 | 要同步更新 |
+|------------|------------|
+| 板级文件、软件栈、构建或发布流程、验证状态 | `buildroot-external/board/radxa/rock5b/README.md` |
+| 补丁系列的来源、数量、配置取舍 | `buildroot-external/board/radxa/rock5b/patches/linux/README` |
+| `rknpu` 包 | `buildroot-external/package/rknpu/README` |
+| 协作规则、验证方法、踩坑记录、当前状态 | 本文件 |
+
+新增或修改一项功能时，文档里除了写「是什么、怎么配置」，还要写「如何在设备上确认它
+已经生效」。

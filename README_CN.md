@@ -119,6 +119,17 @@
 
 感谢您的理解与支持！ 🙏
 
+## 🖥️ Radxa Rock 5B (RK3588)
+
+Rock 5B 的适配在分支 `rock5b-port` 上开发，镜像发布在
+[Releases](https://github.com/kylin7226/HAOS-CN/releases)（`rock5b-dev` 为开发版，
+`rock5b-stable` 为稳定版）。适配内容、构建方法、刷写步骤和当前验证状态见
+[Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
+
+> 该适配目前只完成了 CI 编译验证，**尚未在实机上验证**，请谨慎使用。
+
+---
+
 ## 🖥️ 欢迎参与机型适配
 
 🎉 首先，衷心感谢您愿意为 HAOS 贡献机型适配！为确保用户使用安全及系统稳定性，我们将对提交的代码进行严格审核，敬请理解。

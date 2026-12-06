@@ -16,8 +16,9 @@ this driver claim the same nodes, so only one may be enabled;
 `board/radxa/rock5b/kernel.config` explicitly disables Rocket so `rknpu.ko`
 (RKNN toolkit compatible) owns the NPU.
 
-Runtime pairing: `librknnrt` v2.3.2 (BR2_PACKAGE_LIBRKNNRT), which this
-package selects. Verify after boot:
+Runtime pairing: `librknnrt` v2.3.2 is an optional package
+(`BR2_PACKAGE_LIBRKNNRT`, not enabled in `rock5b_defconfig`; RKNN applications
+normally bring their own runtime inside their container). Verify after boot:
 
     modinfo rknpu ; dmesg | grep -i rknpu
     ls /dev/rknpu*

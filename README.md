@@ -95,6 +95,20 @@ Thank you for your attention and support! If you have any questions, feel free t
 
 Thank you again for your understanding and support! 🙏
 
+## 🖥️ Radxa Rock 5B (RK3588)
+
+The Rock 5B port is developed on the `rock5b-port` branch. Images are published
+under [Releases](https://github.com/kylin7226/HAOS-CN/releases) (`rock5b-dev` is
+the development channel, `rock5b-stable` the stable one). The port overview,
+build instructions, flashing steps and current verification status are documented
+in the [Rock 5B port notes](buildroot-external/board/radxa/rock5b/README.md)
+(Chinese).
+
+> The port has only been compile-verified in CI so far and **has not been
+> validated on real hardware**. Use with care.
+
+---
+
 ## 🖥️ Device Adaptation Contributions Welcome
 
 🎉 Thank you for your willingness to contribute device adaptations to HAOS! To ensure user safety and system stability, all submitted code will be carefully reviewed. Thank you for your cooperation.

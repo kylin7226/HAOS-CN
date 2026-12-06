@@ -1,0 +1,269 @@
+# Radxa Rock 5B (RK3588) 移植说明
+
+本文件是 Rock 5B 移植的总入口。代码位于分支 `rock5b-port`：在官方
+[home-assistant/operating-system](https://github.com/home-assistant/operating-system)
+之上叠加 `buildroot-external/`。其余文件（`scripts/`、`ota/`、`meta`、
+Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里维护。
+
+> **验证状态**：目前只完成了 CI 验证（补丁应用、内核配置、内核与 DTB
+> 编译、完整镜像构建）。**尚未在实机上验证**；刷写步骤由镜像布局配置
+> 推导而来，详见文末「验证状态与已知限制」。
+
+## 板级目录文件说明
+
+| 文件 | 作用 |
+|------|------|
+| `meta` | 板级元数据：`BOARD_ID=rock5b`、引导方式 `uboot`、内核文件 `Image`、混合分区表（hybrid）、boot 分区 16M、SPL 区域 16M、Supervisor 架构 `aarch64`（机型 `qemuarm-64`） |
+| `kernel.config` | 内核配置片段，与官方基础配置合并。包含存储、网络、IOMMU、MPP/RGA、Panthor、风扇、NPU 依赖等选项 |
+| `patches/linux/` | 内核补丁系列 `rk3588-fwport-0001..0109`，说明见 [patches/linux/README](patches/linux/README) |
+| `uboot.config` | U-Boot 配置片段：LED、NVMe/PCIe/SCSI 支持、Realtek/Gigadevice PHY |
+| `uboot-boot.ush` | 生成 `boot.scr` 的脚本：A/B 槽位选择与启动计数、读取 `haos-config.txt` 与 `cmdline.txt`、加载 `rk3588-rock-5b.dtb` 和设备树覆盖、`booti` 启动内核 |
+| `cmdline.txt` | 追加到内核命令行的内容：串口控制台 `ttyS2,1500000n8` 和 `tty0` |
+| `boot-env.txt` | 写入 boot 分区的 `haos-config.txt`，目前为空 |
+| `haos-hook.sh` | 镜像钩子：把 `boot.scr`、DTB、`haos-config.txt`、`cmdline.txt` 放入 boot 分区，并把磁盘镜像压缩为 `.img.xz` |
+| `partition-spl-spl.cfg` | 引导区布局：镜像起点 0 处 16M 的 SPL 区域，不进入分区表 |
+| `image-spl-spl.cfg` | SPL 区域内容：`u-boot-rockchip.bin` 写在镜像偏移 32 KiB 处 |
+
+板级构建配置位于 [`configs/rock5b_defconfig`](../../../configs/rock5b_defconfig)，要点：
+
+- `BR2_GLOBAL_PATCH_DIR`：先应用官方 `patches/`（ipv6、vlan、btusb），再应用
+  本目录的 `patches/`，均以 `patch -F0` 按文件名顺序应用。
+- 内核：官方基础配置 `kernel/v6.18.y/kernel-arm64-rockchip.config`，加官方的
+  `haos.config`、`docker.config`、`device-support*.config` 和本目录的 `kernel.config`。
+- 设备树：`rockchip/rk3588-rock-5b`，开启 DTB overlay 支持。
+- U-Boot 2026.04（`rock5b-rk3588`），ATF BL31 和 DDR TPL 来自 `rockchip-blobs` 包。
+- 本移植新增的软件包：`rockchip-mpp`、`librga`、`rknpu`、`ffmpeg-rockchip`。
+- 根文件系统不开启 EROFS 去重，与官方 18.4 及之后的做法一致。开启去重在多种压缩
+  算法混用时可能生成无法解压的数据块。
+
+本配置与官方 `green_defconfig` 的完整差异、内核配置片段的分组说明和各软件包的来源，
+见仓库根目录的 [AGENTS.md](../../../../AGENTS.md) 中「内核上的变更」到「对上游已有文件的修改」
+三节。
+
+## 软件栈
+
+| 功能 | 实现 | 位置 |
+|------|------|------|
+| 引导 | U-Boot 2026.04 + ATF BL31 + DDR TPL，组合为 `u-boot-rockchip.bin` | `uboot.config`、`uboot-boot.ush` |
+| 内核 | Linux 6.18.58，LZ4 压缩，位于 A/B 两个 `hassos-kernel` 分区 | `configs/rock5b_defconfig`、`kernel.config` |
+| 视频编解码 | RKVENC2（H.264/H.265 编码）、RKVDEC2（H.264/H.265/VP9 解码）、IEP2、AV1 解码，基于 MPP 服务框架 | 补丁系列，内核内置 |
+| 2D 加速 | RGA3 x2 + RGA2（`multi_rga`） | 补丁系列，内核内置 |
+| IOMMU | Verisilicon IOMMU 提供者和 Rockchip IOMMU | 补丁系列、`CONFIG_ROCKCHIP_IOMMU` |
+| NPU | `rknpu.ko`（lurenJBD/rk3588-rknn-core 主线移植版） | [`package/rknpu`](../../../package/rknpu/README)，树外模块 |
+| 用户态库 | `librockchip_mpp` 1.1.0、`librga` 1.10.6、`ffmpeg-rockchip` | [`package`](../../../package) |
+| GPU | 主线 Panthor 驱动 Mali-G610，不使用 libmali 闭源库；系统不自带 Mesa，由容器提供 | `CONFIG_DRM_PANTHOR` |
+| 显示 | Rockchip VOP DRM | `CONFIG_DRM_ROCKCHIP` |
+| 风扇 | 内核 `pwm-fan` + thermal，直接使用主线 6.18 板级设备树中已有的节点，无需补丁 | `CONFIG_SENSORS_PWM_FAN` 等 |
+| 有线网络 | 2.5GbE Realtek RTL8125BG（`r8169`） | `kernel.config` |
+| 存储 | eMMC/SD（Synopsys DWC MSHC SDHCI）、M.2 NVMe（PCIe3 x4） | `kernel.config`、`uboot.config` |
+| Supervisor | 官方 `hassio` 包，`qemuarm-64` / `aarch64` | `meta`、`configs/rock5b_defconfig` |
+
+补充说明：
+
+- 主线自带的 Rocket NPU 驱动（`CONFIG_DRM_ACCEL_ROCKET`）与 `rknpu.ko` 绑定同一组
+  设备树节点，因此 `kernel.config` 显式关闭 Rocket。
+- `librknnrt` 是可选包（`BR2_PACKAGE_LIBRKNNRT`），`rock5b_defconfig` 没有启用；
+  RKNN 应用所需的运行时库由应用容器自带。
+- 无线网卡和蓝牙：`rock5b_defconfig` 带有 `RTL88X2BU`、`RTL8821CU` 驱动和
+  Linux 固件包，但没有针对具体网卡型号验证过。
+
+内核补丁系列的来源、更新方法和配置取舍见 [patches/linux/README](patches/linux/README)。
+
+## 构建
+
+完整镜像通过 GitHub Actions 构建（Buildroot 在容器中运行）。日常修改后，
+在本地运行单元测试即可：
+
+```bash
+python3 -m unittest discover -s .github/tests -v
+```
+
+测试覆盖：补丁系列完整且编号有序、`kernel.config` 引用的符号在补丁中有定义、
+发布脚本的行为，以及对 MPP 驱动中请求边界检查函数的回归测试
+（从补丁中提取源码后编译运行）。
+
+### 两个工作流
+
+| 工作流 | 触发条件 | 作用 | 所需密钥 |
+|--------|----------|------|----------|
+| [`rock5b-kernel-verify`](../../../../.github/workflows/rock5b-kernel-verify.yml) | 推送到 `rock5b-port`、`dev`、`main`，且改动了板级目录、`rock5b_defconfig` 或该工作流 | 下载内核源码，应用官方和板级补丁，合并配置，检查关键符号，交叉编译 `Image` 和设备树 | 无 |
+| [`rock5b-image-build`](../../../../.github/workflows/rock5b-image-build.yml) | 推送到 `rock5b-port`，且改动了 `buildroot-external/**`、该工作流、`.github/scripts/**` 或 `.github/tests/**`；也可手动触发 | 完整的 Buildroot 构建，并发布到 GitHub Releases | 仅 `full` 阶段需要 |
+
+### 构建阶段
+
+推送时通过提交信息里的标记选择阶段，默认只执行 `config`：
+
+| 阶段 | 提交标记 | 内容 | 相对耗时 |
+|------|----------|------|----------|
+| `config` | 无（默认） | 只生成 Buildroot 配置，确认 `rock5b_defconfig` 能解析 | 短 |
+| `packages` | `[stage:packages]` | 构建 `rockchip-mpp`、`librga`、`ffmpeg-rockchip`、`hassio`、`host-tempio`、`os-agent` | 中 |
+| `kernel` | `[stage:kernel]` | 上一阶段的内容，加内核和树外模块 `rknpu.ko` | 长 |
+| `full` | `[stage:full]` 或 `[full]` | 完整镜像，并发布 | 最长（数小时） |
+
+注意：只改了内核补丁或 `kernel.config` 而不加标记时，`rock5b-kernel-verify`
+会编译内核，但 `rock5b-image-build` 停在 `config` 阶段，**不会产出新镜像**。
+需要新镜像时，在提交信息里加上 `[stage:full]`。
+
+手动触发 `rock5b-image-build` 时，可以直接选择阶段和通道。
+
+仓库里的官方多机型构建工作流 `Builder.yml` 的目标列表也包含 `rock5b`，但它需要
+`GH_PAT`、`UPLOAD_TOKEN` 等密钥，本 fork 的 Rock 5B 镜像不通过它构建。
+
+### 通道与上游版本
+
+| 通道 | 启用方式 | 上游版本 | 发布目标 |
+|------|----------|----------|----------|
+| dev | 默认 | 固定为 `18.5` | `rock5b-dev` 和一个历史版本 |
+| stable | 提交信息带 `[release:stable]`，或由 `rock5b-stable-release` 调用 | 官方最新正式版，或 `[upstream:N.N[.N]]` 指定的版本 | `rock5b-stable` 和 `rock5b-<版本>` |
+
+- stable 通道始终执行 `full` 阶段，并需要签名密钥。
+- stable 构建前，`sync-rock5b-upstream.py` 会把上游 `green_defconfig` 中的内核和
+  U-Boot 版号写入构建树里的 `rock5b_defconfig`（不回写本仓库）。如果上游换了内核
+  大版本（例如 6.18 换成 6.20），脚本会报错终止，此时需要先移植补丁系列。
+- `rock5b-stable-release` 每 6 小时运行一次（定时任务只在默认分支 `dev` 上生效，
+  所以 `dev` 分支上保留了这份工作流的副本），调用 `rock5b-port` 上的构建工作流。
+  如果 `rock5b-<版本>` 已包含全部四个文件，则跳过构建。
+
+构建树的组装方式：克隆官方仓库的对应标签，初始化 Buildroot 子模块，把本仓库的
+`buildroot-external/` 覆盖上去，构建 `haos-builder` 容器镜像，然后依次执行
+`make rock5b_defconfig` 和 `make`。
+
+### 为什么不在本地做完整构建
+
+完整构建需要 Docker、root 权限（容器以 `--privileged` 运行）、交叉工具链和数小时
+时间，产物还要用稳定的 RAUC 私钥签名。因此完整镜像只通过 CI 构建，本地只运行
+单元测试。需要本地复现时，可以参照 `rock5b-image-build.yml` 的步骤操作，但这条
+路径没有验证过。
+
+## 发布与下载
+
+镜像发布在 fork 仓库的 [Releases](https://github.com/kylin7226/HAOS-CN/releases)：
+
+| Release 标签 | 内容 |
+|--------------|------|
+| `rock5b-dev` | 最新的 dev 镜像，每次 dev 构建覆盖 |
+| `rock5b-stable` | 最新的 stable 镜像，每次 stable 构建覆盖 |
+| `rock5b-<官方版本>` | 对应官方版本的 stable 镜像，例如 `rock5b-18.5` |
+| `v<日期>-rock5b.<run_id>.<attempt>` | 历史版本，每次构建一个，保留旧镜像 |
+
+每个 Release 包含四个文件：
+
+| 文件 | 用途 |
+|------|------|
+| `haos_rock5b-<版本>.img.xz` | 完整磁盘镜像，用于刷写 |
+| `haos_rock5b-<版本>.raucb` | RAUC 升级包，用于在线升级 |
+| `SHA256SUMS.rock5b` | 镜像、升级包和 `build-info.txt` 的 SHA-256 校验值 |
+| `build-info.txt` | 构建信息：本仓库提交、上游版本、内核和 U-Boot 版本、签名证书指纹 |
+
+版本号的含义：stable 镜像使用官方版本号；dev 镜像为 `<上游版本>.dev<run_id><attempt>`。
+
+## 刷写（未实机验证）
+
+> 以下步骤根据镜像布局配置（`partition-spl-spl.cfg`、`image-spl-spl.cfg`、
+> `meta`）推导，**尚未在实机上验证**。首次刷写前请先阅读文末的
+> 「验证状态与已知限制」。
+
+1. 从 Releases 下载 `haos_rock5b-<版本>.img.xz`、`SHA256SUMS.rock5b` 和 `build-info.txt`，
+   放在同一目录后核对校验值：
+
+   ```bash
+   sha256sum -c SHA256SUMS.rock5b
+   ```
+
+2. 把镜像写入整块介质（SD 卡、eMMC 或 U 盘）。引导程序位于镜像偏移 32 KiB 处，
+   所以必须写整块盘，不能只写入某个分区。下面的 `/dev/sdX` 要替换为实际设备：
+
+   ```bash
+   xz -dc haos_rock5b-<版本>.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
+   ```
+
+3. 把介质接到 Rock 5B，接上网线，上电。
+4. 首次启动时系统会完成初始化，之后访问 `http://homeassistant.local:8123` 或
+   `http://homeassistant:8123`。
+
+需要排查启动问题时，串口控制台为 `ttyS2`，波特率 1500000（见 `cmdline.txt`）。
+从 SD 卡还是 eMMC 启动取决于 Rock 5B 的启动介质优先级，请以 Radxa 官方文档为准。
+
+在线升级使用 `.raucb` 文件，方式与官方 HAOS 相同（通过系统界面的更新提示，或
+`ha os update` 命令）。这一步同样没有在实机上验证。
+
+## 签名密钥
+
+`.raucb` 升级包由 RAUC 签名，系统只接受与内置证书匹配的密钥签出的升级包。
+
+- `full` 阶段需要两个仓库 Secret：`RAUC_CERTIFICATE`（证书）和
+  `RAUC_PRIVATE_KEY`（私钥）。脚本 `prepare-rauc-signing.sh` 在缺少任一项时会直接
+  失败，并检查证书剩余有效期不少于 760 天、证书与私钥是否匹配。
+- **私钥必须妥善保管，且不能重新生成**：已安装的系统只信任当前证书；换密钥后，
+  旧系统将无法通过在线升级安装新镜像，只能重新刷写。
+- 私钥只存在于仓库之外的安全位置和 GitHub Secret 中，**不得提交到仓库，也不要
+  贴到聊天或日志里**。当前证书的指纹记录在 `build-info.txt` 中。
+- 自己的 fork 如果要构建 `full` 阶段，需要自行添加这两个 Secret，并修改
+  `rock5b-stable-release.yml` 中的仓库名判断和被调用工作流的路径。
+
+## 维护
+
+### 更新内核补丁系列
+
+按 [patches/linux/README](patches/linux/README) 中的步骤，用上游 ysp 仓库的导出
+整体替换 `patches/linux/` 下的补丁，不要混用两次导出的补丁。替换后：
+
+1. 重新核对该系列新增的 Kconfig 符号，更新 `kernel.config`。
+2. 在 `.github/workflows/rock5b-kernel-verify.yml` 中更新 `KVER`（如有变化）。
+3. 运行单元测试，推送后查看 `rock5b-kernel-verify` 的结果。
+
+### 跟进官方 HAOS 版本
+
+- stable 通道会自动跟进官方最新正式版，无需操作；想指定版本时，在提交信息中写
+  `[release:stable] [upstream:N.N[.N]]`。
+- dev 通道基于固定版本：需要跟进时，修改 `rock5b-image-build.yml` 中 dev 通道的
+  默认上游版本，修改 `rock5b_defconfig` 中的内核和 U-Boot 版本使其与官方对应版本
+  一致，并同步 `rock5b-kernel-verify.yml` 中的 `KVER`。
+- 官方换了内核大版本时，需要先移植补丁系列（见上一小节）。
+
+### 升级软件包版本
+
+修改 `package/<名称>/<名称>.mk` 中的 `*_VERSION` 和同目录的 `.hash` 文件。
+修改后用 `[stage:kernel]` 或 `[stage:full]` 触发构建，确认包能编译通过。
+
+### 修改后的检查清单
+
+1. 本地运行 `python3 -m unittest discover -s .github/tests -v`，全部通过。
+2. 推送后 `rock5b-kernel-verify` 通过（补丁能应用、关键符号生效、内核和设备树能编译）。
+3. 涉及镜像内容时，用 `[stage:full]` 触发构建，确认 `rock5b-image-build` 通过，
+   并核对 `build-info.txt` 中的提交号和证书指纹。
+4. 上述只说明代码能编译。涉及启动、硬件驱动的改动，还需要在实机上验证。
+
+## 验证状态与已知限制
+
+### 已由 CI 验证
+
+- 109 个补丁能干净地应用到 Linux 6.18.58，与官方全局补丁不冲突。
+- `kernel.config` 要求的符号在最终内核配置中生效。
+- 内核 `Image` 和 `rk3588-rock-5b.dtb` 编译通过。
+- 完整镜像构建成功，`rknpu.ko` 针对新内核编译并安装到镜像。
+- 每个发布镜像的 `build-info.txt` 中记录了签名证书指纹。
+
+### 尚未在实机上验证
+
+以下各项都**没有在 Rock 5B 实机上测试过**，使用前请自行确认：
+
+- 系统能否启动，包括从 SD 卡、eMMC 和 NVMe 启动。
+- 有线网络、首次初始化、Supervisor 和加载项是否正常工作。
+- GPU（Panthor）、风扇和温控。
+- 视频编解码（MPP）、2D 加速（RGA）、NPU 是否可用。
+- 在线升级（RAUC）能否成功。
+- 「刷写」一节中的步骤。
+
+### 已知限制
+
+- `rock5b-dev` 中 2026-12-06 之前构建的镜像开启了 EROFS 去重，按上面的原因存在个别
+  文件无法读取的可能。没有关闭去重的镜像完成构建之前，这一项无法确认。
+- 内核补丁系列面向 Linux 6.18.x；官方升级到其他内核大版本后需要重新移植。
+- 内核补丁系列在 `MPP_CMD_SET_REG_ADDR_OFFSET` 请求被拒绝时不向上返回错误，
+  而是记录日志后继续执行，此时任务不含被拒绝的寄存器偏移。
+- `rock5b-dev` 中 2026-11-14 和 2026-11-15 的 dev 镜像由临时密钥签名，与当前
+  证书不兼容，不要再使用，也不要基于它们做在线升级。
+- `rock5b-stable` 和 `rock5b-18.5` 中的镜像是 2026-11-20 从迁移到完整补丁系列
+  之前的代码构建的。因为 `rock5b-18.5` 已包含全部文件，官方 18.5 不会被重新构建；
+  下一个官方正式版发布时才会用新的补丁系列构建 stable 镜像。
