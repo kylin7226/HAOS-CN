@@ -1,8 +1,8 @@
-From 924f4232546df251c645a63928229f2589bfba18 Mon Sep 17 00:00:00 2001
+From b5aef8d6bfa98ae3b40176fac049979b6edb803f Mon Sep 17 00:00:00 2001
 From: rkvenc forward-port <forward-port@local>
 Date: Sun, 28 Jun 2026 08:34:01 -0700
-Subject: [PATCH 1/2] video: rockchip: RK3588 vendor MPP (rkvenc2/rkvdec2) +
- RGA3/RGA2 drivers
+Subject: [PATCH 001/109] video: rockchip: RK3588 vendor MPP (rkvenc2/rkvdec2)
+ + RGA3/RGA2 drivers
 
 Forward-port of the Rockchip 6.1 BSP out-of-tree drivers to v6.18:
  - MPP service framework (rk_vcodec.ko, /dev/mpp_service)
@@ -134,10 +134,10 @@ rkvenc2 devfreq-remove underflow guarded. SoC-specific hack/ helpers kept
  create mode 100644 include/uapi/linux/rk-mpp.h
 
 diff --git a/drivers/video/Kconfig b/drivers/video/Kconfig
-index d51777df12d1..cef0d381a725 100644
+index 0adb1e2fa533..ac0085838da6 100644
 --- a/drivers/video/Kconfig
 +++ b/drivers/video/Kconfig
-@@ -49,6 +49,8 @@ endmenu
+@@ -50,6 +50,8 @@ endmenu
  
  source "drivers/video/backlight/Kconfig"
  
@@ -12335,7 +12335,7 @@ index 000000000000..988151ebf488
 +#include <soc/rockchip/rockchip_system_monitor.h>
 +#include <soc/rockchip/rockchip_iommu.h>
 +
-+#if defined(CONFIG_PM_DEVFREQ) && defined(CONFIG_ROCKCHIP_MPP_RKVENC2_DEVFREQ) /* governor.h: in-tree only */
++#ifdef CONFIG_PM_DEVFREQ
 +#include "../../../devfreq/governor.h"
 +#endif
 +
@@ -12359,7 +12359,7 @@ index 000000000000..988151ebf488
 +#define to_rkvenc_dev(dev)		\
 +		container_of(dev, struct rkvenc_dev, mpp)
 +
-+#if defined(CONFIG_PM_DEVFREQ) && defined(CONFIG_ROCKCHIP_MPP_RKVENC2_DEVFREQ) /* governor.h: in-tree only */
++#ifdef CONFIG_PM_DEVFREQ
 +static DEFINE_MUTEX(venc_governor_mutex);
 +static int venc_governor_count;
 +#endif
@@ -12637,7 +12637,7 @@ index 000000000000..988151ebf488
 +
 +	u32 bs_overflow;
 +
-+#if defined(CONFIG_PM_DEVFREQ) && defined(CONFIG_ROCKCHIP_MPP_RKVENC2_DEVFREQ) /* governor.h: in-tree only */
++#ifdef CONFIG_PM_DEVFREQ
 +	struct devfreq *devfreq;
 +	unsigned long core_rate_hz;
 +	unsigned long core_current_rate_hz;
@@ -14436,7 +14436,7 @@ index 000000000000..988151ebf488
 +}
 +#endif
 +
-+#if defined(CONFIG_PM_DEVFREQ) && defined(CONFIG_ROCKCHIP_MPP_RKVENC2_DEVFREQ) /* governor.h: in-tree only */
++#ifdef CONFIG_PM_DEVFREQ
 +static int rkvenc_devfreq_target(struct device *dev,
 +				 unsigned long *freq, u32 flags)
 +{
@@ -14706,7 +14706,7 @@ index 000000000000..988151ebf488
 +	if (!enc->rst_core)
 +		mpp_err("No core reset resource define\n");
 +
-+#if defined(CONFIG_PM_DEVFREQ) && defined(CONFIG_ROCKCHIP_MPP_RKVENC2_DEVFREQ) /* governor.h: in-tree only */
++#ifdef CONFIG_PM_DEVFREQ
 +	ret = rkvenc_devfreq_init(mpp);
 +	if (ret)
 +		dev_dbg(mpp->dev, "venc devfreq not enabled (core clock pinned via DT)\n");
@@ -14717,7 +14717,7 @@ index 000000000000..988151ebf488
 +
 +static int rkvenc_exit(struct mpp_dev *mpp)
 +{
-+#if defined(CONFIG_PM_DEVFREQ) && defined(CONFIG_ROCKCHIP_MPP_RKVENC2_DEVFREQ) /* governor.h: in-tree only */
++#ifdef CONFIG_PM_DEVFREQ
 +	rkvenc_devfreq_remove(mpp);
 +#endif
 +
@@ -14760,7 +14760,7 @@ index 000000000000..988151ebf488
 +
 +	mpp_debug_enter();
 +
-+#if defined(CONFIG_PM_DEVFREQ) && defined(CONFIG_ROCKCHIP_MPP_RKVENC2_DEVFREQ) /* governor.h: in-tree only */
++#ifdef CONFIG_PM_DEVFREQ
 +	if (enc->devfreq)
 +		mutex_lock(&enc->devfreq->lock);
 +#endif
@@ -14792,7 +14792,7 @@ index 000000000000..988151ebf488
 +
 +	mpp_dbg_core("core %d reset idle %lx\n", mpp->core_id, queue->core_idle);
 +
-+#if defined(CONFIG_PM_DEVFREQ) && defined(CONFIG_ROCKCHIP_MPP_RKVENC2_DEVFREQ) /* governor.h: in-tree only */
++#ifdef CONFIG_PM_DEVFREQ
 +	if (enc->devfreq)
 +		mutex_unlock(&enc->devfreq->lock);
 +#endif
@@ -14831,7 +14831,7 @@ index 000000000000..988151ebf488
 +
 +	mpp_clk_set_rate(&enc->aclk_info, task->clk_mode);
 +
-+#if defined(CONFIG_PM_DEVFREQ) && defined(CONFIG_ROCKCHIP_MPP_RKVENC2_DEVFREQ) /* governor.h: in-tree only */
++#ifdef CONFIG_PM_DEVFREQ
 +	if (enc->devfreq) {
 +		unsigned long core_rate_hz;
 +
@@ -35577,5 +35577,5 @@ index 000000000000..9a24407001ec
 +
 +#endif /* _UAPI_RK_MPP_H */
 -- 
-2.53.0
+2.56.1
 

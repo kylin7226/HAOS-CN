@@ -2,58 +2,67 @@
 
 Buildroot applies every `*.patch` here to the kernel pinned by
 `configs/rock5b_defconfig` (`BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.18.58"`),
-in lexical order: 0001 → 0002 → 0003 → 0004.
+in filename order: `rk3588-fwport-0001` through `rk3588-fwport-0109`.
 
-## 0001-rk3588-vendor-mpp-rga-drivers.patch  (~1 MB)
-## 0002-rk3588-vendor-mpp-rga-dt.patch        (~15 KB)
+## What the series provides
 
-The Rockchip vendor MPP codec (`rk_vcodec`: RKVENC2/VEPU580 encoder + RKVDEC2/
-VDPU381 decoder + CCU) and RGA (`multi_rga`: RGA3 x2 + RGA2) drivers forward
-ported to mainline 6.18, plus their RK3588 device-tree nodes and the Rock 5B
-board `status = "okay"` enables.
+The complete RK3588 vendor media stack forward-ported to mainline 6.18 by
+`yisding/rock-5b-ysp`:
 
-Sourced verbatim from `yisding/rock-5b-ysp`:
+* MPP service framework plus the RKVENC2/VEPU580 H.264/H.265 encoder, the
+  RKVDEC2/VDPU381 H.264/H.265/VP9 decoder (two cores + CCU), the IEP2
+  image-enhancement/deinterlacing block and the AV1 decoder
+* RGA (`multi_rga`: RGA3 x2 + RGA2), with hardening for cache lines, user
+  pointers, DMA-BUF ownership and above-4G memory
+* Verisilicon IOMMU provider (`VSI_IOMMU`) and the Rockchip IOMMU fault
+  handling the MPP drivers rely on
+* The RK3588 device-tree nodes (encoder, decoder, IEP2, AV1, IOMMUs, RCB
+  SRAM pools) and the Rock 5B board `status = "okay"` enables
 
-    kernel-drivers/patches/rk3588-rkvenc2-01-vcodec-rga-drivers.patch
-    kernel-drivers/patches/rk3588-rkvenc2-02-vcodec-rga-dt.patch
+The driver code is Rockchip vendor code under GPL-2.0, forward-ported by ysp;
+see that repo's `LICENSE.md` for provenance. The patches are vendored as plain
+text (not Git LFS).
 
-Both were generated against mainline v6.18 (`git am` anchor tip
-`5614909e5803`); the image now pins stable v6.18.58. The driver code is
-Rockchip vendor code under GPL-2.0, forward-ported by ysp; see that repo's
-`LICENSE.md` for provenance. They are vendored as plain text (not Git LFS).
+## Provenance and updating
 
-The matching `CONFIG_*` symbols are enabled in `../../kernel.config`
-(`CONFIG_ROCKCHIP_MPP_SERVICE/RKVENC2/RKVDEC2/PROC_FS`,
-`CONFIG_ROCKCHIP_MULTI_RGA/RGA_ASYNC/RGA_DEBUG_FS`). We use the **in-tree**
-forward-port form (drivers built `=y`), matching ysp's "combined kernel". ysp's
-DKMS out-of-tree variant is mutually exclusive with that (module exports clash
-with vmlinux) and is **not** used here.
+The 109 patches are verbatim copies of
+`kernel-drivers/patches/forward-port-rk3588/` at ysp commit `77bea40`
+(series tip `ecbd21828135`, exported with
+`git format-patch v6.18.66..rk3588-video-6.18`). ysp rebases and renumbers
+the series frequently, so always replace the whole directory with the new
+export rather than mixing patches from two exports:
+
+    git -C <rock-5b-ysp> archive origin/main kernel-drivers/patches/forward-port-rk3588 | tar -x -C <tmp>
+    rm patches/linux/rk3588-fwport-*.patch
+    cp <tmp>/kernel-drivers/patches/forward-port-rk3588/rk3588-fwport-*.patch patches/linux/
+
+Then re-read the series' `Kconfig` additions and update `../../kernel.config`.
+The series is developed against newer 6.18 stable releases (6.18.66 at the
+time of export); it applied to 6.18.58 with zero rejects under both
+`patch -p1 -F0` and `git apply`, and the `rock5b-kernel-verify` workflow
+re-checks that on every change.
+
+## Configuration
+
+We use the **in-tree** forward-port form (drivers built `=y`), matching ysp's
+"combined kernel". ysp's DKMS out-of-tree variant is mutually exclusive with
+that (module exports clash with vmlinux) and is **not** used here.
+
+`../../kernel.config` enables the symbols the series adds:
+`CONFIG_ROCKCHIP_MPP_SERVICE/RKVENC2/RKVDEC2/IEP2/AV1DEC/PROC_FS` and
+`CONFIG_ROCKCHIP_MULTI_RGA/RGA_ASYNC/RGA_DEBUG_FS`. This mirrors the driver
+set of ysp's own `kernel-forward-port` kernel configuration. The optional
+`*_DEVFREQ` DVFS islands, `ROCKCHIP_RGA_PROC_FS` and
+`ROCKCHIP_RGA_GENPOOL` stay off, as they do upstream.
 
 The userspace counterparts (`librockchip_mpp`, `librga`) and `ffmpeg-rockchip`
 are separate Buildroot packages under `package/`.
 
-## 0003-rk3588-backport-vdpu381-vdec-nodes.patch
-
-0002's Rock 5B board hunk converts the `vdec0`/`vdec1` decoder nodes (plus
-`vdec0_mmu`/`vdec1_mmu` and the `vdec0_sram`/`vdec1_sram` RCB pools) *in place*
-to the vendor rkvdec2 binding. Those nodes only landed in mainline **v7.0**;
-ysp's tree got them from Armbian's media patch, so on pristine v6.18 dtc fails
-with `Label or path vdec0 not found`. 0003 backports them verbatim from v7.0
-`rk3588-base.dtsi`. It is generated on top of 0002, so it must apply after it.
-Drop it when the kernel moves to >= v7.0.
-
-## 0004-rk3588-mpp-bound-user-requests.patch
-
-Bounds encoder class-request arrays, fixes register-request truncation and
-unsigned offset checks, rejects partial offset-info elements, and propagates
-validation failures. Adapted from ysp forward-port fixes 0062/0076 and the
-historical offset-copy fix, without importing unrelated driver changes.
-This is not the complete ysp hardening series; codec and hardware regression
-validation remains necessary.
-
-0001–0004 apply cleanly to v6.18.58 and compile with the pinned HAOS base +
-fragment config (see the `rock5b-kernel-verify` workflow). The bounds checks
-are exercised by the sanitizer regression in `.github/tests`.
+The series does not propagate a rejected `MPP_CMD_SET_REG_ADDR_OFFSET`
+request: on both the encoder and the decoder path nothing is copied, the
+error is logged and the task continues without those register offsets. The
+request-bounds functions themselves are exercised by the sanitizer regression
+in `.github/tests/test_rock5b.py`, which applies this series to extract them.
 
 ## Fan note
 

@@ -350,11 +350,12 @@ jobs:
                      /mnt/output/build/linux-*/arch/arm64/boot/dts/rockchip/rk3588-rock-5b.dtb; do
               ls -la ${f} 2>/dev/null || { echo "::error::missing kernel artifact: ${f}"; fail=1; }
             done
-            # The kernel-side pieces the port must ship: vendor MPP/RGA built in,
+            # The kernel-side pieces the port must ship: vendor MPP/RGA/IEP2/AV1 built in,
             # Panthor GPU, pwm-fan + thermal, and Rocket kept off for rknpu.
             kcfg=$(echo /mnt/output/build/linux-*/.config | awk '{print $1}')
             for s in CONFIG_ROCKCHIP_MPP_SERVICE CONFIG_ROCKCHIP_MPP_RKVENC2 \
-                     CONFIG_ROCKCHIP_MPP_RKVDEC2 CONFIG_ROCKCHIP_MULTI_RGA \
+                     CONFIG_ROCKCHIP_MPP_RKVDEC2 CONFIG_ROCKCHIP_MPP_IEP2 \
+                     CONFIG_ROCKCHIP_MPP_AV1DEC CONFIG_ROCKCHIP_MULTI_RGA \
                      CONFIG_DRM_PANTHOR CONFIG_PWM_ROCKCHIP CONFIG_SENSORS_PWM_FAN \
                      CONFIG_ROCKCHIP_THERMAL CONFIG_MODULES; do
               grep -q "^${s}=y$" "${kcfg}" || { echo "::error::kernel ${s} is not =y in the image build"; fail=1; }

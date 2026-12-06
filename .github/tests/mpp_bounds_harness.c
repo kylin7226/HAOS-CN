@@ -19,14 +19,18 @@ struct mpp_request { u32 cmd, offset, size; void *data; };
 struct reg_offset_elem { u32 index, offset; };
 struct reg_offset_info { u32 cnt; struct reg_offset_elem elem[4]; };
 struct mpp_session { void *priv; };
-struct rkvenc_hw_info { u32 reg_class; };
-struct rkvenc2_session_priv { int rcb_inf; };
+struct rkvenc_hw_info {
+    u32 reg_class;
+    struct { u32 base_s; } reg_msg[MPP_MAX_MSG_NUM + 1];
+};
+struct rkvenc2_rcb_info { u32 cnt; };
+struct rkvenc2_session_priv { struct rkvenc2_rcb_info rcb_inf; };
 struct mpp_task_msgs { u32 req_cnt; struct mpp_request reqs[MPP_MAX_MSG_NUM]; };
 struct rkvenc_task {
     struct rkvenc_hw_info *hw_info;
     struct mpp_request w_reqs[MPP_MAX_MSG_NUM], r_reqs[MPP_MAX_MSG_NUM];
     u32 w_req_cnt, r_req_cnt;
-    struct { int valid; } reg[MPP_MAX_MSG_NUM + 1];
+    struct { u32 valid; u32 size; } reg[MPP_MAX_MSG_NUM + 1];
     struct reg_offset_info off_inf;
 };
 
@@ -44,18 +48,23 @@ static int req_over_class(struct mpp_request *req, struct rkvenc_task *task, int
 {
     return 1;
 }
-static int rkvenc_alloc_class_msg(struct rkvenc_task *task, int c) { return 0; }
-static void rkvenc_update_req(struct rkvenc_task *task, int c,
+static int rkvenc_alloc_class_msg(struct rkvenc_task *task, int c)
+{
+    task->reg[c].size = sizeof(registers);
+    return 0;
+}
+static int rkvenc_update_req(struct rkvenc_task *task, int c,
                               struct mpp_request *in, struct mpp_request *out)
 {
     *out = *in;
+    return 0;
 }
-static void *rkvenc_get_class_reg(struct rkvenc_task *task, u32 offset)
+static u32 *rkvenc_get_class_reg(struct rkvenc_task *task, u32 offset)
 {
-    return registers;
+    return (u32 *)registers;
 }
 static void rkvenc_free_class_msg(struct rkvenc_task *task) { freed++; }
-static void rkvenc2_extract_rcb_info(int *info, struct mpp_request *req) { }
+static int rkvenc2_extract_rcb_info(struct rkvenc2_rcb_info *info, struct mpp_request *req) { return 0; }
 
 /* DRIVER_FUNCTIONS */
 
@@ -108,7 +117,7 @@ int main(void)
     copy_failure = 0;
 
     struct mpp_session session = {0};
-    struct rkvenc_hw_info hw = {MPP_MAX_MSG_NUM};
+    struct rkvenc_hw_info hw = {.reg_class = MPP_MAX_MSG_NUM};
     struct mpp_task_msgs msgs = {.req_cnt = 1};
     msgs.reqs[0] = (struct mpp_request){.cmd = MPP_CMD_SET_REG_WRITE,
                                       .size = 1, .data = elements};
@@ -126,10 +135,17 @@ int main(void)
         assert(freed == 1);
         assert((cmd == MPP_CMD_SET_REG_WRITE ? task.w_req_cnt : task.r_req_cnt) == 16);
     }
+    /* A rejected offset-info request is not propagated: nothing is copied and
+     * the task goes on without those register offsets. */
     struct rkvenc_task task = {.hw_info = &hw};
-    msgs.reqs[0].cmd = MPP_CMD_SET_REG_ADDR_OFFSET;
-    freed = 0;
-    assert(rkvenc_extract_task_msg(&session, &task, &msgs) == -EINVAL);
-    assert(freed == 1);
+    hw.reg_class = 1;
+    msgs.reqs[0] = (struct mpp_request){.cmd = MPP_CMD_SET_REG_ADDR_OFFSET,
+                                        .size = 1, .data = elements};
+    copies = 0;
+    assert(rkvenc_extract_task_msg(&session, &task, &msgs) == 0);
+    assert(copies == 0 && task.off_inf.cnt == 0);
+    msgs.reqs[0].size = sizeof(elements[0]);
+    assert(rkvenc_extract_task_msg(&session, &task, &msgs) == 0);
+    assert(copies == 1 && task.off_inf.cnt == 1);
     return 0;
 }

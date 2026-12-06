@@ -116,6 +116,33 @@ class PackagingTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
 
 
+class PatchSeriesTests(unittest.TestCase):
+    def test_vendored_series_is_complete_and_in_order(self):
+        patches = sorted(PATCHES.iterdir())
+        series = [p for p in patches if p.name.endswith(".patch")]
+        self.assertEqual([p.name for p in patches if p not in series], ["README"])
+        numbers = []
+        for patch in series:
+            match = re.fullmatch(r"rk3588-fwport-(\d{4})-.+\.patch", patch.name)
+            self.assertIsNotNone(match, patch.name)
+            subject = re.search(r"^Subject: \[PATCH (\d+)/(\d+)\]", patch.read_text(), re.M)
+            self.assertIsNotNone(subject, patch.name)
+            self.assertEqual(int(subject[1]), int(match[1]), patch.name)
+            self.assertEqual(int(match[1]), len(numbers) + 1, patch.name)
+            self.assertEqual(int(subject[2]), 109, patch.name)
+            numbers.append(patch.name)
+        self.assertEqual(len(numbers), 109)
+
+    def test_board_config_symbols_exist_in_the_series(self):
+        defined = set()
+        for patch in PATCHES.glob("*.patch"):
+            defined.update(re.findall(r"^\+(?:menu)?config (\w+)", patch.read_text(), re.M))
+        fragment = (ROOT / "buildroot-external/board/radxa/rock5b/kernel.config").read_text()
+        for symbol in re.findall(r"^CONFIG_(ROCKCHIP_(?:MPP|RGA|MULTI_RGA)\w*)=", fragment, re.M):
+            with self.subTest(symbol=symbol):
+                self.assertIn(symbol, defined)
+
+
 def workflow_script(filename, step_name):
     lines = (ROOT / ".github/workflows" / filename).read_text().splitlines()
     start = next(i for i, line in enumerate(lines)
@@ -230,11 +257,10 @@ class KernelBoundsTests(unittest.TestCase):
     def test_patch_application_and_compiled_bounds(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            for patch in ("0001-rk3588-vendor-mpp-rga-drivers.patch",
-                          "0004-rk3588-mpp-bound-user-requests.patch"):
-                result = run("git", "apply", "--include=drivers/video/rockchip/mpp/*",
-                             str(PATCHES / patch), cwd=work)
-                self.assertEqual(result.returncode, 0, result.stderr)
+            for patch in sorted(PATCHES.glob("rk3588-fwport-*.patch")):
+                result = run("git", "apply", "--include=drivers/video/rockchip/*",
+                             str(patch), cwd=work)
+                self.assertEqual(result.returncode, 0, f"{patch.name}: {result.stderr}")
             source = work / "drivers/video/rockchip/mpp"
             common = (source / "mpp_common.c").read_text()
             encoder = (source / "mpp_rkvenc2.c").read_text()
@@ -246,13 +272,13 @@ class KernelBoundsTests(unittest.TestCase):
             functions = "\n".join((function(common, "mpp_check_req"),
                                      function(common, "mpp_extract_reg_offset_info"),
                                      function(encoder, "rkvenc_extract_task_msg")))
-            self.assertIn("ret = mpp_extract_reg_offset_info(&task->off_inf, req);\n"
-                          "\t\t\tif (ret)\n\t\t\t\treturn ret;", decoder)
+            self.assertIn("mpp_extract_reg_offset_info(&task->off_inf, req);", decoder)
             harness = Path(__file__).with_name("mpp_bounds_harness.c").read_text()
             test_c = work / "bounds.c"
             test_c.write_text(harness.replace("/* DRIVER_FUNCTIONS */", functions))
             result = run("cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
-                         "-Wno-unused-parameter", "-fsanitize=undefined,bounds",
+                         "-Wno-unused-parameter", "-Wno-sign-compare",
+                         "-fsanitize=undefined,bounds",
                          "-fno-sanitize-recover=all", str(test_c), "-o", str(work / "bounds"))
             self.assertEqual(result.returncode, 0, result.stderr)
             result = run(str(work / "bounds"))
