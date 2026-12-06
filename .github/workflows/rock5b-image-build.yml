@@ -357,7 +357,10 @@ jobs:
                      CONFIG_ROCKCHIP_MPP_RKVDEC2 CONFIG_ROCKCHIP_MPP_IEP2 \
                      CONFIG_ROCKCHIP_MPP_AV1DEC CONFIG_ROCKCHIP_MULTI_RGA \
                      CONFIG_DRM_PANTHOR CONFIG_PWM_ROCKCHIP CONFIG_SENSORS_PWM_FAN \
-                     CONFIG_ROCKCHIP_THERMAL CONFIG_MODULES; do
+                     CONFIG_ROCKCHIP_THERMAL CONFIG_MODULES CONFIG_MFD_RK8XX_SPI \
+                     CONFIG_DRM_DW_HDMI_QP CONFIG_ROCKCHIP_DW_HDMI_QP \
+                     CONFIG_PHY_ROCKCHIP_SAMSUNG_HDPTX CONFIG_PHY_ROCKCHIP_USBDP \
+                     CONFIG_TYPEC_TCPM CONFIG_TYPEC_FUSB302; do
               grep -q "^${s}=y$" "${kcfg}" || { echo "::error::kernel ${s} is not =y in the image build"; fail=1; }
             done
             grep -qE '^CONFIG_DRM_ACCEL_ROCKET=(y|m)$' "${kcfg}" && {
