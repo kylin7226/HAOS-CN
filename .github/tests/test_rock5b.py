@@ -89,6 +89,7 @@ class PackagingTests(unittest.TestCase):
     def test_firmware_and_optional_runtime(self):
         config = (ROOT / "buildroot-external/configs/rock5b_defconfig").read_text()
         self.assertIn("BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF=y", config)
+        self.assertIn("BR2_PACKAGE_LINUX_FIRMWARE_RTL_8169=y", config)
         self.assertNotIn("BR2_PACKAGE_LIBRKNNRT=y", config)
         self.assertNotIn("select BR2_PACKAGE_LIBRKNNRT",
                          (ROOT / "buildroot-external/package/rknpu/Config.in").read_text())
@@ -192,6 +193,12 @@ class WorkflowTests(unittest.TestCase):
             env["STAGE"] = "full"
             self.assertNotEqual(run("bash", "-c", script, env=env).returncode, 0)
             firmware = base / "target/usr/lib/firmware/arm/mali/arch10.8/mali_csffw.bin"
+            firmware.parent.mkdir(parents=True)
+            firmware.touch()
+            result = run("bash", "-c", script, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("rtl8125b-2.fw", result.stdout + result.stderr)
+            firmware = base / "target/usr/lib/firmware/rtl_nic/rtl8125b-2.fw"
             firmware.parent.mkdir(parents=True)
             firmware.touch()
             result = run("bash", "-c", script, env=env)

@@ -271,7 +271,8 @@ jobs:
           # itself. The MPP/RGA drivers, Panthor (GPU) and pwm-fan + thermal
           # (fan control) are compiled INTO the kernel by
           # board/radxa/rock5b/kernel.config, so there is no package for them.
-          for s in BR2_PACKAGE_RKNPU BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF BR2_LINUX_KERNEL; do
+          for s in BR2_PACKAGE_RKNPU BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF \
+                   BR2_PACKAGE_LINUX_FIRMWARE_RTL_8169 BR2_LINUX_KERNEL; do
             grep -q "^${s}=y$" "${cfg}" || {
               echo "::error::Required driver or firmware configuration ${s} was dropped"; fail=1; }
           done
@@ -408,6 +409,10 @@ jobs:
           if [ "${want_img}" = 1 ]; then
             if ! firmware=$(find /mnt/output/target -path '*/firmware/arm/mali/arch*/mali_csffw.bin' -type f -print -quit) || [ -z "${firmware}" ]; then
               echo "::error::Panthor CSF firmware is missing from the rootfs"
+              fail=1
+            fi
+            if ! firmware=$(find /mnt/output/target -path '*/firmware/rtl_nic/rtl8125b-2.fw' -type f -print -quit) || [ -z "${firmware}" ]; then
+              echo "::error::Realtek rtl8125b-2.fw NIC firmware is missing from the rootfs"
               fail=1
             fi
             ls -la /mnt/output/images/ || true
