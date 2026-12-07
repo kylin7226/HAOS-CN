@@ -2,7 +2,24 @@
 
 Buildroot applies every `*.patch` here to the kernel pinned by
 `configs/rock5b_defconfig` (`BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.18.58"`),
-in filename order: `rk3588-fwport-0001` through `rk3588-fwport-0109`.
+in filename order: the vendored `rk3588-fwport-0001` through
+`rk3588-fwport-0109`, followed by this port's own `rock5b-0001`.
+
+## Patches of this port
+
+These are written and maintained here, not imported from ysp. When the ysp
+series is replaced (see below), they stay.
+
+`rock5b-0001-ASoC-rate-limit-the-error-message-of-snd_soc_ret.patch`:
+`snd_soc_ret()` prints every ASoC operation error. While no display is
+attached, the `dw-hdmi-qp` audio DAI returns `-ENODEV` from every `prepare`
+(there is no TMDS clock), and PulseAudio, running in a container, re-opens the
+two HDMI sound cards about once a millisecond. The serial console was flooded
+with about a thousand `ASoC error (-19)` lines a second. The patch limits that
+call site to ten messages a minute; the first errors are still reported.
+
+Confirm on the board, with no monitor attached: `dmesg | grep -c "ASoC error"`
+must grow by at most ten lines a minute.
 
 ## What the series provides
 

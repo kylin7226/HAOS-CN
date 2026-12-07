@@ -4,7 +4,7 @@
 必须遵守的规则、改完如何验证，以及已经踩过的坑。技术细节不在这里展开，见
 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
-- 本文件最后核对：2026-12-06，对应提交 `c23a0df`。
+- 本文件最后核对：2026-12-07，对应提交 `efcd3a5`（及之后的工作区改动）。
 - 本文件与代码不一致时，以代码和 CI 为准，并顺手修正本文件。
 
 ## 先读什么
@@ -30,17 +30,17 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 
 `rock5b-port` 分支为此要做的事情，以及目前的进度：
 
-| 目标 | 具体要求 | 进度（2026-12-06） |
+| 目标 | 具体要求 | 进度（2026-12-07） |
 |------|----------|--------------------|
-| 板级移植可用 | 内核、U-Boot、分区布局、启动脚本和构建配置齐全，能生成完整镜像 | CI 构建通过，实机未验证 |
-| 硬件能力可用 | 视频编解码（MPP）、2D 加速（RGA）、GPU、风扇温控、NPU 都能工作 | CI 构建通过，实机未验证 |
+| 板级移植可用 | 内核、U-Boot、分区布局、启动脚本和构建配置齐全，能生成完整镜像 | 实机已从 eMMC 启动 |
+| 硬件能力可用 | 视频编解码（MPP）、2D 加速（RGA）、GPU、风扇温控、NPU 都能工作 | 驱动均已编译；GPU 修复待实机确认，其余未实测 |
 | 使用主线内核 | 不使用 Rockchip 的 BSP 内核，厂商驱动以补丁方式前向移植到主线 | 已采用 Linux 6.18.58 |
 | CI 可以在 fork 上独立运行 | 不依赖私有脚本仓库；只有完整镜像的签名需要密钥 | 已实现 |
 | 发布的镜像可以回滚 | 每个镜像都有签名、在线升级包和校验值；保留按日期命名的历史版本 | 已实现 |
 | 自动跟进官方版本 | 官方发布新的正式版后，自动构建对应的 stable 镜像 | 已实现，尚未经历一次官方新版本 |
 | 修改范围受控 | 只新增 Rock 5B 相关内容，不改上游已有的板级目录 | 只改动了两个上游工作流和 `.gitignore` |
-| 文档齐全 | clone 之后可以快速修订和使用，AI 工具可以接手 | 本轮已补齐，实机验证命令待补 |
-| 实机验证通过 | 启动、网络、各项硬件功能和在线升级在板子上确认可用 | 未开始 |
+| 文档齐全 | clone 之后可以快速修订和使用，AI 工具可以接手 | 已补齐；实机验证命令目前只覆盖 GPU 和串口日志 |
+| 实机验证通过 | 启动、网络、各项硬件功能和在线升级在板子上确认可用 | 已确认启动、网络和 Home Assistant Core；其余未验证 |
 
 判断一项改动是否符合这些目标时，可以用下面几条衡量：
 
@@ -55,17 +55,20 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
   提交规范也是这样要求的。
 - **每次发布的镜像都要能追溯到来源。** 镜像对应的确切提交、上游版本和签名证书要
   记录在 `build-info.txt` 中。
+- **依赖固件的驱动要考虑加载时机。** HAOS 没有 initramfs，内建的驱动在根文件系统挂载
+  之前初始化，读不到放在根文件系统里的固件，也不会重试。这类驱动要编译为模块。
 
 ## 内核上的变更
 
-对照基准是官方 home-assistant/operating-system 的 18.5 版本。本分支**没有修改内核
-源码，也没有更换内核版本**，内核上的变更只有下面三类。
+对照基准是官方 home-assistant/operating-system 的 18.5 版本。除了下面第 1 条的板级
+补丁之外，本分支**没有修改内核源码，也没有更换内核版本**，内核上的变更只有下面三类。
 
-1. **新增板级内核补丁。** `buildroot-external/board/radxa/rock5b/patches/linux/` 下的
-   109 个补丁 `rk3588-fwport-0001..0109`，来自上游 ysp 仓库，原样引入，没有逐个修改
+1. **新增板级内核补丁。** `buildroot-external/board/radxa/rock5b/patches/linux/` 下有两类
+   补丁。109 个补丁 `rk3588-fwport-0001..0109` 来自上游 ysp 仓库，原样引入，没有逐个修改
    补丁原文。它们提供 RK3588 的视频编解码、图像增强、AV1 解码、RGA 驱动、IOMMU 支持，
-   以及这些驱动需要的设备树节点。官方的三个全局内核补丁（ipv6、vlan、btusb）保持原样，
-   先于板级补丁应用。
+   以及这些驱动需要的设备树节点。另有 1 个本分支自己维护的补丁 `rock5b-0001`，它给 ASoC
+   的错误日志加上限速，避免没接显示器时串口被刷屏（原因见「踩过的坑」）。官方的三个
+   全局内核补丁（ipv6、vlan、btusb）保持原样，先于板级补丁应用。
 2. **追加内核配置片段。** 在官方基础配置和官方配置片段之后，追加板级的
    `kernel.config`，按功能分为以下几组：
 
@@ -73,7 +76,7 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
    |------|----------|
    | 视频编解码（MPP） | `ROCKCHIP_MPP_SERVICE`、`ROCKCHIP_MPP_PROC_FS`、`ROCKCHIP_MPP_RKVENC2`、`ROCKCHIP_MPP_RKVDEC2`、`ROCKCHIP_MPP_IEP2`、`ROCKCHIP_MPP_AV1DEC` |
    | 2D 加速 | `ROCKCHIP_MULTI_RGA`、`ROCKCHIP_RGA_ASYNC`、`ROCKCHIP_RGA_DEBUG_FS` |
-   | GPU | `DRM_PANTHOR`；关闭主线的 Rocket NPU 驱动 `DRM_ACCEL_ROCKET` |
+   | GPU | `DRM_PANTHOR`（编译为模块）；关闭主线的 Rocket NPU 驱动 `DRM_ACCEL_ROCKET` |
    | IOMMU 与内存共享 | `IOMMU_SUPPORT`、`IOMMU_API`、`IOMMU_DMA`、`ROCKCHIP_IOMMU`、`DMA_SHARED_BUFFER`、`DMA_CMA`（256 MB）、`DMABUF_HEAPS_SYSTEM`、`DMABUF_HEAPS_CMA` |
    | 风扇与温控 | `PWM`、`PWM_ROCKCHIP`、`SENSORS_PWM_FAN`、`THERMAL`、`CPU_THERMAL`、`THERMAL_GOV_STEP_WISE`、`ROCKCHIP_THERMAL`、`ARM_SCMI_PROTOCOL`；CPU 频率策略设为 `performance` |
    | NPU 的依赖 | `MODULES`、`MODULE_UNLOAD`、`PM_DEVFREQ`、`DEVFREQ_GOV_SIMPLE_ONDEMAND`、`DEVFREQ_GOV_PERFORMANCE` |
@@ -94,8 +97,9 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 
 - **NPU 驱动是树外模块。** `rknpu.ko` 不在内核源码树里，由软件包 `rknpu` 在内核编译
   完成后针对镜像使用的内核单独编译。
-- **GPU 固件。** 在 `rock5b_defconfig` 中启用了 `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF`，
-  把 Mali CSF 固件装进系统。缺少它时 Panthor 驱动无法初始化 GPU。
+- **GPU 驱动是模块，固件在根文件系统里。** Panthor 编译为模块 `panthor.ko`，由 udev 在
+  根文件系统挂载后加载。`rock5b_defconfig` 中的 `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF`
+  负责把它要读取的 Mali CSF 固件装进系统。
 
 ## 构建配置上的变更
 
@@ -141,7 +145,7 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 | `rockchip-mpp` | rockchip-linux/mpp，标签 `1.1.0` | 从源码编译（CMake），依赖 `libdrm` | 视频编解码的用户态库。其自报的版本号是 1.3.10 |
 | `librga` | airockchip/librga，提交 `2b32edcb`（版本 1.10.6） | 直接安装上游的预编译库和头文件，并自行生成 `librga.pc` | 2D 加速的用户态库。该版本没有发布标签，所以固定到提交 |
 | `ffmpeg-rockchip` | nyanmisaka/ffmpeg-rockchip，提交 `b187bf52` | 从源码编译，启用 `rkmpp`、`rkrga`、`libdrm` | 支持硬件编解码的 FFmpeg。与 Buildroot 自带的 `ffmpeg` 软件包互斥 |
-| `rknpu` | lurenJBD/rk3588-rknn-core，提交 `a6bcdb12` | 作为树外内核模块，针对镜像内核编译 | NPU 内核驱动，提供 `/dev/rknpu` |
+| `rknpu` | lurenJBD/rk3588-rknn-core，提交 `a6bcdb12` | 作为树外内核模块，针对镜像内核编译 | NPU 内核驱动，加载后表现为一个额外的 `/dev/dri/card*`，不创建 `/dev/rknpu` |
 | `librknnrt` | airockchip/rknn-toolkit2，标签 `v2.3.2` | 只下载运行库、头文件和许可证共 5 个文件，直接安装 | NPU 用户态运行库。**可选，默认未启用**，由应用容器自带 |
 
 依赖关系：`ffmpeg-rockchip` 会自动选用 `rockchip-mpp` 和 `librga`。
@@ -186,7 +190,9 @@ Rock 5B 的镜像实际由 `rock5b-image-build.yml` 构建，不经过 `Builder.
 5. **本地环境不使用 sudo，也不假设有 `gh` 命令或 GitHub 令牌。** 需要这些权限的步骤
    交给用户，或改用不需要权限的方式。
 6. **操作被权限策略拦截时，不要换方式重试同一操作**，向用户说明原因。
-7. **没有在实机上验证过的内容，在文档和汇报中必须写明。** 目前整个移植都未经实机验证。
+7. **没有在实机上验证过的内容，在文档和汇报中必须写明。** 已在实机上确认的只有启动、
+   有线网络、Home Assistant Core 运行，以及若干驱动完成了初始化；清单见板级 README 的
+   「验证状态与已知限制」。
 8. **只做被要求的改动。** 不顺手重构，不修改与任务无关的板级目录（`panther`、`sonoff`、
    `orangepi` 等属于上游 HAOS-CN）。
 
@@ -276,8 +282,9 @@ python3 -m unittest discover -s .github/tests -v
 - **应用顺序**：先应用官方 `buildroot-external/patches/linux/`，再应用板级
   `patches/linux/`。
 - **更新补丁系列时要整体替换。** 上游 ysp 会频繁变基并重新编号，不能混用两次导出的
-  补丁。替换后还要修改 `.github/tests/test_rock5b.py` 中写死的补丁数量（`109`，共两处），
-  否则单元测试会失败。
+  补丁。替换时只替换 `rk3588-fwport-*.patch`，本分支自己的 `rock5b-*.patch` 保留。替换后
+  还要修改 `.github/tests/test_rock5b.py` 中写死的 ysp 补丁数量（`109`，共两处）；新增本分支
+  自己的补丁时，要把文件名登记到同一测试的 `OWN_PATCHES`，否则单元测试会失败。
 - **内核大版本不能随意升级。** 官方全局补丁和板级补丁都针对 6.18.x。升级小版本时，
   `rock5b_defconfig` 中的内核版本和 `rock5b-kernel-verify.yml` 中的 `KVER` 要一起改。
 - **stable 构建不会重复构建已完成的版本。** 如果 `rock5b-<版本>` 已包含全部四个文件，
@@ -286,9 +293,21 @@ python3 -m unittest discover -s .github/tests -v
 - **Buildroot 的哈希校验文件必须以包名命名。** 文件名要写成 `<包名>.hash`，文件里每条
   校验值的归档名必须与实际下载的文件名一致。命名不对时 Buildroot 会静默跳过校验，
   构建照样成功，所以「构建通过」不能证明下载内容经过校验。
-- **启用 Panthor 时必须同时启用 Mali CSF 固件。** 只打开 `CONFIG_DRM_PANTHOR` 时驱动会被
-  编译进去，但 GPU 因为缺少固件无法初始化。`rock5b_defconfig` 中的
-  `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF` 负责安装这份固件，不要去掉。
+- **启用 Panthor 时必须同时启用 Mali CSF 固件，并把驱动编译为模块。** 只打开
+  `CONFIG_DRM_PANTHOR` 时驱动会被编译进去，但 GPU 仍不会初始化：一是缺少固件
+  （由 `rock5b_defconfig` 中的 `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF` 安装，不要去掉）；
+  二是驱动内建时在根文件系统挂载前初始化，读不到固件，也不会重试。实机上表现为
+  `dmesg` 里有固件加载失败的记录，`/sys/class/drm/` 下没有 GPU 对应的 `card`。所以板级
+  片段里写的是 `CONFIG_DRM_PANTHOR=m`，两个工作流会检查 `panthor.ko` 被编译并安装进镜像。
+- **没接显示器时 HDMI 音频会刷屏。** 容器里的 PulseAudio 会反复打开两路 HDMI 声卡，
+  而没接显示器时 HDMI 音频驱动每次都返回 `-ENODEV`，内核日志每秒增加约一千行，串口
+  无法正常使用。板级补丁 `rock5b-0001` 把这条日志限制为每分钟 10 条。遇到类似的刷屏，
+  先用 `for p in /proc/[0-9]*; do ls -l $p/fd 2>/dev/null | grep -q /dev/snd && echo "$p $(cat $p/comm)"; done`
+  这样的命令找出占用设备的进程，再用 `cat /proc/<pid>/cgroup` 判断它在主机上还是在容器里；
+  在容器里时，改主机的配置是无效的。
+- **驱动提供什么设备节点要以实机为准。** `rknpu` 包的说明曾经写著可以用 `ls /dev/rknpu*`
+  验证，而实机上这个驱动注册的是 DRM 设备，根本没有 `/dev/rknpu`。写验证命令之前先在
+  板子上执行一遍。
 - **官方基础内核配置面向 RK3566 板，RK3588 新增设备的驱动要逐项确认。** 确认时不能只看
   总开关，还要看接口驱动。Rock 5B 的电源管理芯片 RK806 挂在 SPI 上，基础配置只开了
   `CONFIG_MFD_RK8XX_I2C`，缺少 `CONFIG_MFD_RK8XX_SPI` 时稳压器全部缺失，eMMC 和 SD 卡
@@ -299,24 +318,23 @@ python3 -m unittest discover -s .github/tests -v
   基础配置里 `CONFIG_TYPEC=m` 而全部变成模块，要连同 `CONFIG_TYPEC=y` 一起写。改板级
   配置后先看 `rock5b-kernel-verify` 的「Check critical config symbols」步骤，再触发完整构建。
 
-## 当前状态（2026-12-06）
+## 当前状态（2026-12-07）
 
-- 最新提交开启 RK806 电源管理芯片的 SPI 驱动（修复无法启动），并开启 HDMI 输出和 USB-C
-  接口的驱动。`389f92a` 之后，`cc02b21` 的 `rock5b-kernel-verify` 失败：USB-C 的三个符号
-  在最终配置里是 `=m`，随后补上 `CONFIG_TYPEC=y`。内核补丁仍为上游 ysp 的 109 个补丁，
-  自 `c23a0df` 起未再改动。
-- 实机串口日志（2026-12-06，镜像 `haos_rock5b-18.5.dev476273582910001`）显示：DDR 初始化、
-  SPL、ATF、U-Boot 和内核启动都正常，内核停在 `Waiting for root device`，原因是上面说的
-  驱动缺失。
-- `rock5b-image-build`（`full` 阶段）上一次在 `c8db685` 上通过，运行编号为 `47627358291`。
-  该运行产出的镜像不能启动。
-- 包含启动修复的镜像要等最新提交的构建完成并发布后才会在 `rock5b-dev` 上。
+- 提交 `efcd3a5` 构建的镜像（运行编号 `47650467426`）已在实机上从 eMMC 启动，有线网络和
+  Home Assistant Core（2026.12.0）正常。启动修复（RK806 的 SPI 驱动）由此确认有效。
+- 该镜像有两个问题，已在本轮修改，**修复后的镜像还没有在实机上确认**：
+  - GPU 没有初始化。Panthor 原先内建在内核里，在根文件系统挂载前读不到固件。现已改为
+    模块（`CONFIG_DRM_PANTHOR=m`），两个工作流的检查同步调整。
+  - 没接显示器时串口被 HDMI 音频的错误日志刷屏。已新增板级补丁 `rock5b-0001` 限制日志
+    频率。上游 ysp 的 109 个补丁自 `c23a0df` 起未再改动。
+- `rock5b-image-build`（`full` 阶段）上一次在 `efcd3a5` 上通过，运行编号为 `47650467426`。
 
 未完成的事项：
 
-- 启动修复还没有在实机上验证。网络、GPU、风扇、编解码、NPU 和在线升级也都未验证。
-- 板级 README 还没有给出各项功能在实机上的验证命令。补充时按功能分组，使用只读命令，
-  并说明每种输出分别意味着什么。
+- 上述两项修复等待新镜像构建完成后的实机确认。
+- GPU 的实际使用、风扇、编解码、NPU 的实际使用和在线升级都未验证。
+- 板级 README 的实机验证命令目前只覆盖 GPU 和串口日志，其余功能待补。补充时按功能分组，
+  使用只读命令，并说明每种输出分别意味着什么。
 - `rock5b-dev` 上 2026-11-14、2026-11-15 的镜像由临时密钥签名，不应再使用，是否删除
   由用户决定。
 - `rock5b-stable` 和 `rock5b-18.5` 的镜像仍是迁移补丁之前构建的，等官方发布下一个

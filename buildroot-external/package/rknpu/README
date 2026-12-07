@@ -21,5 +21,10 @@ Runtime pairing: `librknnrt` v2.3.2 is an optional package
 normally bring their own runtime inside their container). Verify after boot:
 
     modinfo rknpu ; dmesg | grep -i rknpu
-    ls /dev/rknpu*
     cat /sys/class/devfreq/fdab0000.npu/cur_freq
+
+The driver registers a DRM accelerator device, not a `/dev/rknpu` node: a
+loaded module shows up as an extra `/dev/dri/card*` (`[drm] Initialized rknpu
+0.9.8 for rknpu on minor 1` in the kernel log), next to `card0`, which is the
+display controller. Running a model through `librknnrt.so` has not been
+tested on this image.

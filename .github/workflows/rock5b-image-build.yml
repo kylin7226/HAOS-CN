@@ -370,7 +370,7 @@ jobs:
               ls -la ${f} 2>/dev/null || { echo "::error::missing kernel artifact: ${f}"; fail=1; }
             done
             # The kernel-side pieces the port must ship: vendor MPP/RGA/IEP2/AV1 built in,
-            # Panthor GPU, pwm-fan + thermal, and Rocket kept off for rknpu.
+            # Panthor GPU driver (a module), pwm-fan + thermal, and Rocket kept off for rknpu.
             kcfg=$(echo /mnt/output/build/linux-*/.config | awk '{print $1}')
             for s in CONFIG_ROCKCHIP_MPP_SERVICE CONFIG_ROCKCHIP_MPP_RKVENC2 \
                      CONFIG_ROCKCHIP_MPP_RKVDEC2 CONFIG_ROCKCHIP_MPP_IEP2 \
@@ -380,8 +380,21 @@ jobs:
                      CONFIG_DRM_DW_HDMI_QP CONFIG_ROCKCHIP_DW_HDMI_QP \
                      CONFIG_PHY_ROCKCHIP_SAMSUNG_HDPTX CONFIG_PHY_ROCKCHIP_USBDP \
                      CONFIG_TYPEC_TCPM CONFIG_TYPEC_FUSB302; do
-              grep -q "^${s}=y$" "${kcfg}" || { echo "::error::kernel ${s} is not =y in the image build"; fail=1; }
+              if [ "${s}" = CONFIG_DRM_PANTHOR ]; then
+                grep -qE "^${s}=[ym]$" "${kcfg}" || { echo "::error::kernel ${s} is neither built in nor a module in the image build"; fail=1; }
+              else
+                grep -q "^${s}=y$" "${kcfg}" || { echo "::error::kernel ${s} is not =y in the image build"; fail=1; }
+              fi
             done
+            # Panthor is a module so that it probes after the root fs (and with it the
+            # Mali CSF firmware) is available; a module missing from the image leaves
+            # the GPU dead exactly like the built-in form did.
+            if grep -q "^CONFIG_DRM_PANTHOR=m$" "${kcfg}"; then
+              if ! module=$(find /mnt/output/target/lib/modules -type f -name 'panthor.ko*' -print -quit) \
+                 || [ -z "${module}" ]; then
+                echo "::error::panthor.ko was not installed into the target rootfs"; fail=1
+              fi
+            fi
             grep -qE '^CONFIG_DRM_ACCEL_ROCKET=(y|m)$' "${kcfg}" && {
               echo "::error::CONFIG_DRM_ACCEL_ROCKET is enabled in the image kernel; it would bind the rknn-core DT nodes instead of rknpu.ko"; fail=1; }
             echo "--- rknpu.ko (out-of-tree NPU module) ---"

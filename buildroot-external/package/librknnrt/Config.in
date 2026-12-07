@@ -6,6 +6,6 @@ config BR2_PACKAGE_LIBRKNNRT
 	help
 	  Rockchip RKNN runtime (librknnrt.so) for the RK3588 NPU.
 	  Prebuilt aarch64 library plus C API headers from airockchip
-	  rknn-toolkit2. Requires the rknpu kernel driver (/dev/rknpu).
+	  rknn-toolkit2. Requires the rknpu kernel driver (package/rknpu).
 
 	  https://github.com/airockchip/rknn-toolkit2

@@ -175,7 +175,7 @@ BR2_PACKAGE_ROCKCHIP_BLOBS_TPL="bin/rk35/rk3588_ddr_lp4_2112MHz_lp5_2736MHz_v1.1
 # --- RK3588 media/AI stack ---
 # Kernel-side MPP/RGA drivers build in-tree from the ysp forward-port patches
 # in board/radxa/rock5b/patches/linux/ (see that dir's README). GPU is mainline
-# Panthor (CONFIG_DRM_PANTHOR in board/radxa/rock5b/kernel.config); no libmali
+# Panthor (CONFIG_DRM_PANTHOR=m in board/radxa/rock5b/kernel.config); no libmali
 # blob. RKNPU stays an out-of-tree module (lurenJBD mainline port). The Rock 5B
 # fan is kernel pwm-fan + thermal from the mainline board DT (no patch needed).
 BR2_PACKAGE_ROCKCHIP_MPP=y

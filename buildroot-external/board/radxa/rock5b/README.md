@@ -5,9 +5,9 @@
 之上叠加 `buildroot-external/`。其余文件（`scripts/`、`ota/`、`meta`、
 Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里维护。
 
-> **验证状态**：目前只完成了 CI 验证（补丁应用、内核配置、内核与 DTB
-> 编译、完整镜像构建）。**尚未在实机上验证**；刷写步骤由镜像布局配置
-> 推导而来，详见文末「验证状态与已知限制」。
+> **验证状态**：镜像已在实机上启动，有线网络和 Home Assistant Core 可用；启动、
+> 网卡等驱动在内核日志中完成初始化。GPU、HDMI 音频日志限速的修复，以及风扇、
+> 硬件编解码、NPU 和在线升级，还没有在实机上确认，详见文末「验证状态与已知限制」。
 
 ## 板级目录文件说明
 
@@ -15,7 +15,7 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 |------|------|
 | `meta` | 板级元数据：`BOARD_ID=rock5b`、引导方式 `uboot`、内核文件 `Image`、混合分区表（hybrid）、boot 分区 16M、SPL 区域 16M、Supervisor 架构 `aarch64`（机型 `qemuarm-64`） |
 | `kernel.config` | 内核配置片段，与官方基础配置合并。包含存储、网络、电源管理芯片（SPI 接口）、HDMI、USB-C、IOMMU、MPP/RGA、Panthor、风扇、NPU 依赖等选项 |
-| `patches/linux/` | 内核补丁系列 `rk3588-fwport-0001..0109`，说明见 [patches/linux/README](patches/linux/README) |
+| `patches/linux/` | 内核补丁：上游 ysp 的 `rk3588-fwport-0001..0109`，加本移植自己的 `rock5b-0001`（ASoC 错误日志限速），说明见 [patches/linux/README](patches/linux/README) |
 | `uboot.config` | U-Boot 配置片段：LED、NVMe/PCIe/SCSI 支持、Realtek/Gigadevice PHY |
 | `uboot-boot.ush` | 生成 `boot.scr` 的脚本：A/B 槽位选择与启动计数、读取 `haos-config.txt` 与 `cmdline.txt`、加载 `rk3588-rock-5b.dtb` 和设备树覆盖、`booti` 启动内核 |
 | `cmdline.txt` | 追加到内核命令行的内容：串口控制台 `ttyS2,1500000n8` 和 `tty0` |
@@ -51,7 +51,7 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 | IOMMU | Verisilicon IOMMU 提供者和 Rockchip IOMMU | 补丁系列、`CONFIG_ROCKCHIP_IOMMU` |
 | NPU | `rknpu.ko`（lurenJBD/rk3588-rknn-core 主线移植版） | [`package/rknpu`](../../../package/rknpu/README)，树外模块 |
 | 用户态库 | `librockchip_mpp` 1.1.0、`librga` 1.10.6、`ffmpeg-rockchip` | [`package`](../../../package) |
-| GPU | 主线 Panthor 驱动 Mali-G610，不使用 libmali 闭源库；系统不自带 Mesa，由容器提供 | `CONFIG_DRM_PANTHOR` |
+| GPU | 主线 Panthor 驱动 Mali-G610，不使用 libmali 闭源库；系统不自带 Mesa，由容器提供。驱动编译为模块 `panthor.ko`，原因见下文 | `CONFIG_DRM_PANTHOR=m` |
 | 显示 | Rockchip VOP DRM | `CONFIG_DRM_ROCKCHIP` |
 | 风扇 | 内核 `pwm-fan` + thermal，直接使用主线 6.18 板级设备树中已有的节点，无需补丁 | `CONFIG_SENSORS_PWM_FAN` 等 |
 | 有线网络 | 2.5GbE Realtek RTL8125BG（`r8169`） | `kernel.config` |
@@ -158,11 +158,17 @@ python3 -m unittest discover -s .github/tests -v
 
 版本号的含义：stable 镜像使用官方版本号；dev 镜像为 `<上游版本>.dev<run_id><attempt>`。
 
-## 刷写（未实机验证）
+Panthor 驱动编译为模块而不是内建在内核里。驱动在初始化显卡时要读取固件
+`mali_csffw.bin`（由 `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF` 安装到根文件系统），
+而 HAOS 没有 initramfs：内建时驱动在根文件系统挂载之前就初始化，读不到固件，
+之后也不会重试，GPU 一直处于未初始化状态。编译为模块后，由 udev 在根文件系统
+挂载之后加载。两个工作流会检查该模块确实被编译并安装进了镜像。
 
-> 以下步骤根据镜像布局配置（`partition-spl-spl.cfg`、`image-spl-spl.cfg`、
-> `meta`）推导，**尚未在实机上验证**。首次刷写前请先阅读文末的
-> 「验证状态与已知限制」。
+## 刷写（步骤未按文档逐条执行）
+
+> 系统已在实机上从 eMMC 启动。但下面的步骤是根据镜像布局配置（`partition-spl-spl.cfg`、
+> `image-spl-spl.cfg`、`meta`）推导的，**没有按文档逐条执行过**。首次刷写前请先阅读
+> 文末的「验证状态与已知限制」。
 
 1. 从 Releases 下载 `haos_rock5b-<版本>.img.xz`、`SHA256SUMS.rock5b` 和 `build-info.txt`，
    放在同一目录后核对校验值：
@@ -239,22 +245,52 @@ python3 -m unittest discover -s .github/tests -v
 
 ### 已由 CI 验证
 
-- 109 个补丁能干净地应用到 Linux 6.18.58，与官方全局补丁不冲突。
+- 109 个上游补丁和本移植的 1 个补丁能干净地应用到 Linux 6.18.58，与官方全局补丁不冲突。
 - `kernel.config` 要求的符号在最终内核配置中生效。
-- 内核 `Image` 和 `rk3588-rock-5b.dtb` 编译通过。
-- 完整镜像构建成功，`rknpu.ko` 针对新内核编译并安装到镜像。
+- 内核 `Image`、`rk3588-rock-5b.dtb` 和模块 `panthor.ko` 编译通过。
+- 完整镜像构建成功，`rknpu.ko` 和 `panthor.ko` 针对新内核编译并安装到镜像。
 - 每个发布镜像的 `build-info.txt` 中记录了签名证书指纹。
+
+### 已在实机上确认
+
+2026-12-07 使用提交 `efcd3a5` 构建的 dev 镜像（运行编号 `47650467426`），确认了以下各项：
+
+- 系统从 eMMC 启动到登录提示符，eMMC 以 HS400 模式工作。
+- 2.5GbE 网卡 `enP4p65s0` 完成初始化。
+- `ha core info` 返回 Core 版本 `2026.12.0`，机型 `qemuarm-64`，状态为已启动。
+- `rknpu.ko` 被自动加载，内核日志显示 NPU 的三个核心已识别。这只说明驱动加载成功，
+  不代表 NPU 能运行模型。
+- 内核日志显示视频编解码、RGA、AV1 解码、IEP2 和音频编解码器的驱动完成了初始化。
+  实际编解码没有测试。
 
 ### 尚未在实机上验证
 
 以下各项都**没有在 Rock 5B 实机上测试过**，使用前请自行确认：
 
-- 系统能否启动，包括从 SD 卡、eMMC 和 NVMe 启动。
-- 有线网络、首次初始化、Supervisor 和加载项是否正常工作。
-- GPU（Panthor）、风扇和温控。
-- 视频编解码（MPP）、2D 加速（RGA）、NPU 是否可用。
+- GPU（Panthor）。此前构建的镜像中 GPU 没有初始化，原因和修复见上文；修复后的镜像
+  还没有上机确认。
+- 没接显示器时串口不再被 HDMI 音频的错误日志刷屏（由补丁 `rock5b-0001` 修复，
+  还没有上机确认）。
+- 从 SD 卡和 NVMe 启动。
+- 风扇和温控。
+- 视频编解码（MPP）、2D 加速（RGA）和 NPU 的实际使用。
 - 在线升级（RAUC）能否成功。
 - 「刷写」一节中的步骤。
+
+在设备上确认前两项，登录后执行：
+
+```
+lsmod | grep -E "panthor|rknpu"
+dmesg | grep -i -E "panthor|mali"
+ls /sys/class/drm/
+dmesg | grep -c "ASoC error"
+```
+
+- `lsmod` 中出现 `panthor`，且 `dmesg` 中有 Panthor 初始化成功的日志、没有固件加载
+  失败的日志，说明 GPU 已启动。
+- `/sys/class/drm/` 下应比修复前多出一个 `card`（`card0` 是显示控制器，`card1` 是 NPU）。
+- 最后一条统计 ASoC 错误的条数。没接显示器时错误仍会发生，但日志被限制为每分钟最多
+  10 条，所以条数应缓慢增长。修复前的镜像每秒增加约一千条。
 
 ### 已知限制
 
@@ -262,7 +298,10 @@ python3 -m unittest discover -s .github/tests -v
   `haos_rock5b-18.5.dev476273582910001`。原因是内核配置缺少电源管理芯片 RK806 的 SPI 接口
   驱动，eMMC 和 SD 卡控制器拿不到供电控制，内核启动后停在 `Waiting for root device`。
   实机串口日志已确认 DDR 初始化、SPL、U-Boot 和内核启动本身都正常。`389f92a` 加入的修复
-  还没有在实机上验证。
+  已在实机上确认有效。
+- 在 GPU 改为模块（`CONFIG_DRM_PANTHOR=m`）之前构建的镜像可以启动，但 GPU 没有初始化，
+  包括 `rock5b-dev` 上由运行 `47650467426` 构建的镜像。同时，这些镜像在没接显示器时
+  串口会被 HDMI 音频的错误日志持续刷屏。
 - 在提交 `c8db685`（2026-12-06）之前构建的镜像都开启了 EROFS 去重，包括 `rock5b-dev` 上
   早于 `haos_rock5b-18.5.dev476273582910001` 的镜像，以及 `rock5b-stable` 和
   `rock5b-18.5` 中的现有镜像。按上面的原因，这些镜像可能有个别文件无法读取，这一点没有

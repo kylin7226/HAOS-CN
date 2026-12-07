@@ -117,10 +117,18 @@ class PackagingTests(unittest.TestCase):
 
 
 class PatchSeriesTests(unittest.TestCase):
+    # Patches of this port itself, applied after the vendored ysp series.
+    OWN_PATCHES = ["rock5b-0001-ASoC-rate-limit-the-error-message-of-snd_soc_ret.patch"]
+
     def test_vendored_series_is_complete_and_in_order(self):
         patches = sorted(PATCHES.iterdir())
-        series = [p for p in patches if p.name.endswith(".patch")]
-        self.assertEqual([p.name for p in patches if p not in series], ["README"])
+        self.assertEqual([p.name for p in patches if p.suffix != ".patch"], ["README"])
+        self.assertEqual([p.name for p in patches
+                          if p.suffix == ".patch"
+                          and not p.name.startswith("rk3588-fwport-")], self.OWN_PATCHES)
+        for name in self.OWN_PATCHES:
+            self.assertIsNone(re.search(r"^Subject: \[PATCH \d+/\d+\]", (PATCHES / name).read_text(), re.M), name)
+        series = [p for p in patches if p.name.startswith("rk3588-fwport-")]
         numbers = []
         for patch in series:
             match = re.fullmatch(r"rk3588-fwport-(\d{4})-.+\.patch", patch.name)
