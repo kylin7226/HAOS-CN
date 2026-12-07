@@ -196,8 +196,10 @@ jobs:
           make -j"${j}" dtbs  2>&1 | tee -a "${log}"
           rc_dtb=${PIPESTATUS[0]}
           # The one module this port relies on being loadable (see CONFIG_DRM_PANTHOR=m
-          # in the board fragment); "Image" alone never compiles =m objects.
-          make -j"${j}" drivers/gpu/drm/panthor/ 2>&1 | tee -a "${log}"
+          # in the board fragment); "Image" alone never compiles =m objects. The goal must
+          # be the .ko file: a directory goal (drivers/gpu/drm/panthor/) only compiles the
+          # objects and exits 0 without ever linking the module.
+          make -j"${j}" drivers/gpu/drm/panthor/panthor.ko 2>&1 | tee -a "${log}"
           rc_mod=${PIPESTATUS[0]}
           if [ "${rc_img}" -ne 0 ] || [ "${rc_dtb}" -ne 0 ] || [ "${rc_mod}" -ne 0 ]; then
             echo "::error::Kernel build FAILED (Image rc=${rc_img}, dtbs rc=${rc_dtb}, panthor.ko rc=${rc_mod}). Real compiler errors are re-emitted below as annotations and kept in the build-log artifact."
@@ -225,7 +227,12 @@ jobs:
             exit 1
           fi
           ls -la "${dtb}"
-          ls -la drivers/gpu/drm/panthor/panthor.ko
+          ko="drivers/gpu/drm/panthor/panthor.ko"
+          if [ ! -f "${ko}" ]; then
+            echo "::error::${ko} was not produced by the panthor.ko build"
+            exit 1
+          fi
+          ls -la "${ko}"
           echo "Rock 5B kernel + DTB + panthor.ko built OK"
 
       - name: Upload resolved .config + build log (for debugging)
