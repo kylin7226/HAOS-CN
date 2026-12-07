@@ -87,8 +87,17 @@ No fan patch is needed. Mainline v6.18 `rk3588-rock-5b-5bp-5t.dtsi` already
 defines `fan: pwm-fan` (pwm1 ch0, 50000 ns, `cooling-levels = <0 120 150 180
 210 240 255>`, `fan-supply = <&vcc5v0_sys>`) and wires it into `package_thermal`
 with active trips at 55 °C / 65 °C (1 s polling). `CONFIG_SENSORS_PWM_FAN` and
-the thermal symbols in `../../kernel.config` enable the driver. Fan response
-and thermal trips still require verification on the actual board.
+the thermal symbols in `../../kernel.config` enable the driver.
+
+Checked on the board (2026-12-07): the `pwm-fan` cooling device exists with six
+levels, the PWM value rose from 120 to 240 while the SoC went from 60 °C to
+66 °C, `/sys/kernel/debug/pwm` shows PWM channel 0 enabled with a 50000 ns
+period, and GPIO0_C0 is muxed to PWM1 — the same pin and `pwm-fan` setup as
+Radxa's own kernel. The fan header is a 2-pin 5V DC connector switched by this
+PWM signal. The owner of the board watched the fan while the cooling state was
+forced by hand and confirmed that it turns at the top level (PWM 255) and at
+the lowest level (PWM 120). It is a two-wire fan, so there is no tachometer
+input and no RPM value to read.
 
 ## RKNPU note
 

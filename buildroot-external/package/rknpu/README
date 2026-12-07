@@ -26,5 +26,8 @@ normally bring their own runtime inside their container). Verify after boot:
 The driver registers a DRM accelerator device, not a `/dev/rknpu` node: a
 loaded module shows up as an extra `/dev/dri/card*` (`[drm] Initialized rknpu
 0.9.8 for rknpu on minor 1` in the kernel log), next to `card0`, which is the
-display controller. Running a model through `librknnrt.so` has not been
+display controller. On the board (2026-12-07) the module also creates the render
+node `/dev/dri/renderD128` next to `card1`; the two are the NPU's only device
+nodes, and there is no `/dev/rknpu`. `/sys/kernel/debug/rknpu/version` then
+reads `RKNPU driver: v0.9.8`. Running a model through `librknnrt.so` has not been
 tested on this image.

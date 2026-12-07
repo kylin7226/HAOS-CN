@@ -6,8 +6,9 @@
 Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里维护。
 
 > **验证状态**：镜像已在实机上启动，有线网络和 Home Assistant Core 可用；启动、
-> 网卡等驱动在内核日志中完成初始化。GPU、HDMI 音频日志限速的修复，以及风扇、
-> 硬件编解码、NPU 和在线升级，还没有在实机上确认，详见文末「验证状态与已知限制」。
+> 网卡等驱动在内核日志中完成初始化；NPU 驱动能加载并注册设备，风扇会随温度调速，
+> 也会随手动设定的档位转动。GPU、HDMI 音频日志限速的修复，以及硬件编解码、NPU 运行
+> 模型和在线升级，还没有在实机上确认，详见文末「验证状态与已知限制」。
 
 ## 板级目录文件说明
 
@@ -49,12 +50,12 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 | 视频编解码 | RKVENC2（H.264/H.265 编码）、RKVDEC2（H.264/H.265/VP9 解码）、IEP2、AV1 解码，基于 MPP 服务框架 | 补丁系列，内核内置 |
 | 2D 加速 | RGA3 x2 + RGA2（`multi_rga`） | 补丁系列，内核内置 |
 | IOMMU | Verisilicon IOMMU 提供者和 Rockchip IOMMU | 补丁系列、`CONFIG_ROCKCHIP_IOMMU` |
-| NPU | `rknpu.ko`（lurenJBD/rk3588-rknn-core 主线移植版） | [`package/rknpu`](../../../package/rknpu/README)，树外模块 |
+| NPU | `rknpu.ko`（lurenJBD/rk3588-rknn-core 主线移植版），设备节点是 `/dev/dri/card1` 和 `/dev/dri/renderD128`，没有 `/dev/rknpu` | [`package/rknpu`](../../../package/rknpu/README)，树外模块 |
 | 用户态库 | `librockchip_mpp` 1.1.0、`librga` 1.10.6、`ffmpeg-rockchip` | [`package`](../../../package) |
 | GPU | 主线 Panthor 驱动 Mali-G610，不使用 libmali 闭源库；系统不自带 Mesa，由容器提供。驱动编译为模块 `panthor.ko`，原因见下文 | `CONFIG_DRM_PANTHOR=m` |
 | 显示 | Rockchip VOP DRM | `CONFIG_DRM_ROCKCHIP` |
-| 风扇 | 内核 `pwm-fan` + thermal，直接使用主线 6.18 板级设备树中已有的节点，无需补丁 | `CONFIG_SENSORS_PWM_FAN` 等 |
-| 有线网络 | 2.5GbE Realtek RTL8125BG（`r8169`） | `kernel.config` |
+| 风扇 | 内核 `pwm-fan` + thermal，直接使用主线 6.18 板级设备树中已有的节点，无需补丁。风扇接口是 2 针 5V DC 接口，由 PWM1（引脚 GPIO0_C0）控制 | `CONFIG_SENSORS_PWM_FAN` 等 |
+| 有线网络 | 2.5GbE Realtek RTL8125BG（`r8169`）；驱动请求的固件 `rtl_nic/rtl8125b-2.fw` 由 `BR2_PACKAGE_LINUX_FIRMWARE_RTL_8169` 安装 | `kernel.config`、`configs/rock5b_defconfig` |
 | 存储 | eMMC/SD（Synopsys DWC MSHC SDHCI）、M.2 NVMe（PCIe3 x4） | `kernel.config`、`uboot.config` |
 | Supervisor | 官方 `hassio` 包，`qemuarm-64` / `aarch64` | `meta`、`configs/rock5b_defconfig` |
 
@@ -189,6 +190,8 @@ Panthor 驱动编译为模块而不是内建在内核里。驱动在初始化显
    `http://homeassistant:8123`。
 
 需要排查启动问题时，串口控制台为 `ttyS2`，波特率 1500000（见 `cmdline.txt`）。
+串口登录的用户名是 `root`，密码为空（提示 `Password:` 时直接回车）。USB 转串口线
+的速率较高，用脚本向控制台输入命令时每个字符之间要留出间隔，否则会丢字符。
 从 SD 卡还是 eMMC 启动取决于 Rock 5B 的启动介质优先级，请以 Radxa 官方文档为准。
 
 在线升级使用 `.raucb` 文件，方式与官方 HAOS 相同（通过系统界面的更新提示，或
@@ -253,15 +256,25 @@ Panthor 驱动编译为模块而不是内建在内核里。驱动在初始化显
 
 ### 已在实机上确认
 
-2026-12-07 使用提交 `efcd3a5` 构建的 dev 镜像（运行编号 `47650467426`），确认了以下各项：
+2026-12-07 在 Rock 5B 上通过串口控制台检查了提交 `efcd3a5` 构建的 dev 镜像
+（运行编号 `47650467426`，版本 `18.5.dev476504674260001`，从 eMMC 的 A 槽位启动），
+确认了以下各项：
 
 - 系统从 eMMC 启动到登录提示符，eMMC 以 HS400 模式工作。
-- 2.5GbE 网卡 `enP4p65s0` 完成初始化。
+- 2.5GbE 网卡 `enP4p65s0` 完成初始化，链路速率为 2.5Gbps/Full，通过 DHCP 获取地址，
+  可以访问外网。
 - `ha core info` 返回 Core 版本 `2026.12.0`，机型 `qemuarm-64`，状态为已启动。
 - `rknpu.ko` 被自动加载，内核日志显示 NPU 的三个核心已识别。这只说明驱动加载成功，
   不代表 NPU 能运行模型。
-- 内核日志显示视频编解码、RGA、AV1 解码、IEP2 和音频编解码器的驱动完成了初始化。
-  实际编解码没有测试。
+- 内核日志显示视频编解码、RGA、AV1 解码、IEP2 和音频编解码器的驱动完成了初始化，
+  `/dev/mpp_service`、`/dev/rga`、`/dev/dma_heap` 下的设备节点都已创建。实际编解码没有测试。
+- 风扇会随温度调速，也会随手动设定的档位转动（由使用者在板子旁观察确认）：
+  - 温度升高时，SoC 从 60 °C 升到 66 °C，PWM 值从 120 升到 240（满值 255）；温度回落到
+    55 °C 以下后，PWM 值回到 0，输出关闭。
+  - 空载时 SoC 温度约 49–51 °C，档位为 0、PWM 值为 0。
+  - 手动设定为最高档（PWM 255）和最低档（PWM 120）时，风扇都会转动。手动设定的方法见下文
+    「风扇与温控」。
+  风扇是两线风扇，没有转速信号，读不到转速。
 
 ### 尚未在实机上验证
 
@@ -271,26 +284,106 @@ Panthor 驱动编译为模块而不是内建在内核里。驱动在初始化显
   还没有上机确认。
 - 没接显示器时串口不再被 HDMI 音频的错误日志刷屏（由补丁 `rock5b-0001` 修复，
   还没有上机确认）。
+- 加入网卡固件（`BR2_PACKAGE_LINUX_FIRMWARE_RTL_8169`）之后的镜像还没有构建和上机确认。
 - 从 SD 卡和 NVMe 启动。
-- 风扇和温控。
 - 视频编解码（MPP）、2D 加速（RGA）和 NPU 的实际使用。
 - 在线升级（RAUC）能否成功。
 - 「刷写」一节中的步骤。
 
-在设备上确认前两项，登录后执行：
+### 在设备上确认各项功能
+
+通过串口或 SSH 登录后执行，以下命令都只读取状态，不改动系统。每一组说明了各种输出
+分别代表什么。
+
+GPU（需要包含提交 `54a9b7c` 的镜像）：
 
 ```
-lsmod | grep -E "panthor|rknpu"
+lsmod | grep panthor
 dmesg | grep -i -E "panthor|mali"
 ls /sys/class/drm/
-dmesg | grep -c "ASoC error"
 ```
 
 - `lsmod` 中出现 `panthor`，且 `dmesg` 中有 Panthor 初始化成功的日志、没有固件加载
   失败的日志，说明 GPU 已启动。
-- `/sys/class/drm/` 下应比修复前多出一个 `card`（`card0` 是显示控制器，`card1` 是 NPU）。
-- 最后一条统计 ASoC 错误的条数。没接显示器时错误仍会发生，但日志被限制为每分钟最多
+- Panthor 只注册渲染节点，不注册完整的显卡设备，所以 `/sys/class/drm/` 下应多出一个
+  `renderD*` 节点。`card0` 是显示控制器，`card1` 和 `renderD128` 是 NPU。
+  这一条是按驱动源码写的，还没有上机核对。
+
+HDMI 音频日志限速（需要包含提交 `54a9b7c` 的镜像）：
+
+```
+dmesg | grep -c "ASoC error"
+```
+
+- 统计 ASoC 错误的条数。没接显示器时错误仍会发生，但日志被限制为每分钟最多
   10 条，所以条数应缓慢增长。修复前的镜像每秒增加约一千条。
+
+NPU：
+
+```
+lsmod | grep rknpu
+dmesg | grep -i rknpu
+ls -l /dev/dri
+cat /sys/kernel/debug/rknpu/version
+cat /sys/kernel/debug/rknpu/load
+```
+
+- 出现 `/dev/dri/card1` 和 `/dev/dri/renderD128`，`version` 输出 `RKNPU driver: v0.9.8`，
+  说明驱动已加载。`load` 显示三个核心各自的占用率，空闲时为 0%。
+- 这些设备节点只对 root 可读写（`card1` 还允许 `video` 组）。应用需要在自己的容器里
+  使用 NPU 时，要把 `/dev/dri` 透传给容器。
+- 运行模型还需要用户态运行库 `librknnrt.so`，它不在镜像里，由应用容器自带。
+
+视频编解码与 2D 加速：
+
+```
+ls -l /dev/mpp_service /dev/rga /dev/dma_heap
+cat /proc/mpp_service/version
+cat /sys/kernel/debug/rkrga/driver_version
+```
+
+- 两个版本命令分别输出 `6.18-rkvenc-fwport` 和 `RGA multicore Device Driver: v1.3.11`，
+  说明两个驱动都已加载。设备节点存在不代表编解码已经可用，实际编解码还没有测试。
+
+风扇与温控：
+
+```
+for c in /sys/class/thermal/cooling_device*; do echo "$(cat $c/type) $(cat $c/cur_state)/$(cat $c/max_state)"; done
+cat /sys/class/hwmon/hwmon*/pwm1
+cat /sys/kernel/debug/pwm
+cat /sys/class/thermal/thermal_zone0/temp
+```
+
+- 第一条列出所有散热设备。类型为 `pwm-fan` 的那一行，两个数字分别是当前档位和最高档位
+  （最高为 6）。
+- `pwm1` 是写入风扇的 PWM 值，范围 0 到 255。待机温度低于 55 °C 时档位为 0、值为 0，
+  **此时风扇不转是正常的**；温度超过 55 °C 进入第 1 档（120），超过 65 °C 后逐级升到
+  最高档（255）。
+- `/sys/kernel/debug/pwm` 显示 PWM 控制器的状态，`enabled` 表示正在输出，
+  `actual configuration` 一行的两个数字分别是高电平时间和周期，单位为纳秒。
+- 最后一条是 SoC 温度，单位为 0.001 °C。
+- 风扇是两线风扇，接在主板的 2 针风扇接口上，没有转速信号。要确认风扇能转动，可以手动
+  设定档位再观察：
+
+  ```
+  echo 6 > /sys/class/thermal/cooling_device0/cur_state   # 最高档，PWM 255
+  echo 1 > /sys/class/thermal/cooling_device0/cur_state   # 最低档，PWM 120
+  echo 0 > /sys/class/thermal/cooling_device0/cur_state   # 关闭
+  ```
+
+  温度低于 55 °C 时，温控不会改写手动设定的档位，风扇会一直保持到再次设定为止，所以
+  观察之后要写回 `0`。
+
+有线网络：
+
+```
+dmesg | grep -i r8169
+ip -br link
+```
+
+- 状态为 `UP`，且 `dmesg` 中有 `Link is Up - 2.5Gbps/Full`，说明网卡工作正常。
+- 包含网卡固件的镜像不应再出现 `Unable to load firmware rtl_nic/rtl8125b-2.fw`。
+  出现这一行时网卡仍然可用。
 
 ### 已知限制
 
@@ -307,6 +400,20 @@ dmesg | grep -c "ASoC error"
   `rock5b-18.5` 中的现有镜像。按上面的原因，这些镜像可能有个别文件无法读取，这一点没有
   在旧镜像上确认过，不建议再使用。从 `haos_rock5b-18.5.dev476273582910001` 起已关闭去重。
 - 内核补丁系列面向 Linux 6.18.x；官方升级到其他内核大版本后需要重新移植。
+- 启动日志中的 `rkvdec2_init: No niu aclk reset resource define` 和
+  `shared_niu_a is not found` 不是故障。解码器驱动会额外查找两个可选的复位信号，
+  RK3588 的设备树没有提供它们，驱动跳过这两步复位后继续初始化。上游 ysp 的文档
+  （`docs/gotchas.md`）把它列为无害的启动信息。硬件解码本身还没有实测。
+- 实时时钟芯片（hym8563）在通电时没有有效时间，启动日志中出现
+  `rtc-hym8563 6-0051: no valid clock/calendar values available`，并且
+  `systemd-time-wait-sync.service` 在等待对时超时后启动失败。联网对时之后系统时间正常，
+  实时时钟也被写入了有效时间。
+- 启动日志中有 `GPT:Alternate GPT header not at the end of the disk`。用 `sgdisk -v`
+  检查磁盘时没有报告问题，系统可以正常启动和读取分区表。
+- 在加入 `BR2_PACKAGE_LINUX_FIRMWARE_RTL_8169` 之前构建的镜像不包含网卡固件
+  `rtl_nic/rtl8125b-2.fw`，包括 `18.5.dev476504674260001`。驱动在启动约 35 秒时报告
+  `Unable to load firmware rtl_nic/rtl8125b-2.fw (-2)`，之后网卡照常工作。
+  固件缺失是否影响网卡的其他功能没有测试。
 - 内核补丁系列在 `MPP_CMD_SET_REG_ADDR_OFFSET` 请求被拒绝时不向上返回错误，
   而是记录日志后继续执行，此时任务不含被拒绝的寄存器偏移。
 - `rock5b-dev` 中 2026-11-14 和 2026-11-15 的 dev 镜像由临时密钥签名，与当前
