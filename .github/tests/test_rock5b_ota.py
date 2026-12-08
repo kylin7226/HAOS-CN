@@ -327,7 +327,7 @@ class HostOtaTests(unittest.TestCase):
 
     def test_runtime_packaging_and_timer_only_check(self):
         config = (ROOT / "buildroot-external/configs/rock5b_defconfig").read_text()
-        for option in ("BR2_PACKAGE_RAUC_JSON=y", "BR2_PACKAGE_UTIL_LINUX_FLOCK=y", "BR2_PACKAGE_JQ=y", "BR2_PACKAGE_LIBCURL_CURL=y"):
+        for option in ("BR2_PACKAGE_RAUC_JSON=y", "BR2_PACKAGE_UTIL_LINUX_BINARIES=y", "BR2_PACKAGE_JQ=y", "BR2_PACKAGE_LIBCURL_CURL=y"):
             self.assertIn(option, config)
         self.assertIn("/board/radxa/rock5b/rootfs-overlay", config)
         unit = OVERLAY / "usr/lib/systemd/system"

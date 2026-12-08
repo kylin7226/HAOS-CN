@@ -274,7 +274,7 @@ jobs:
           for s in BR2_aarch64 BR2_LINUX_KERNEL BR2_PACKAGE_HOST_GENIMAGE BR2_TARGET_UBOOT \
                    BR2_PACKAGE_ROCKCHIP_BLOBS BR2_PACKAGE_HASSIO BR2_PACKAGE_OS_AGENT \
                    BR2_PACKAGE_RAUC BR2_PACKAGE_RAUC_DBUS BR2_PACKAGE_RAUC_JSON \
-                   BR2_PACKAGE_UTIL_LINUX_FLOCK BR2_PACKAGE_JQ BR2_PACKAGE_LIBCURL_CURL \
+                   BR2_PACKAGE_UTIL_LINUX_BINARIES BR2_PACKAGE_JQ BR2_PACKAGE_LIBCURL_CURL \
                    BR2_PACKAGE_CA_CERTIFICATES; do
             grep -q "^${s}=y$" "${cfg}" || { echo "::error::${s} is not enabled ($(grep "^${s}=" "${cfg}" || echo unset))"; fail=1; }
           done
@@ -430,6 +430,8 @@ jobs:
             done
             test -x /mnt/output/target/usr/sbin/haos-rock5b-update || {
               echo '::error::Rock 5B host OTA tool is not executable'; fail=1; }
+            test -x /mnt/output/target/usr/bin/flock || {
+              echo '::error::flock is missing for host OTA locking'; fail=1; }
             test -x /mnt/output/target/usr/sbin/fw_printenv || test -x /mnt/output/target/usr/bin/fw_printenv || {
               echo '::error::fw_printenv is missing for U-Boot boot confirmation'; fail=1; }
             test "$(readlink /mnt/output/target/usr/lib/systemd/system/timers.target.wants/haos-rock5b-update.timer)" = ../haos-rock5b-update.timer || {

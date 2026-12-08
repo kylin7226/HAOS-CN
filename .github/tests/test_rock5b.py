@@ -319,6 +319,16 @@ class WorkflowTests(unittest.TestCase):
             timer_link.parent.mkdir()
             timer_link.symlink_to("../haos-rock5b-update.timer")
             result = run("bash", "-c", script, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("flock is missing", result.stdout)
+            flock = base / "target/usr/bin/flock"
+            flock.parent.mkdir()
+            flock.write_text("host OTA lock fixture")
+            result = run("bash", "-c", script, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("flock is missing", result.stdout)
+            flock.chmod(0o755)
+            result = run("bash", "-c", script, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             tool.chmod(0o644)
             self.assertNotEqual(run("bash", "-c", script, env=env).returncode, 0)
@@ -364,7 +374,7 @@ class WorkflowTests(unittest.TestCase):
             result = run("bash", "-c", script)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             for symbol in ("BR2_PACKAGE_ROCKCHIP_MPP", "BR2_PACKAGE_LIBRGA", "BR2_PACKAGE_FFMPEG_ROCKCHIP",
-                           "BR2_PACKAGE_RAUC_JSON", "BR2_PACKAGE_UTIL_LINUX_FLOCK"):
+                           "BR2_PACKAGE_RAUC_JSON", "BR2_PACKAGE_UTIL_LINUX_BINARIES"):
                 with self.subTest(symbol=symbol):
                     config.write_text(original.replace(f"{symbol}=y\n", ""))
                     result = run("bash", "-c", script)
