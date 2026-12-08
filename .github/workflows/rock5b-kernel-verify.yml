@@ -6,8 +6,8 @@ name: Rock 5B kernel verify
 # port against Linux v6.18.58 with the pinned HAOS global patches:
 #   1. the global and board patches apply cleanly,
 #   2. the HAOS kernel base and board fragment chain resolves,
-#   3. the kernel + the in-tree vendor drivers (MPP/RGA/pwm-fan) and the Panthor
-#      module build,
+#   3. the kernel and all of its modules build (vendor MPP/RGA/pwm-fan are built-in;
+#      Panthor is a module that needs three helper modules),
 #   4. the Rock 5B device tree compiles (rk3588-rock-5b.dtb), which exercises the
 #      rknpu / pwm-fan (both mainline) and vendor MPP-RGA DT nodes.
 #
@@ -182,7 +182,7 @@ jobs:
           done < "${frag}"
           exit "${fail}"
 
-      - name: Build kernel Image + Rock 5B DTBs
+      - name: Build kernel Image, Rock 5B DTBs and modules
         run: |
           set +e
           cd "${LINUX_DIR}"
@@ -195,14 +195,14 @@ jobs:
           rc_img=${PIPESTATUS[0]}
           make -j"${j}" dtbs  2>&1 | tee -a "${log}"
           rc_dtb=${PIPESTATUS[0]}
-          # The one module this port relies on being loadable (see CONFIG_DRM_PANTHOR=m
-          # in the board fragment); "Image" alone never compiles =m objects. The goal must
-          # be the .ko file: a directory goal (drivers/gpu/drm/panthor/) only compiles the
-          # objects and exits 0 without ever linking the module.
-          make -j"${j}" drivers/gpu/drm/panthor/panthor.ko 2>&1 | tee -a "${log}"
+          # "Image" alone never compiles =m objects. Build every module, as the image build
+          # does. A single-target build of panthor.ko leaves the helper modules it depends
+          # on (gpu-sched, drm_gpuvm, drm_shmem_helper) unbuilt and fails at modpost with
+          # undefined symbols.
+          make -j"${j}" modules 2>&1 | tee -a "${log}"
           rc_mod=${PIPESTATUS[0]}
           if [ "${rc_img}" -ne 0 ] || [ "${rc_dtb}" -ne 0 ] || [ "${rc_mod}" -ne 0 ]; then
-            echo "::error::Kernel build FAILED (Image rc=${rc_img}, dtbs rc=${rc_dtb}, panthor.ko rc=${rc_mod}). Real compiler errors are re-emitted below as annotations and kept in the build-log artifact."
+            echo "::error::Kernel build FAILED (Image rc=${rc_img}, dtbs rc=${rc_dtb}, modules rc=${rc_mod}). Real compiler errors are re-emitted below as annotations and kept in the build-log artifact."
             pat='[Ee]rror:|ERROR|FATAL|Error [0-9]+|\*\*\* |undefined reference|No rule to make target|No such file or directory'
             if grep -qE "${pat}" "${log}"; then
               grep -nE "${pat}" "${log}" \
@@ -214,7 +214,7 @@ jobs:
             tail -n 150 "${log}"
             exit 1
           fi
-          echo "Image + Rock 5B DTBs built OK"
+          echo "Image, Rock 5B DTBs and all modules built OK"
 
       - name: Assert Rock 5B artifacts
         run: |
@@ -229,11 +229,21 @@ jobs:
           ls -la "${dtb}"
           ko="drivers/gpu/drm/panthor/panthor.ko"
           if [ ! -f "${ko}" ]; then
-            echo "::error::${ko} was not produced by the panthor.ko build"
+            echo "::error::${ko} was not produced by the modules build"
             exit 1
           fi
           ls -la "${ko}"
-          echo "Rock 5B kernel + DTB + panthor.ko built OK"
+          # Panthor cannot load without these three, and the image build installs them as
+          # separate modules (verified on the board).
+          for name in gpu-sched.ko drm_gpuvm.ko drm_shmem_helper.ko; do
+            dep="$(find drivers/gpu/drm -type f -name "${name}" | head -n 1)"
+            if [ -z "${dep}" ]; then
+              echo "::error::${name}, which panthor.ko depends on, was not produced by the modules build"
+              exit 1
+            fi
+            ls -la "${dep}"
+          done
+          echo "Rock 5B kernel + DTB + panthor.ko and its dependencies built OK"
 
       - name: Upload resolved .config + build log (for debugging)
         if: always()
