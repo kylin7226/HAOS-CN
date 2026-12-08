@@ -303,7 +303,29 @@ class WorkflowTests(unittest.TestCase):
             for name in ("rauc-keyring.pem", "rauc-intermediate.pem"):
                 (base / "images" / name).write_text("public certificate")
             result = run("bash", "-c", script, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Missing Rock 5B host OTA file", result.stdout)
+            for name in ("sbin/haos-rock5b-update", "lib/haos-rock5b-update/ota.jq",
+                         "lib/systemd/system/haos-rock5b-update.service", "lib/systemd/system/haos-rock5b-update.timer"):
+                path = base / "target/usr" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("host OTA fixture")
+            tool = base / "target/usr/sbin/haos-rock5b-update"
+            tool.chmod(0o755)
+            fw_printenv = base / "target/usr/sbin/fw_printenv"
+            fw_printenv.write_text("U-Boot environment reader fixture")
+            fw_printenv.chmod(0o755)
+            timer_link = base / "target/usr/lib/systemd/system/timers.target.wants/haos-rock5b-update.timer"
+            timer_link.parent.mkdir()
+            timer_link.symlink_to("../haos-rock5b-update.timer")
+            result = run("bash", "-c", script, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            tool.chmod(0o644)
+            self.assertNotEqual(run("bash", "-c", script, env=env).returncode, 0)
+            tool.chmod(0o755)
+            timer_link.unlink()
+            self.assertNotEqual(run("bash", "-c", script, env=env).returncode, 0)
+            timer_link.symlink_to("../haos-rock5b-update.timer")
             (payload / "spl.img").unlink()
             result = run("bash", "-c", script, env=env)
             self.assertNotEqual(result.returncode, 0)
@@ -341,12 +363,13 @@ class WorkflowTests(unittest.TestCase):
             script = script.replace("/mnt/output", tmp)
             result = run("bash", "-c", script)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            for symbol in ("BR2_PACKAGE_ROCKCHIP_MPP", "BR2_PACKAGE_LIBRGA", "BR2_PACKAGE_FFMPEG_ROCKCHIP"):
+            for symbol in ("BR2_PACKAGE_ROCKCHIP_MPP", "BR2_PACKAGE_LIBRGA", "BR2_PACKAGE_FFMPEG_ROCKCHIP",
+                           "BR2_PACKAGE_RAUC_JSON", "BR2_PACKAGE_UTIL_LINUX_FLOCK"):
                 with self.subTest(symbol=symbol):
                     config.write_text(original.replace(f"{symbol}=y\n", ""))
                     result = run("bash", "-c", script)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(f"Required Rock 5B configuration {symbol}", result.stdout)
+                    self.assertIn(symbol, result.stdout)
             for symbol in ("BR2_PACKAGE_FFMPEG", "BR2_PACKAGE_LIBRKNNRT"):
                 with self.subTest(conflict=symbol):
                     config.write_text(original + f"{symbol}=y\n")

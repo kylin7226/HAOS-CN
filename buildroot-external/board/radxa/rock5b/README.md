@@ -15,7 +15,7 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 
 | 文件 | 作用 |
 |------|------|
-| `meta` | 板级元数据：`BOARD_ID=rock5b`、引导方式 `uboot`、内核文件 `Image`、混合分区表（hybrid）、boot 分区 16M、SPL 区域 16M、Supervisor 架构 `aarch64`（机型 `qemuarm-64`） |
+| `meta` | 板级元数据、`ROCK5B_REVISION` 发行修订号和 `ROCK5B_OTA_MIN_VERSION` 最低升级版本；板名 `rock5b`，Supervisor 机型仍为 `qemuarm-64` / `aarch64` |
 | `kernel.config` | 内核配置片段，与官方基础配置合并。包含存储、网络、电源管理芯片（SPI 接口）、HDMI、USB-C、IOMMU、MPP/RGA、Panthor、风扇、NPU 依赖等选项 |
 | `patches/linux/` | 原样保留上游 ysp 的 `rk3588-fwport-0001..0109`，追加 `rock5b-0001`（ASoC 日志限速）和 `rock5b-0002`（RGA 1.3.13 RK3588 定向回移），见 [patches/linux/README](patches/linux/README) |
 | `uboot.config` | U-Boot 配置片段：LED、NVMe/PCIe/SCSI 支持、Realtek/Gigadevice PHY |
@@ -25,6 +25,7 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 | `haos-hook.sh` | 复制 boot 文件、压缩磁盘镜像；CI 延迟签名模式下导出 OTA 载荷与公共证书，供独立 runner 签名 |
 | `partition-spl-spl.cfg` | 引导区布局：镜像起点 0 处 16M 的 SPL 区域，不进入分区表 |
 | `image-spl-spl.cfg` | SPL 区域内容：`u-boot-rockchip.bin` 写在镜像偏移 32 KiB 处 |
+| `rootfs-overlay/` | Rock 5B 专用宿主更新工具、索引校验程序和仅检查的 systemd 定时器；不修改 Supervisor 容器 |
 
 板级构建配置位于 [`configs/rock5b_defconfig`](../../../configs/rock5b_defconfig)，要点：
 
@@ -97,7 +98,9 @@ python3 -m unittest discover -s .github/tests -v
 测试覆盖：补丁系列及配置符号、媒体包版本与静态产物审计、MPP 请求边界、RGA CSC
 与版本策略、延迟签名载荷及证书隔离、发布判定、重跑 attempt 和校验清单。
 驱动函数从补丁中提取后在宿主编译运行，不等于完整内核交叉编译。
-2026-12-08 全部 77 项本地回归通过。
+2026-12-08 原有 77 项回归通过；宿主发行与 OTA 修订后扩展至 106 项，
+包含索引发布到宿主工具的集成、确认安装、拒绝不可信包、旧 dev 接入、待重启状态及产物门禁。
+本地测试只使用合成载荷和临时测试证书，不接触正式私钥，不代表实机 OTA 验收。
 
 ### 两个工作流
 
@@ -144,7 +147,7 @@ stable 并发判定与通道选择均检查 push 的全部提交及 head，标�
 | 通道 | 启用方式 | 上游版本 | 发布目标 |
 |------|----------|----------|----------|
 | dev | 默认 | 固定为 `18.5` | `rock5b-dev` 和一个历史版本 |
-| stable | 提交信息带 `[release:stable]`，或由 `rock5b-stable-release` 调用 | 官方最新正式版，或 `[upstream:N.N[.N]]` 指定的版本 | `rock5b-stable` 和 `rock5b-<版本>` |
+| stable | 提交信息带 `[release:stable]`，或由 `rock5b-stable-release` 调用 | 官方最新正式版，或 `[upstream:N.N[.N]]` 指定的版本 | `rock5b-stable` 和 `rock5b-<官方版本>-r<修订号>` |
 
 - stable 通道始终执行 `full` 阶段，并需要签名密钥。
 - stable 构建前，`sync-rock5b-upstream.py` 会把上游 `green_defconfig` 中的内核和
@@ -152,7 +155,9 @@ stable 并发判定与通道选择均检查 push 的全部提交及 head，标�
   大版本（例如 6.18 换成 6.20），脚本会报错终止，此时需要先移植补丁系列。
 - `rock5b-stable-release` 每 6 小时运行一次（定时任务只在默认分支 `dev` 上生效，
   所以 `dev` 分支上保留了这份工作流的副本），调用 `rock5b-port` 上的构建工作流。
-  如果 `rock5b-<版本>` 已包含全部四个文件，则跳过构建。
+  如果 `rock5b-<官方版本>-r<修订号>` 已包含全部五个文件，则跳过构建。
+  同一官方基线发布修正时，先在本分支 `meta` 中递增 `ROCK5B_REVISION`；CI 不根据运行次数自动升号。
+  定时入口保持原样，不需要改默认分支或迁移到 `dev` 开发。
 
 构建树的组装方式：克隆官方仓库的对应标签，初始化 Buildroot 子模块，把本仓库的
 `buildroot-external/` 覆盖上去，构建 `haos-builder` 容器镜像，然后依次执行
@@ -173,17 +178,18 @@ stable 并发判定与通道选择均检查 push 的全部提交及 head，标�
 |--------------|------|
 | `rock5b-dev` | dev 滚动渠道，每次追加唯一命名的四个资产，说明指向本次构建 |
 | `rock5b-stable` | stable 滚动渠道，每次追加唯一命名的四个资产，说明指向本次构建 |
-| `rock5b-<官方版本>` | 对应官方版本的 stable 镜像，例如 `rock5b-18.5` |
+| `rock5b-<官方版本>-r<修订号>` | 自有 stable 发行，例如 `rock5b-18.5-r1`；旧版本化 Release 保留不动 |
 | `v<日期>-rock5b.<run_id>.<attempt>` | 历史版本，每次构建一个，保留旧镜像 |
 
-历史版本和 `rock5b-<官方版本>` 使用标准四个文件：
+历史版本使用以下标准文件；stable 的历史和版本化 Release 另有 `rock5b-ota.json`，共五个文件：
 
 | 文件 | 用途 |
 |------|------|
 | `haos_rock5b-<版本>.img.xz` | 完整磁盘镜像，用于刷写 |
 | `haos_rock5b-<版本>.raucb` | RAUC 升级包，用于在线升级 |
-| `SHA256SUMS.rock5b` | 镜像、升级包和 `build-info.txt` 的 SHA-256 校验值 |
-| `build-info.txt` | 构建信息：本仓库提交、上游版本、内核和 U-Boot 版本、签名证书指纹 |
+| `SHA256SUMS.rock5b` | 镜像、升级包和 `build-info.txt` 的 SHA-256 校验值；stable 还包含 OTA 索引 |
+| `build-info.txt` | 本仓库提交、上游基线、宿主实际版本、发行修订号、内核/U-Boot 版本和签名证书指纹 |
+| `rock5b-ota.json` | 仅 stable：板名、兼容标识、四段版本、基线、修订号、最低升级版本、来源大版本及 bundle 名称/大小/SHA256 |
 
 滚动渠道每次构建追加：`haos_rock5b-<版本>-<run_id>.<attempt>.img.xz`、同名前缀的 `.raucb`、
 `build-info.<run_id>.<attempt>.txt` 和 `SHA256SUMS.rock5b.<run_id>.<attempt>`。
@@ -193,7 +199,11 @@ Release 说明列出本次四个精确名称；校验清单只对应本次两个
 签名前重新检查版本化 stable Release：已完整则保留不动；若有不完整的旧资产，
 失败并要求明确的恢复操作，不静默覆盖或拼接新旧清单。
 
-版本号的含义：stable 镜像使用官方版本号；dev 镜像为 `<上游版本>.dev<run_id><attempt>`。
+stable 实际版本为 `<官方主版本>.<官方次版本>.<官方补丁号或0>.<修订号>`：
+`18.5 + r1 → 18.5.0.1`，同基线 `r2 → 18.5.0.2`，官方 `18.5.1 + r1 → 18.5.1.1`。
+`VERSION_ID`、CPE、RAUC manifest 与镜像名一致，官方基线仍单独记录并用于克隆官方标签。
+四段排序已用 Supervisor 2026.12.0 的 AwesomeVersion 25.8.0 检查，完整镜像和实机仍待验收。
+dev 镜像维持 `<主版本>.<次版本>.dev<run_id><attempt>`，不生成 OTA 索引。
 
 Panthor 驱动编译为模块而不是内建在内核里。驱动在初始化显卡时要读取固件
 `mali_csffw.bin`（由 `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF` 安装到根文件系统），
@@ -208,7 +218,8 @@ Panthor 驱动编译为模块而不是内建在内核里。驱动在初始化显
 > 文末的「验证状态与已知限制」。
 
 1. 从同一历史或版本化 Release 下载 `haos_rock5b-<版本>.img.xz`、`haos_rock5b-<版本>.raucb`、
-   `SHA256SUMS.rock5b` 和 `build-info.txt`，四个文件放在同一目录后核对全部校验值。
+   `SHA256SUMS.rock5b` 和 `build-info.txt`；stable 还需下载 `rock5b-ota.json`，
+   放在同一目录后核对全部校验值。
    若从滚动渠道下载，使用 Release 说明中同一次 run/attempt 的四个精确名称，
    并将下面的清单名及刷写镜像名替换为对应的唯一名称：
 
@@ -231,12 +242,55 @@ Panthor 驱动编译为模块而不是内建在内核里。驱动在初始化显
 
 排查启动问题和在板子上执行验证命令都要通过串口控制台进行，连接和输入方法见下一节。
 
-当前 fork Release **尚未接入 Supervisor 的 OS 自动更新索引**。2026-12-08 只读核查表明，
-当前构建仍使用官方 `version.home-assistant.io` 版本服务，其 stable 索引无 `rock5b` 条目，
-OTA 模板指向 `os-artifacts.home-assistant.io`，不是此 fork。`qemuarm-64` 是 Supervisor 机型，
-不等于 OS 的板型 `rock5b`。发布 `.raucb` 不会自动产生系统更新提示；不能据此承诺
-`ha os update` 会下载 fork 镜像。更新索引和 OTA 路由需另行设计，本轮没有修改更新源。
-实机实际服务地址、手动安装路径及 A/B 在线升级均尚未验证。
+## 独立宿主 OTA（尚未完整构建或实机验收）
+
+本分支自行发行 Rock 5B 宿主 OS，不回推 HAOS-CN。Core、Supervisor、官方插件继续使用
+官方版本服务和容器镜像，加载项继续通过其仓库更新。`qemuarm-64` 是 Supervisor 机型，
+不是 OS 板名 `rock5b`。官方 Supervisor 2026.12.0 没有宿主专用索引入口，`ha os update`
+不支持 `--url`；因此不修改共享官方索引，也不修补 Supervisor 容器。
+
+宿主工具 `haos-rock5b-update` 从本 fork 的 GitHub Releases API 分页读取候选，只接受非草稿、
+非预发行、五个资产均已上传的 `rock5b-<官方版本>-r<修订号>`。按四段数字排序，不使用
+GitHub 的 latest、发布日期、dev 或历史滚动标签。旧 Release/资产不删除、不修改。
+索引只引用该固定版本 Release 内的 bundle 名称，不接受任意下载地址。
+
+- 启动后 15–30 分钟检查一次，之后约每 6 小时加随机延迟检查；timer **不安装、不重启**。
+- 成功检查保存到宿主 `/mnt/data/rock5b-update/status.json`；网络/索引失败保留上次成功检查的
+  时间和结果，错误写入 journal，不能把陈旧缓存视为刚刚检查成功。
+- 最低入口目前为 `18.5`（包含旧 `18.5.dev...`）。只允许当前同一 HAOS 大版本内升版，
+  不降级、不重装当前版本；跨大版本需另行审核中转路径，不会自动升级。
+- 显式安装会重新读取 Release/索引，要求输入目标版本确认，然后检查大小、SHA256、现有
+  keyring 信任链以及签名 manifest 的 compatible/版本/verity 格式，再交给已有 RAUC 安装。
+  不改变 `haos-rock5b` 或既有正式密钥。索引及 SHA256 不是签名的替代品。
+- HTTPS 初始连接和重定向均验证证书、不允许降级到 HTTP；数据只下载到本次私有临时目录。
+  RAUC 忙碌、槽位未 mark-good 或已有待重启更新时拒绝重复安装；成功后只提示手动重启。
+  U-Boot 的 `good` 只表示还有启动次数，工具另外读取当前槽 `BOOT_A_LEFT` 或 `BOOT_B_LEFT`，
+  必须恢复到完整的 `3` 次才允许安装，避免首次试启动覆盖旧回退槽。
+- kernel/rootfs 沿用 A/B；boot、DTB、SPL 是共享区域，**不能承诺所有故障都能自动回滚**。
+  mark-good 不是媒体硬件验收，也不是断电恢复测试。
+
+以下命令需在新镜像的 **宿主 root 控制台**执行，不是在 Core 或加载项容器中执行：
+
+```bash
+haos-rock5b-update check
+haos-rock5b-update status
+systemctl list-timers haos-rock5b-update.timer
+journalctl -u haos-rock5b-update.service
+```
+
+先完成备份和实机只读核查，再执行写入操作（版本号换成实际发布版本）：
+
+```bash
+haos-rock5b-update install 18.5.0.1
+# 安装成功后，由用户确认重启
+ha host reboot
+```
+
+旧镜像没有此工具：只有已信任当前正式证书且 compatible 匹配的设备，才能在宿主手动
+下载并验签后用 `rauc install <本地签名包>` 完成首次接入；不信任该证书则刷入新完整镜像，
+不得跳过验签。这里没有执行板端安装、重启或密钥迁移。
+发布前仍需实测首次接入、r1→r2、最低版本限制、断网、重复安装、重启后 mark-good、
+失败回退及共享 boot/SPL 的断电恢复；本地合成测试不能替代这些验收。
 
 ## 连接开发板调试
 

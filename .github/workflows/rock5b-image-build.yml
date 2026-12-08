@@ -73,6 +73,8 @@ jobs:
       upstream_ref: ${{ steps.stable.outputs.upstream_ref || steps.selection.outputs.upstream_ref }}
       upstream_sha: ${{ steps.stable.outputs.upstream_sha }}
       release_tag: ${{ steps.stable.outputs.release_tag }}
+      distribution_version: ${{ steps.stable.outputs.distribution_version }}
+      revision: ${{ steps.stable.outputs.revision }}
       overlay_sha: ${{ steps.selection.outputs.overlay_sha }}
     steps:
       - name: Checkout build scripts
@@ -157,6 +159,8 @@ jobs:
       UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
       OVERLAY_SHA: ${{ needs.prepare.outputs.overlay_sha }}
       RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+      DISTRIBUTION_VERSION: ${{ needs.prepare.outputs.distribution_version }}
+      ROCK5B_REVISION: ${{ needs.prepare.outputs.revision }}
     steps:
       - name: Checkout HAOS-CN
         uses: actions/checkout@v7
@@ -217,6 +221,9 @@ jobs:
             if [ "${version}" != "${UPSTREAM_REF}" ]; then
               echo '::error::Official release metadata does not match its tag'; exit 1
             fi
+            suffix="${VERSION_SUFFIX:-0}.${ROCK5B_REVISION}"
+            test "${VERSION_MAJOR}.${VERSION_MINOR}.${suffix}" = "${DISTRIBUTION_VERSION}"
+            sed -i -E "s/(^VERSION_SUFFIX=\").*(\"$)/\1${suffix}\2/" buildroot-external/meta
           else
             version_dev="dev${GITHUB_RUN_ID}$(printf '%04d' "${GITHUB_RUN_ATTEMPT}")"
             sed -i -E "s/(^VERSION_SUFFIX=\").*(\"$)/\1${version_dev}\2/" buildroot-external/meta
@@ -266,7 +273,9 @@ jobs:
           echo "--- board / image plumbing ---"
           for s in BR2_aarch64 BR2_LINUX_KERNEL BR2_PACKAGE_HOST_GENIMAGE BR2_TARGET_UBOOT \
                    BR2_PACKAGE_ROCKCHIP_BLOBS BR2_PACKAGE_HASSIO BR2_PACKAGE_OS_AGENT \
-                   BR2_PACKAGE_RAUC; do
+                   BR2_PACKAGE_RAUC BR2_PACKAGE_RAUC_DBUS BR2_PACKAGE_RAUC_JSON \
+                   BR2_PACKAGE_UTIL_LINUX_FLOCK BR2_PACKAGE_JQ BR2_PACKAGE_LIBCURL_CURL \
+                   BR2_PACKAGE_CA_CERTIFICATES; do
             grep -q "^${s}=y$" "${cfg}" || { echo "::error::${s} is not enabled ($(grep "^${s}=" "${cfg}" || echo unset))"; fail=1; }
           done
           if grep -q '^BR2_PACKAGE_LIBRKNNRT=y$' "${cfg}"; then
@@ -413,6 +422,18 @@ jobs:
             fi
           fi
           if [ "${want_img}" = 1 ]; then
+            for f in sbin/haos-rock5b-update lib/haos-rock5b-update/ota.jq \
+                     lib/systemd/system/haos-rock5b-update.service \
+                     lib/systemd/system/haos-rock5b-update.timer; do
+              test -s "/mnt/output/target/usr/${f}" || {
+                echo "::error::Missing Rock 5B host OTA file: ${f}"; fail=1; }
+            done
+            test -x /mnt/output/target/usr/sbin/haos-rock5b-update || {
+              echo '::error::Rock 5B host OTA tool is not executable'; fail=1; }
+            test -x /mnt/output/target/usr/sbin/fw_printenv || test -x /mnt/output/target/usr/bin/fw_printenv || {
+              echo '::error::fw_printenv is missing for U-Boot boot confirmation'; fail=1; }
+            test "$(readlink /mnt/output/target/usr/lib/systemd/system/timers.target.wants/haos-rock5b-update.timer)" = ../haos-rock5b-update.timer || {
+              echo '::error::Rock 5B update check timer is not enabled'; fail=1; }
             if ! firmware=$(find /mnt/output/target -path '*/firmware/arm/mali/arch*/mali_csffw.bin' -type f -print -quit) || [ -z "${firmware}" ]; then
               echo "::error::Panthor CSF firmware is missing from the rootfs"
               fail=1
@@ -469,12 +490,13 @@ jobs:
           basename="${images[0]%.img.xz}"
           [[ "${basename}" =~ ^haos_rock5b-[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
           if [ "${CHANNEL}" = stable ]; then
-            test "${basename}" = "haos_rock5b-${UPSTREAM_REF}"
+            test "${basename}" = "haos_rock5b-${DISTRIBUTION_VERSION}"
           fi
           echo "image_basename=${basename}" >> "${GITHUB_OUTPUT}"
           {
             printf 'overlay_commit=%s\nupstream_ref=%s\n' "${OVERLAY_SHA}" "${UPSTREAM_REF}"
-            printf 'channel=%s\n' "${CHANNEL}"
+            printf 'channel=%s\ndistribution_version=%s\nrevision=%s\n' \
+              "${CHANNEL}" "${basename#haos_rock5b-}" "${ROCK5B_REVISION}"
             grep -E '^BR2_(LINUX_KERNEL|TARGET_UBOOT)_CUSTOM_VERSION_VALUE=' /mnt/output/.config
             printf 'upstream_commit=%s\n' "$(git -C "${BUILD_TREE}" rev-parse HEAD)"
             printf 'buildroot_commit=%s\n' "$(git -C "${BUILD_TREE}/buildroot" rev-parse HEAD)"
@@ -537,6 +559,8 @@ jobs:
       UPSTREAM_REF: ${{ needs.prepare.outputs.upstream_ref }}
       OVERLAY_SHA: ${{ needs.prepare.outputs.overlay_sha }}
       RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+      DISTRIBUTION_VERSION: ${{ needs.prepare.outputs.distribution_version }}
+      ROCK5B_REVISION: ${{ needs.prepare.outputs.revision }}
       HISTORY_TAG: ${{ format('{0}.{1}', needs.build.outputs.history_prefix, github.run_attempt) }}
       IMAGE_BASENAME: ${{ needs.build.outputs.image_basename }}
       IMAGES: rock5b-images
@@ -578,8 +602,14 @@ jobs:
         id: assets
         run: |
           set -euo pipefail
+          args=()
+          if [ "${CHANNEL}" = stable ]; then
+            . buildroot-external/board/radxa/rock5b/meta
+            args=(--upstream-ref "${UPSTREAM_REF}" --revision "${ROCK5B_REVISION}" \
+                  --minimum-version "${ROCK5B_OTA_MIN_VERSION}")
+          fi
           python3 .github/scripts/prepare-rock5b-release.py "${IMAGES}" "${IMAGE_BASENAME}" \
-            "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}"
+            "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" "${args[@]}"
           (cd "${IMAGES}" && sha256sum -c SHA256SUMS.rock5b)
           (cd "${IMAGES}/channel" && sha256sum -c "SHA256SUMS.rock5b.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}")
 
@@ -592,7 +622,7 @@ jobs:
           body: |
             Historical Rock 5B ${{ env.CHANNEL }} build from `${{ env.OVERLAY_SHA }}` against HAOS `${{ env.UPSTREAM_REF }}`.
             OTA requires compatible `haos-rock5b` and trust in the signing certificate recorded in `build-info.txt`.
-            This release does not configure Supervisor's OS update index.
+            Host OTA uses `haos-rock5b-update`; Core, Supervisor and add-ons retain official update routes.
           prerelease: true
           overwrite_files: false
           fail_on_unmatched_files: true
@@ -601,6 +631,7 @@ jobs:
             ${{ env.IMAGES }}/${{ env.IMAGE_BASENAME }}.raucb
             ${{ env.IMAGES }}/SHA256SUMS.rock5b
             ${{ env.IMAGES }}/build-info.txt
+            ${{ env.CHANNEL == 'stable' && format('{0}/rock5b-ota.json', env.IMAGES) || '' }}
 
       - name: Publish the image to the channel release
         uses: softprops/action-gh-release@v2
@@ -622,7 +653,7 @@ jobs:
             Older assets are retained and are not covered by this build's checksum manifest.
             Historical build: `${{ env.HISTORY_TAG }}`. Earlier temporary signing keys require
             a deliberate trust migration or a fresh installation.
-            Supervisor's OS update index is not configured by publishing this release.
+            Host OTA uses `haos-rock5b-update`, not `ha os update`. Supervisor's official index is unchanged.
           prerelease: ${{ env.CHANNEL != 'stable' }}
           make_latest: false
           overwrite_files: false
@@ -639,15 +670,16 @@ jobs:
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           target_commitish: ${{ env.OVERLAY_SHA }}
-          name: Rock 5B - HAOS ${{ env.UPSTREAM_REF }}
+          name: Rock 5B - HAOS ${{ env.UPSTREAM_REF }} r${{ env.ROCK5B_REVISION }}
           body: |
-            Community Rock 5B image based on official HAOS release `${{ env.UPSTREAM_REF }}`.
+            Community Rock 5B host OS `${{ env.DISTRIBUTION_VERSION }}` based on official HAOS `${{ env.UPSTREAM_REF }}`.
+            Distribution revision: `r${{ env.ROCK5B_REVISION }}`; `rock5b-ota.json` is the host-only OTA index.
             Overlay commit: `${{ env.OVERLAY_SHA }}`. Historical build: `${{ env.HISTORY_TAG }}`.
             This is an unofficial board port; hardware validation is separate from CI build checks.
             The `.img.xz` is for flashing; the `.raucb` is for devices trusting the configured
             persistent signing certificate with RAUC compatible `haos-rock5b`.
             See `SHA256SUMS.rock5b` and `build-info.txt` for checksums and source/signing provenance.
-            Supervisor's OS update index is not configured by publishing this release.
+            Host OTA uses `haos-rock5b-update`, not `ha os update`. Supervisor's official index is unchanged.
           prerelease: false
           make_latest: true
           overwrite_files: false
@@ -657,6 +689,7 @@ jobs:
             ${{ env.IMAGES }}/${{ env.IMAGE_BASENAME }}.raucb
             ${{ env.IMAGES }}/SHA256SUMS.rock5b
             ${{ env.IMAGES }}/build-info.txt
+            ${{ env.CHANNEL == 'stable' && format('{0}/rock5b-ota.json', env.IMAGES) || '' }}
 
       - name: Upload image artifact
         uses: actions/upload-artifact@v7
@@ -667,5 +700,6 @@ jobs:
             ${{ env.IMAGES }}/${{ env.IMAGE_BASENAME }}.raucb
             ${{ env.IMAGES }}/SHA256SUMS.rock5b
             ${{ env.IMAGES }}/build-info.txt
+            ${{ env.CHANNEL == 'stable' && format('{0}/rock5b-ota.json', env.IMAGES) || '' }}
           retention-days: 7
           if-no-files-found: error

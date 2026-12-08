@@ -311,7 +311,7 @@ class ReleaseAssetTests(TemporaryTree):
         expected = "".join(f"{hashlib.sha256((directory / name).read_bytes()).hexdigest()}  {name}\n"
                            for name in names)
         self.assertEqual((directory / manifest).read_text(), expected)
-        self.assertEqual(len((directory / manifest).read_text().splitlines()), 3)
+        self.assertEqual(len((directory / manifest).read_text().splitlines()), len(names))
         result = run("sha256sum", "-c", manifest, cwd=directory, env=environment())
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(set(result.stdout.splitlines()), {f"{name}: OK" for name in names})
@@ -338,6 +338,122 @@ class ReleaseAssetTests(TemporaryTree):
                     self.assertEqual((channel / target).stat().st_mode & 0o777, 0o644)
                 self.verify_manifest(images, "SHA256SUMS.rock5b", originals)
                 self.verify_manifest(channel, outputs["channel_sums"], rolling)
+
+    def test_stable_index_matches_fixed_signed_bundle_and_is_in_stable_checksums_only(self):
+        for upstream, revision, version in (("18.5", 1, "18.5.0.1"), ("18.5", 2, "18.5.0.2"),
+                                            ("18.5.1", 1, "18.5.1.1"), ("19.0", 1, "19.0.0.1")):
+            with self.subTest(upstream=upstream, revision=revision):
+                basename = f"haos_rock5b-{version}"
+                images = self.make_images(f"stable-{version}", basename)
+                bundle = images / f"{basename}.raucb"
+                # Signing may replace the bundle; the index must describe the final bytes.
+                bundle.write_bytes(b"final SIGNED TEST bundle fixture")
+                outputs = release.prepare(images, basename, "42", "2", upstream_ref=upstream,
+                                          revision=revision, minimum_version="18.5")
+                index = json.loads((images / "rock5b-ota.json").read_text())
+                self.assertEqual(index, {
+                    "schema": 1, "channel": "stable", "board": "rock5b", "compatible": "haos-rock5b",
+                    "version": version, "upstream_ref": upstream, "revision": revision,
+                    "release_tag": f"rock5b-{upstream}-r{revision}", "minimum_version": "18.5",
+                    "source_major": int(upstream.split(".")[0]),
+                    "bundle": {"name": f"{basename}.raucb", "size": bundle.stat().st_size,
+                               "sha256": hashlib.sha256(bundle.read_bytes()).hexdigest()}})
+                self.assertIs(type(index["revision"]), int)
+                self.assertIs(type(index["bundle"]["size"]), int)
+                self.assertRegex(index["bundle"]["sha256"], r"^[0-9a-f]{64}$")
+                originals = [f"{basename}.img.xz", f"{basename}.raucb", "build-info.txt", "rock5b-ota.json"]
+                self.verify_manifest(images, "SHA256SUMS.rock5b", originals)
+                self.assertEqual({p.name for p in images.iterdir() if p.is_file()},
+                                 set(originals) | {"SHA256SUMS.rock5b"})
+                channel = images / "channel"
+                rolling = [outputs[key] for key in ("channel_image", "channel_bundle", "channel_info")]
+                self.verify_manifest(channel, outputs["channel_sums"], rolling)
+                self.assertEqual({p.name for p in channel.iterdir()}, set(outputs.values()))
+                self.assertNotIn("rock5b-ota.json", (channel / outputs["channel_sums"]).read_text())
+
+    def test_legacy_fake_and_dev_basenames_do_not_implicitly_generate_an_index(self):
+        for basename in (BASENAME, "haos_rock5b-fake", "haos_rock5b-18.5.dev123", "haos_rock5b-18.5.0.1"):
+            with self.subTest(basename=basename):
+                images = self.make_images(basename, basename)
+                release.prepare(images, basename, "42", "1")
+                self.assertFalse((images / "rock5b-ota.json").exists())
+                self.assertFalse((images / "channel/rock5b-ota.json").exists())
+                self.verify_manifest(images, "SHA256SUMS.rock5b",
+                                     [f"{basename}.img.xz", f"{basename}.raucb", "build-info.txt"])
+
+    def test_stable_context_must_match_basename_and_numeric_policy_before_writes(self):
+        basename = "haos_rock5b-18.5.0.1"
+        images = self.make_images(basename=basename)
+        valid = dict(upstream_ref="18.5", revision=1, minimum_version="18.5")
+        cases = [{key: value for key, value in valid.items() if key != missing} for missing in valid]
+        cases.extend(dict(valid, upstream_ref=ref) for ref in
+                     ("main", "18.5.rc1", "18.5.0.1", "18.6", "18.5.1", "65536.5", "18.65536", "18.5.65536"))
+        cases.extend(dict(valid, revision=revision) for revision in (0, -1, 2, 65536, True, "01", "1\n"))
+        cases.extend(dict(valid, minimum_version=minimum) for minimum in
+                     ("18.6", "18.5.1", "18.5.0.2", "19.0", "18.5.rc1", "018.5", "18.65536", "18.5.0.0",
+                      "18.5.0.1.1", "18.5\n", "https://untrusted.example/18.5", ""))
+        before = snapshot(images)
+        for context in cases:
+            with self.subTest(context=context), self.assertRaises(ValueError):
+                release.prepare(images, basename, "42", "1", **context)
+            self.assertEqual(snapshot(images), before)
+        for old in (BASENAME, "haos_rock5b-18.5.dev123"):
+            old_images = self.make_images(old, old)
+            before = snapshot(old_images)
+            with self.assertRaisesRegex(ValueError, "basename does not match"):
+                release.prepare(old_images, old, "42", "1", **valid)
+            self.assertEqual(snapshot(old_images), before)
+
+    def test_minimum_version_allows_older_or_equal_numeric_entry_points(self):
+        for minimum in ("17.9", "18.4.9", "18.5", "18.5.0", "18.5.0.1"):
+            images = self.make_images(minimum, "haos_rock5b-18.5.0.1")
+            release.prepare(images, "haos_rock5b-18.5.0.1", "42", "1", upstream_ref="18.5",
+                            revision=1, minimum_version=minimum)
+            self.assertEqual(json.loads((images / "rock5b-ota.json").read_text())["minimum_version"], minimum)
+
+    def test_bundle_mutation_during_copy_is_rejected_before_index_and_checksums(self):
+        from unittest.mock import patch
+
+        basename = "haos_rock5b-18.5.0.1"
+        images = self.make_images(basename=basename)
+        copyfile = release.shutil.copyfile
+
+        def copy_and_mutate(source, target):
+            copyfile(source, target)
+            if source.name.endswith(".raucb"):
+                source.write_bytes(b"different TEST bundle after copying")
+
+        with patch.object(release.shutil, "copyfile", side_effect=copy_and_mutate):
+            with self.assertRaisesRegex(ValueError, "changed during copying"):
+                release.prepare(images, basename, "42", "1", upstream_ref="18.5", revision=1,
+                                minimum_version="18.5")
+        self.assertFalse((images / "rock5b-ota.json").exists())
+        self.assertFalse((images / "SHA256SUMS.rock5b").exists())
+
+    def test_existing_index_and_unsafe_checksum_are_never_followed_or_overwritten(self):
+        basename = "haos_rock5b-18.5.0.1"
+        for context in ({}, dict(upstream_ref="18.5", revision=1, minimum_version="18.5")):
+            for name in ("rock5b-ota.json", "SHA256SUMS.rock5b"):
+                for kind in ("file", "directory", "symlink", "dangling-link"):
+                    if name == "SHA256SUMS.rock5b" and kind == "file":
+                        continue
+                    with self.subTest(context=context, name=name, kind=kind), tempfile.TemporaryDirectory() as tmp:
+                        self.base = Path(tmp)
+                        images = self.make_images(basename=basename)
+                        outside = self.base / "retained-file"
+                        outside.write_text("must not be overwritten")
+                        path = images / name
+                        if kind == "file":
+                            path.write_text("retained index")
+                        elif kind == "directory":
+                            path.mkdir()
+                        else:
+                            path.symlink_to(outside if kind == "symlink" else "missing")
+                        before = snapshot(images)
+                        with self.assertRaises(ValueError):
+                            release.prepare(images, basename, "42", "1", **context)
+                        self.assertEqual(snapshot(images), before)
+                        self.assertEqual(outside.read_text(), "must not be overwritten")
 
     def test_invalid_basenames_and_identifiers_are_rejected_without_writes(self):
         images = self.make_images()
@@ -391,6 +507,48 @@ class ReleaseAssetTests(TemporaryTree):
                     release.prepare(images, BASENAME, "42", "1")
                 self.assertEqual(snapshot(images), before)
                 self.assertEqual(snapshot(channel), channel_before)
+
+    def test_written_stable_index_is_validated_against_bundle_before_checksums(self):
+        from unittest.mock import patch
+
+        basename = "haos_rock5b-18.5.0.1"
+        images = self.make_images(basename=basename)
+        dumps = json.dumps
+
+        def corrupt_index(value, **kwargs):
+            value = dict(value, version="18.5.0.2")
+            return dumps(value, **kwargs)
+
+        with patch.object(release.json, "dumps", side_effect=corrupt_index):
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                release.prepare(images, basename, "42", "1", upstream_ref="18.5", revision=1,
+                                minimum_version="18.5")
+        self.assertFalse((images / "SHA256SUMS.rock5b").exists())
+        self.assertFalse((images / "channel/SHA256SUMS.rock5b.42.1").exists())
+
+    def test_cli_stable_flags_preserve_rolling_outputs_and_fail_closed_on_partial_context(self):
+        basename = "haos_rock5b-18.5.1.1"
+        images = self.make_images(basename=basename)
+        output = self.base / "github-output"
+        output.write_text("")
+        command = (sys.executable, str(SCRIPTS / "prepare-rock5b-release.py"), str(images), basename, "42", "2")
+        result = run(*command, "--upstream-ref", "18.5.1", "--revision", "1",
+                     env=environment(GITHUB_OUTPUT=str(output)))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(output.read_text(), "")
+        self.assertFalse((images / "rock5b-ota.json").exists())
+        self.assertFalse((images / "channel").exists())
+        result = run(*command, "--upstream-ref", "18.5.1", "--revision", "1", "--minimum-version", "18.5",
+                     env=environment(GITHUB_OUTPUT=str(output)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mapping = json.loads(result.stdout)
+        self.assertEqual(set(mapping), {"channel_image", "channel_bundle", "channel_info", "channel_sums"})
+        self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()), mapping)
+        index = json.loads((images / "rock5b-ota.json").read_text())
+        self.assertEqual(index["version"], "18.5.1.1")
+        self.assertEqual(index["bundle"]["name"], f"{basename}.raucb")
+        self.verify_manifest(images, "SHA256SUMS.rock5b",
+                             [f"{basename}.img.xz", f"{basename}.raucb", "build-info.txt", "rock5b-ota.json"])
 
     def test_cli_emits_the_exact_asset_mapping_to_github_output(self):
         images = self.make_images()
@@ -755,7 +913,11 @@ class SigningWorkflowTests(unittest.TestCase):
             "${{ env.IMAGES }}/channel/${{ steps.assets.outputs.channel_sums }}"])
         originals = ["${{ env.IMAGES }}/${{ env.IMAGE_BASENAME }}.img.xz",
                      "${{ env.IMAGES }}/${{ env.IMAGE_BASENAME }}.raucb",
-                     "${{ env.IMAGES }}/SHA256SUMS.rock5b", "${{ env.IMAGES }}/build-info.txt"]
+                     "${{ env.IMAGES }}/SHA256SUMS.rock5b", "${{ env.IMAGES }}/build-info.txt",
+                     "${{ env.CHANNEL == 'stable' && format('{0}/rock5b-ota.json', env.IMAGES) || '' }}"]
+        self.assertIn('--upstream-ref "${UPSTREAM_REF}"', checksums)
+        self.assertIn('--revision "${ROCK5B_REVISION}"', checksums)
+        self.assertIn('--minimum-version "${ROCK5B_OTA_MIN_VERSION}"', checksums)
         for name in ("Preserve a historical release", "Publish the versioned stable release"):
             self.assertEqual(block_paths(step_named(steps, name), "files"), originals)
         self.assertEqual(block_paths(step_named(steps, "Upload image artifact"), "path"), originals)

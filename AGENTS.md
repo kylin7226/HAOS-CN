@@ -295,8 +295,9 @@ python3 -m unittest discover -s .github/tests -v
   自己的补丁时，要把文件名登记到同一测试的 `OWN_PATCHES`，否则单元测试会失败。
 - **内核大版本不能随意升级。** 官方全局补丁和板级补丁都针对 6.18.x。升级小版本时，
   `rock5b_defconfig` 中的内核版本和 `rock5b-kernel-verify.yml` 中的 `KVER` 要一起改。
-- **stable 构建不会重复构建已完成的版本。** 如果 `rock5b-<版本>` 已包含全部四个文件，
-  定时任务会直接跳过。
+- **stable 构建按官方基线和自有修订号去重。** `rock5b-<官方版本>-r<修订号>` 已包含
+  镜像、签名包、构建信息、校验清单及 `rock5b-ota.json` 五个资产时，定时任务直接跳过。
+  同基线修正需在板级 `meta` 递增 `ROCK5B_REVISION`；旧 Release 和资产保持不动。
 - **只编译单个模块时，它依赖的模块不会被一起编译。** `CONFIG_DRM_PANTHOR=m` 依赖的
   `gpu_sched`、`drm_gpuvm`、`drm_shmem_helper` 在 Linux 6.18 中也是模块。用
   `make <路径>/<名称>.ko` 单独编译 `panthor.ko` 时这三个模块不会生成，链接阶段报
@@ -388,9 +389,13 @@ python3 -m unittest discover -s .github/tests -v
 - RGA 回移已在重建的 RGA 子树上通过双引擎应用和 host C sanitizer；另以临时测试证书、
   隔离解包的发行版 RAUC 1.15.1 完成合成载荷 verity 打包、双重验签和两套清单校验。
   不使用正式私钥，不代表新 ubuntu-24.04 CI 工具版本、完整镜像或实机 OTA 已验收。
-- OS 更新地址只读核查：当前构建仍使用官方版本服务，2026-12-08 官方 stable 索引无
-  `rock5b`，OTA 模板是 `os-artifacts.home-assistant.io`，不是 fork Release。
-  本轮未接入自有更新索引或修改更新源，实机实际地址与 OTA 尚未验证。
+- 宿主发行已增加四段数字版本和独立 OTA 工具：官方 `18.5` + 修订 `r1` 对应
+  `18.5.0.1`、标签 `rock5b-18.5-r1`。`haos-rock5b-update` 只自动检查本 fork 的
+  完整版本化 stable Release，安装需明确输入版本确认，成功后不自动重启。
+  Core、Supervisor、官方插件及加载项保留原更新通道，不修改 Supervisor 容器或共享索引；
+  `ha os update` 不是自有 OTA 的安装入口。索引与宿主工具、RAUC JSON/flock 配置已实现，
+  完整镜像及实机 OTA/回滚仍未验收。kernel/rootfs 是 A/B，boot/DTB/SPL 共享，不能承诺完整回滚。
+  初次迁移、命令和安全边界见板级 README「独立宿主 OTA」。
 
 未完成的事项：
 
@@ -403,8 +408,8 @@ python3 -m unittest discover -s .github/tests -v
   执行前确认范围。1080p/2K/4K 各项均需独立记录，不把构建审计或软件回落当成硬件通过。
 - `rock5b-dev` 上 2026-11-14、2026-11-15 的镜像由临时密钥签名，不应再使用；
   当前维护不处理或清理历史资产。
-- `rock5b-stable` 和 `rock5b-18.5` 的镜像仍是迁移补丁之前构建的，等官方发布下一个
-  正式版后才会更新。
+- 旧 `rock5b-stable` 和 `rock5b-18.5` 资产保留不动；自有发行以后使用
+  `rock5b-<官方版本>-r<修订号>`。工作区实现不代表新镜像已经构建或发布。
 
 ## 文档同步约定
 

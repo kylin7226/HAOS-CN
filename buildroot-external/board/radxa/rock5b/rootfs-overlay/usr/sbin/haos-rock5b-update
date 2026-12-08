@@ -1,0 +1,154 @@
+#!/bin/sh
+set -eu
+
+repository=kylin7226/HAOS-CN
+os_release=/usr/lib/os-release
+library=/usr/lib/haos-rock5b-update
+state=/mnt/data/rock5b-update
+lock=/run/haos-rock5b-update.lock
+keyring=/etc/rauc/keyring.pem
+boot_id=/proc/sys/kernel/random/boot_id
+
+fail() {
+    printf '%s\n' "$*" >&2
+    exit 1
+}
+
+json() {
+    filter=$1
+    shift
+    jq -L "$library" "include \"ota\"; $filter" "$@"
+}
+
+fetch() {
+    curl -q --fail --silent --show-error --location \
+        --proto '=https' --proto-redir '=https' --connect-timeout 15 \
+        --max-time "$4" --max-filesize "$3" --output "$2" "$1"
+}
+
+usage() {
+    fail 'Usage: haos-rock5b-update check | status | install VERSION'
+}
+
+[ "$#" -ge 1 ] || usage
+command=$1
+requested=
+case "$command" in
+    check|status) [ "$#" -eq 1 ] || usage ;;
+    install) [ "$#" -eq 2 ] || usage; requested=$2 ;;
+    *) usage ;;
+esac
+[ "$(id -u)" = 0 ] || fail 'Run this tool as root on the HAOS host.'
+. "$os_release"
+[ "${ID:-}" = haos ] && [ "${VARIANT_ID:-}" = rock5b ] || fail 'This tool only updates HAOS on Rock 5B.'
+current=${VERSION_ID:?}
+json '$value | version_key' -en --arg value "$current" >/dev/null
+if [ -n "$requested" ]; then
+    json '$value | test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[1-9][0-9]*$")' \
+        -en --arg value "$requested" >/dev/null || fail 'Use a four-section stable version.'
+fi
+[ ! -L "$state" ] || fail 'Unsafe update state directory.'
+mkdir -p "$state"
+chmod 0700 "$state"
+
+show_status() {
+    [ -f "$state/status.json" ] || fail 'No successful check yet; run haos-rock5b-update check.'
+    pending=null
+    if [ -f "$state/pending.json" ]; then
+        pending=$(jq --arg boot "$(cat "$boot_id")" \
+            'if .boot_id == $boot then .version else null end' "$state/pending.json")
+    fi
+    jq --arg current "$current" --argjson pending "$pending" \
+        '. + {current_version: $current, reboot_pending_version: $pending}' "$state/status.json"
+}
+if [ "$command" = status ]; then
+    show_status
+    exit 0
+fi
+
+exec 9>"$lock"
+flock -n 9 || fail 'Another Rock 5B update operation is running.'
+umask 077
+work=$(mktemp -d "$state/work.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+page=1
+: >"$work/releases.jsonl"
+while :; do
+    [ "$page" -le 100 ] || fail 'Release pagination limit reached; no update selected.'
+    fetch "https://api.github.com/repos/$repository/releases?per_page=100&page=$page" "$work/page.json" 16777216 60
+    jq -e 'type == "array"' "$work/page.json" >/dev/null || fail 'Invalid GitHub release response.'
+    count=$(jq 'length' "$work/page.json")
+    [ "$count" -ne 0 ] || break
+    jq -c '.[]' "$work/page.json" >>"$work/releases.jsonl"
+    [ "$count" -eq 100 ] || break
+    page=$((page + 1))
+done
+json 'candidates($current; $requested)[]' -cs --arg current "$current" --arg requested "$requested" \
+    "$work/releases.jsonl" >"$work/candidates.jsonl"
+selected=false
+while IFS= read -r release; do
+    tag=$(printf '%s' "$release" | jq -r '.tag')
+    fetch "https://github.com/$repository/releases/download/$tag/rock5b-ota.json" "$work/index.json" 65536 60
+    json 'valid_index($release)' -e --argjson release "$release" "$work/index.json" >/dev/null \
+        || fail "Invalid OTA index for $tag; refusing to install."
+    if json '($current | version_key | .[0:4]) >= (.minimum_version | version_key | .[0:4])' \
+        -e --arg current "$current" "$work/index.json" >/dev/null; then
+        selected=true
+        break
+    fi
+done <"$work/candidates.jsonl"
+if [ "$selected" = false ]; then
+    [ "$command" != install ] || fail 'Requested version is unavailable, not newer, or outside the supported upgrade path.'
+    printf 'null\n' >"$work/index.json"
+fi
+jq -n --arg current "$current" --arg checked "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --slurpfile candidate "$work/index.json" \
+    '{current_version: $current, checked_at: $checked, candidate: $candidate[0],
+      status: (if $candidate[0] == null then "no_eligible_update" else "update_available" end)}' >"$work/status.json"
+mv "$work/status.json" "$state/status.json"
+if [ "$command" = check ]; then
+    show_status
+    exit 0
+fi
+
+version=$(jq -r '.version' "$work/index.json")
+[ "$version" = "$requested" ] || fail 'Selected version does not match the request.'
+ready() {
+    [ "$(busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation)" = 's "idle"' ] \
+        || fail 'RAUC is busy; retry after its current operation completes.'
+    rauc status --output-format=json >"$work/slots.json"
+    json 'boot_ready' -e "$work/slots.json" >/dev/null \
+        || fail 'Boot slot is not healthy or an update already awaits reboot.'
+    boot_name=$(jq -er '. as $status | .slots[] | to_entries[] | select(.key == $status.boot_primary)
+        | .value.bootname | select(. == "A" or . == "B")' "$work/slots.json")
+    # U-Boot reports good with attempts left; mark-good restores the full count of 3.
+    attempts=$(fw_printenv -n "BOOT_${boot_name}_LEFT") || fail 'Cannot read U-Boot boot confirmation state.'
+    [ "$attempts" = 3 ] || fail 'Boot slot has not completed mark-good; refusing to overwrite the rollback slot.'
+    if [ -f "$state/pending.json" ]; then
+        jq -e --arg boot "$(cat "$boot_id")" '.boot_id != $boot' "$state/pending.json" >/dev/null \
+            || fail 'An installed update already awaits reboot.'
+    fi
+}
+ready
+printf 'Install host OS %s? Shared boot/SPL are not protected by A/B rollback.\nType %s to confirm: ' "$version" "$version"
+IFS= read -r answer || fail 'Installation cancelled.'
+[ "$answer" = "$version" ] || fail 'Installation cancelled.'
+bundle=$(jq -r '.bundle.name' "$work/index.json")
+size=$(jq -r '.bundle.size' "$work/index.json")
+checksum=$(jq -r '.bundle.sha256' "$work/index.json")
+fetch "https://github.com/$repository/releases/download/$tag/$bundle" "$work/update.raucb" "$size" 1800
+[ "$(stat -c %s "$work/update.raucb")" = "$size" ] || fail 'Bundle size does not match the index.'
+actual=$(sha256sum "$work/update.raucb")
+[ "${actual%% *}" = "$checksum" ] || fail 'Bundle SHA256 does not match the index.'
+rauc --keyring="$keyring" info --output-format=json "$work/update.raucb" >"$work/manifest.json"
+jq -e --arg version "$version" \
+    '.compatible == "haos-rock5b" and .version == $version and .format == "verity"' \
+    "$work/manifest.json" >/dev/null || fail 'Signed bundle manifest does not match the selected update.'
+ready
+rauc install "$work/update.raucb"
+jq -n --arg version "$version" --arg boot "$(cat "$boot_id")" \
+    '{version: $version, boot_id: $boot}' >"$work/pending.json"
+mv "$work/pending.json" "$state/pending.json"
+printf 'Host OS %s installed. Reboot explicitly to activate it; this tool does not reboot automatically.\n' "$version"
