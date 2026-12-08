@@ -1,5 +1,6 @@
-# https://github.com/nyanmisaka/ffmpeg-rockchip/archive/b187bf527644cb7b1ee924a019bfd24602da67eb.tar.gz
-# (upstream publishes no tags; pinned to this commit for reproducibility)
-sha256  79985cd90bd4e5f43ed9b1be4986fd38012d0b333641e55309eb029866e09fb6  ffmpeg-rockchip-b187bf527644cb7b1ee924a019bfd24602da67eb.tar.gz
-# Locally computed from the tarball
+# https://github.com/nyanmisaka/ffmpeg-rockchip/archive/3214b34b1ab3deebe0ffe071b8441943c2474798.tar.gz
+# Fixed 8.1 maintenance commit; locally computed from the real GitHub archive.
+sha256  f604c630c28daf71a6b1b772905e4ab7203fc701a4251f9d912b2a8b1640fa86  ffmpeg-rockchip-3214b34b1ab3deebe0ffe071b8441943c2474798.tar.gz
+# Locally computed from the same archive
 sha256  2e1d16c72fd74e12063776371da757322f8b77589386532f4fd8634bde7de1af  LICENSE.md
+sha256  8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903  COPYING.GPLv3

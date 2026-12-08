@@ -33,20 +33,20 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 | 目标 | 具体要求 | 进度（2026-12-08） |
 |------|----------|--------------------|
 | 板级移植可用 | 内核、U-Boot、分区布局、启动脚本和构建配置齐全，能生成完整镜像 | 实机已从 eMMC 启动 |
-| 硬件能力可用 | 视频编解码（MPP）、2D 加速（RGA）、GPU、风扇温控、NPU 都能工作 | 驱动均已编译；NPU 驱动加载、GPU 驱动初始化、风扇随温度调速和实际转动已在实机确认；编解码、RGA 和 GPU 的实际渲染未实测 |
+| 硬件能力可用 | 视频编解码（MPP）、2D 加速（RGA）、GPU、风扇温控、NPU 都能工作 | 既有驱动已编译；Frigate 容器已验证 NPU 推理、H.264 硬解及 RGA 过滤路径；GPU 已初始化、风扇已转动；本轮 RGA 回移未交叉编译，宿主媒体库、其他编解码、真正缩放与 GPU 渲染未实测 |
 | 使用主线内核 | 不使用 Rockchip 的 BSP 内核，厂商驱动以补丁方式前向移植到主线 | 已采用 Linux 6.18.58 |
 | CI 可以在 fork 上独立运行 | 不依赖私有脚本仓库；只有完整镜像的签名需要密钥 | 已实现 |
-| 发布的镜像可以回滚 | 每个镜像都有签名、在线升级包和校验值；保留按日期命名的历史版本 | 已实现 |
+| 发布的镜像可以回滚 | 每个镜像都有签名、在线升级包和校验值；保留按日期命名的历史版本 | 既有流程已发布；本轮独立签名与唯一资产流程待完整 CI，实机 OTA/回滚未验 |
 | 自动跟进官方版本 | 官方发布新的正式版后，自动构建对应的 stable 镜像 | 已实现，尚未经历一次官方新版本 |
 | 修改范围受控 | 只新增 Rock 5B 相关内容，不改上游已有的板级目录 | 只改动了两个上游工作流和 `.gitignore` |
 | 文档齐全 | clone 之后可以快速修订和使用，AI 工具可以接手 | 已补齐；实机验证命令已覆盖 GPU、音频日志、NPU、编解码、风扇和网络 |
-| 实机验证通过 | 启动、网络、各项硬件功能和在线升级在板子上确认可用 | 已确认启动、网络、Home Assistant Core、NPU 驱动加载、GPU 驱动初始化和风扇转动；编解码、RGA、GPU 渲染和在线升级未验证 |
+| 实机验证通过 | 启动、网络、各项硬件功能和在线升级在板子上确认可用 | 已确认启动、网络、Home Assistant Core、Frigate NPU 推理、H.264 硬解、RGA 过滤路径、GPU 初始化和风扇转动；宿主媒体库、其他格式、编码、2K/4K、GPU 渲染和在线升级未验证 |
 
 判断一项改动是否符合这些目标时，可以用下面几条衡量：
 
 - **内核侧的硬件能力不能为了省事而删减。** 视频编解码、RGA、GPU、风扇和 NPU 的内核
-  驱动是必须保留的。用户态的 `rockchip-mpp`、`librga`、`ffmpeg-rockchip` 是可选的，
-  因为容器可以自带这些库；它们目前都随镜像安装。
+  驱动是必须保留的。`rockchip-mpp`、`librga`、`ffmpeg-rockchip` 随镜像安装，是当前
+  Rock 5B 构建的必选包；应用容器仍可自带不同版本，但不能代替宿主库的验收。
 - **优先使用主线上已有的内容。** 主线内核或官方 HAOS 已经提供的功能（例如风扇的
   设备树节点、NPU 的设备树节点），直接使用，不再自己写补丁。
 - **改动放在规定的位置。** 板级文件放在 `buildroot-external/board/radxa/rock5b/`，
@@ -54,7 +54,8 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
   `buildroot-external/package/<名称>/`，CI 放在 `.github/`。上游 HAOS-CN 的机型适配
   提交规范也是这样要求的。
 - **每次发布的镜像都要能追溯到来源。** 镜像对应的确切提交、上游版本和签名证书要
-  记录在 `build-info.txt` 中。
+  记录在构建说明中（历史/版本化发布为 `build-info.txt`，滚动渠道为
+  `build-info.<run_id>.<attempt>.txt`）。
 - **依赖固件的驱动要考虑加载时机。** HAOS 没有 initramfs，内建的驱动在根文件系统挂载
   之前初始化，读不到放在根文件系统里的固件，也不会重试。这类驱动要编译为模块。
 
@@ -66,9 +67,11 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 1. **新增板级内核补丁。** `buildroot-external/board/radxa/rock5b/patches/linux/` 下有两类
    补丁。109 个补丁 `rk3588-fwport-0001..0109` 来自上游 ysp 仓库，原样引入，没有逐个修改
    补丁原文。它们提供 RK3588 的视频编解码、图像增强、AV1 解码、RGA 驱动、IOMMU 支持，
-   以及这些驱动需要的设备树节点。另有 1 个本分支自己维护的补丁 `rock5b-0001`，它给 ASoC
-   的错误日志加上限速，避免没接显示器时串口被刷屏（原因见「踩过的坑」）。官方的三个
-   全局内核补丁（ipv6、vlan、btusb）保持原样，先于板级补丁应用。
+   以及这些驱动需要的设备树节点。另有 2 个本分支自己维护的补丁：`rock5b-0001` 给 ASoC
+   错误日志限速；`rock5b-0002` 定向回移官方 RGA 1.3.12/1.3.13 CSC 修复，报告版本 1.3.13。
+   RK3588 保留 8bit CSC 寄存器布局和 21bit offset，不启用新芯片的 10bit 能力；原有加固、
+   Linux 6.18.58、NPU 和用户态 librga 不变。新增补丁尚未交叉编译或实机验证。
+   官方三个全局内核补丁（ipv6、vlan、btusb）保持原样，先于板级补丁应用。
 2. **追加内核配置片段。** 在官方基础配置和官方配置片段之后，追加板级的
    `kernel.config`，按功能分为以下几组：
 
@@ -87,7 +90,9 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 
    其中一部分选项在官方基础配置里本来就已启用，片段是把它们显式写出来。CI 会检查
    MPP、RGA、Panthor、风扇、IOMMU 等关键选项在最终配置中是否生效，其余选项未生效时
-   只给出警告。
+   只给出警告。媒体产物另由 `.github/scripts/audit-rock5b-media.py` 在 `packages` 及以后阶段
+   检查必选编解码组件、AArch64 ELF、必需 SONAME/依赖、目标 RGA 代码与来源一致性，
+   以及实际库提供的 ABI 版本；RGA 比较代码/只读数据段以允许正常剥离符号。
 3. **更换设备树和引导固件。** 使用主线自带的 `rk3588-rock-5b` 设备树，没有单独的板级
    设备树补丁；U-Boot 使用主线的 `rock5b-rk3588` 配置，ATF 和 DDR 初始化固件换成
    RK3588 的版本（`rk3588_bl31_v1.40.elf`、`rk3588_ddr_lp4_2112MHz_lp5_2736MHz_v1.12.bin`）。
@@ -143,9 +148,9 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 
 | 软件包 | 来源和固定版本 | 构建方式 | 说明 |
 |--------|----------------|----------|------|
-| `rockchip-mpp` | rockchip-linux/mpp，标签 `1.1.0` | 从源码编译（CMake），依赖 `libdrm` | 视频编解码的用户态库。其自报的版本号是 1.3.10 |
+| `rockchip-mpp` | rockchip-linux/mpp，固定提交 `9b56348c`（非发布标签） | CMake 仅构建共享 MPP，依赖 `libdrm`、C++、线程 | 含 VP9/AV1 修复，pkg-config 仍报告 1.3.10；本轮尚待交叉编译与实机验收 |
 | `librga` | airockchip/librga，提交 `2b32edcb`（版本 1.10.6） | 直接安装上游的预编译库和头文件，并自行生成 `librga.pc` | 2D 加速的用户态库。该版本没有发布标签，所以固定到提交 |
-| `ffmpeg-rockchip` | nyanmisaka/ffmpeg-rockchip，提交 `b187bf52` | 从源码编译，启用 `rkmpp`、`rkrga`、`libdrm` | 支持硬件编解码的 FFmpeg。与 Buildroot 自带的 `ffmpeg` 软件包互斥 |
+| `ffmpeg-rockchip` | nyanmisaka/ffmpeg-rockchip，8.1 维护提交 `3214b34b`（RELEASE 8.1.3） | 从源码编译，显式依赖 MPP、RGA、libdrm、zlib，关闭外部库自动探测 | 必选 H.264/HEVC/VP9/AV1 硬解、H.264/HEVC 硬编及 RGA 过滤器；与 Buildroot FFmpeg 互斥，本轮尚未实测 |
 | `rknpu` | lurenJBD/rk3588-rknn-core，提交 `a6bcdb12` | 作为树外内核模块，针对镜像内核编译 | NPU 内核驱动，加载后表现为一个额外的 `/dev/dri/card*`，不创建 `/dev/rknpu` |
 | `librknnrt` | airockchip/rknn-toolkit2，标签 `v2.3.2` | 只下载运行库、头文件和许可证共 5 个文件，直接安装 | NPU 用户态运行库。**可选，默认未启用**，由应用容器自带 |
 
@@ -191,9 +196,9 @@ Rock 5B 的镜像实际由 `rock5b-image-build.yml` 构建，不经过 `Builder.
 5. **本地环境不使用 sudo，也不假设有 `gh` 命令或 GitHub 令牌。** 需要这些权限的步骤
    交给用户，或改用不需要权限的方式。
 6. **操作被权限策略拦截时，不要换方式重试同一操作**，向用户说明原因。
-7. **没有在实机上验证过的内容，在文档和汇报中必须写明。** 已在实机上确认的只有启动、
-   有线网络、Home Assistant Core 运行，以及若干驱动完成了初始化；清单见板级 README 的
-   「验证状态与已知限制」。
+7. **没有在实机上验证过的内容，在文档和汇报中必须写明。** 实机清单见板级 README 的
+   「验证状态与已知限制」。Frigate 容器已有 NPU 推理、H.264 硬解和 RGA 过滤路径证据；
+   它使用容器内的 FFmpeg 6.0，不证明宿主媒体库或其他格式已通过。
 8. **只做被要求的改动。** 不顺手重构，不修改与任务无关的板级目录（`panther`、`sonoff`、
    `orangepi` 等属于上游 HAOS-CN）。
 
@@ -237,7 +242,8 @@ Rock 5B 的镜像实际由 `rock5b-image-build.yml` 构建，不经过 `Builder.
 
 ## 改了什么，该怎么验证
 
-本地能做的检查只有单元测试，提交前必须通过：
+提交前必须通过本地单元测试；还可检查语法、文档链接、补丁应用和合成载荷签名，
+但这些不能替代完整交叉编译和实机验收：
 
 ```bash
 python3 -m unittest discover -s .github/tests -v
@@ -258,7 +264,8 @@ python3 -m unittest discover -s .github/tests -v
 - `rock5b-image-build` 只在推送分支为 `rock5b-port`、且改动命中
   `buildroot-external/**`、该工作流、`.github/scripts/**`、`.github/tests/**` 时触发。
   空提交不会触发它；要重新构建，需要有一处实际改动。
-- `[stage:full]` 的构建需要数小时，并会覆盖 `rock5b-dev` 上的镜像，执行前先向用户确认。
+- `[stage:full]` 的构建需要数小时，会向 `rock5b-dev` 追加本次唯一命名的资产并更新
+  Release 说明，不覆盖旧资产；执行前先向用户确认。
 - CI 失败时，失败原因会以注释（annotation）的形式出现在运行页面上，不需要登录就能查看。
 
 ## 本地环境的限制
@@ -366,24 +373,36 @@ python3 -m unittest discover -s .github/tests -v
   - 网卡驱动加载固件 `rtl_nic/rtl8125b-2.fw` 失败（网卡仍可联网）。已在 `rock5b_defconfig`
     中启用对应的固件选项，构建工作流会检查固件已装进镜像。实机上内核日志里不再有固件
     加载失败的记录。
-- `rock5b-image-build`（`full` 阶段）上一次通过是运行编号 `47857283302`，它产出了上面这个
-  镜像，在 `rock5b-dev` 版本中。之后推送到 `rock5b-port` 的改动如果触及
-  `buildroot-external/`、构建工作流或 `.github/scripts`、`.github/tests`，会取消该分支上
-  正在进行的构建。
-- `rock5b-kernel-verify` 目前是失败的（运行编号 `47857283426`）。原因是工作流只单独编译
-  `panthor.ko`，而它依赖的 `gpu_sched`、`drm_gpuvm`、`drm_shmem_helper` 在 Linux 6.18 中
-  也是模块，没有被一起编译，链接 `panthor.ko` 时报符号未定义。镜像构建会编译全部模块，
-  不受这个问题影响。工作流已改为执行 `make modules`，修改后的第一次运行结果还没有确认。
+- `47857283302` 产出了上述实测镜像；之后 `92c40b4` 的完整镜像构建 `47966602564` 已通过，
+  但尚未实机验收。后续触及构建路径的 dev 推送可能取消同分支正在进行的构建。
+  本轮修订已实现 RAUC 私钥隔离、stable 并发判定及滚动渠道清单一致性：构建只使用公钥，
+  独立 runner 以发行版 RAUC 签名并验签后发布；通道和并发均检查全部 push 提交；
+  渠道资产/清单按 run/attempt 唯一命名，历史标签使用当前发布 attempt，发布禁止同名覆盖。
+  完整版本化 Release 保留不动；不完整且已有资产时要求明确恢复，不混合新旧产物。
+  延迟签名变量在 builder sudo 之后设置。新签名发布流程尚未经过完整 CI 验收。
+  私钥未进入普通构建树、Docker context 或 builder 挂载；签名任务仍信任审核过的仓库代码。
+- 既有提交 `92c40b4` 的 `rock5b-kernel-verify`（`47966602586`）和完整镜像构建
+  （`47966602564`）均已成功。编译全部模块修复了之前的 Panthor 链接失败。
+  这些结果不覆盖本轮 FFmpeg/MPP、RGA 定向回移和签名发布隔离，仍需新的 `packages`、
+  `kernel`、`full` CI 以及实机验收；推送和本地测试通过不等于构建或发布完成。
+- RGA 回移已在重建的 RGA 子树上通过双引擎应用和 host C sanitizer；另以临时测试证书、
+  隔离解包的发行版 RAUC 1.15.1 完成合成载荷 verity 打包、双重验签和两套清单校验。
+  不使用正式私钥，不代表新 ubuntu-24.04 CI 工具版本、完整镜像或实机 OTA 已验收。
+- OS 更新地址只读核查：当前构建仍使用官方版本服务，2026-12-08 官方 stable 索引无
+  `rock5b`，OTA 模板是 `os-artifacts.home-assistant.io`，不是 fork Release。
+  本轮未接入自有更新索引或修改更新源，实机实际地址与 OTA 尚未验证。
 
 未完成的事项：
 
-- GPU 的实际使用、编解码、RGA 和在线升级未验证。NPU 在容器里运行模型已经测试通过
-  （`librknnrt.so` 2.3.2 的 C 接口），测试结论和对容器的要求还没有写进文档。
+- GPU 渲染、宿主媒体库、HEVC/VP9/AV1 解码、H.264/HEVC 编码、2K/4K 和在线升级未验证。
+  NPU 推理、H.264 硬解及 RGA 过滤路径已在 Frigate 0.18.4 容器中测试（2026-12-08）；
+  输入输出同为 768×432，不证明真正变尺寸缩放。Frigate 不使用 GPU，也没有修改其代码。
 - GPU 驱动加载之后，NPU 的设备节点是 `card2`（内核日志 `on minor 2` 已确认）和
   `renderD129`（按排除法，还没有直接核对）。
-- 板级 README 的实机验证命令按功能分组，使用只读命令。以后新增功能时照此补充。
-- `rock5b-dev` 上 2026-11-14、2026-11-15 的镜像由临时密钥签名，不应再使用，是否删除
-  由用户决定。
+- 板级 README 的验证命令按功能分组；状态查询只读，媒体测试、采样间隔及风扇设定会写入，
+  执行前确认范围。1080p/2K/4K 各项均需独立记录，不把构建审计或软件回落当成硬件通过。
+- `rock5b-dev` 上 2026-11-14、2026-11-15 的镜像由临时密钥签名，不应再使用；
+  当前维护不处理或清理历史资产。
 - `rock5b-stable` 和 `rock5b-18.5` 的镜像仍是迁移补丁之前构建的，等官方发布下一个
   正式版后才会更新。
 

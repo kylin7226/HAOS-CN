@@ -4,9 +4,12 @@ config BR2_PACKAGE_FFMPEG_ROCKCHIP
 	depends on BR2_aarch64
 	depends on BR2_INSTALL_LIBSTDCPP # librga
 	depends on BR2_TOOLCHAIN_USES_GLIBC # librga
+	depends on BR2_TOOLCHAIN_HAS_THREADS # rockchip-mpp, librga, libdrm
+	depends on !BR2_STATIC_LIBS # shared FFmpeg, rockchip-mpp and librga
 	select BR2_PACKAGE_ROCKCHIP_MPP
 	select BR2_PACKAGE_LIBRGA
 	select BR2_PACKAGE_LIBDRM
+	select BR2_PACKAGE_ZLIB
 	help
 	  Rockchip-patched FFmpeg (nyanmisaka fork) with native RKMPP
 	  codecs (h264_rkmpp/hevc_rkmpp/...), DRM PRIME zero-copy and

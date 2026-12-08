@@ -46,7 +46,32 @@ def resolve(repository, requested):
             "build": str(not complete).lower()}
 
 
+def publication_allowed(repository, version):
+    if not VERSION.fullmatch(version):
+        raise ValueError("Versioned publication requires an official numeric release tag")
+    expected = {f"haos_rock5b-{version}.img.xz", f"haos_rock5b-{version}.raucb",
+                "SHA256SUMS.rock5b", "build-info.txt"}
+    releases = api(f"repos/{repository}/releases", "--paginate", "--jq", ".[] | @json")
+    for line in releases.splitlines():
+        existing = json.loads(line)
+        if existing["tag_name"] != f"rock5b-{version}":
+            continue
+        uploaded = {asset["name"] for asset in existing["assets"]
+                    if asset["state"] == "uploaded" and asset["size"] > 0}
+        if not existing["draft"] and not existing["prerelease"] and expected <= uploaded:
+            return False
+        if existing["assets"]:
+            raise ValueError("Incomplete versioned release contains retained assets; explicit recovery is required, refusing to overwrite")
+    return True
+
+
 def main():
+    if sys.argv[1:] == ["--publish-check"]:
+        allowed = publication_allowed(os.environ["GITHUB_REPOSITORY"], os.environ["UPSTREAM_REF"])
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+            output.write(f"publish={str(allowed).lower()}\n")
+        print("Versioned release is empty or absent" if allowed else "Keep the completed versioned release unchanged")
+        return
     result = resolve(os.environ["GITHUB_REPOSITORY"], os.environ.get("UPSTREAM_REF", ""))
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
         for key, value in result.items():

@@ -4,31 +4,40 @@
 #
 ################################################################################
 
-FFMPEG_ROCKCHIP_VERSION = b187bf527644cb7b1ee924a019bfd24602da67eb
+# Fixed maintenance commit from the 8.1 series (RELEASE reports 8.1.3).
+FFMPEG_ROCKCHIP_VERSION = 3214b34b1ab3deebe0ffe071b8441943c2474798
 FFMPEG_ROCKCHIP_SITE = $(call github,nyanmisaka,ffmpeg-rockchip,$(FFMPEG_ROCKCHIP_VERSION))
 FFMPEG_ROCKCHIP_LICENSE = GPL-3.0+
-FFMPEG_ROCKCHIP_LICENSE_FILES = LICENSE.md
+FFMPEG_ROCKCHIP_LICENSE_FILES = LICENSE.md COPYING.GPLv3
 FFMPEG_ROCKCHIP_INSTALL_STAGING = YES
-FFMPEG_ROCKCHIP_DEPENDENCIES = rockchip-mpp librga libdrm host-pkgconf
+FFMPEG_ROCKCHIP_DEPENDENCIES = rockchip-mpp librga libdrm zlib host-pkgconf
 
-# --pkg-config is required: with --cross-prefix, configure otherwise looks for a
-# non-existent $(TARGET_CROSS)pkg-config and the rkmpp/rkrga checks fail.
+# Fatal warnings prevent explicitly requested codecs from being silently disabled.
 FFMPEG_ROCKCHIP_CONF_OPTS = \
 	--prefix=/usr \
 	--sysroot=$(STAGING_DIR) \
 	--arch=aarch64 \
 	--target-os=linux \
 	--cross-prefix=$(TARGET_CROSS) \
+	--host-cc="$(HOSTCC)" \
 	--pkg-config=$(PKG_CONFIG_HOST_BINARY) \
 	--enable-cross-compile \
 	--enable-shared \
 	--disable-static \
 	--disable-doc \
+	--disable-autodetect \
+	--disable-stripping \
+	--fatal-warnings \
+	--enable-pthreads \
 	--enable-gpl \
 	--enable-version3 \
 	--enable-libdrm \
+	--enable-zlib \
 	--enable-rkmpp \
-	--enable-rkrga
+	--enable-rkrga \
+	--enable-decoder=h264_rkmpp,hevc_rkmpp,vp9_rkmpp,av1_rkmpp \
+	--enable-encoder=h264_rkmpp,hevc_rkmpp \
+	--enable-filter=scale_rkrga,vpp_rkrga
 
 define FFMPEG_ROCKCHIP_CONFIGURE_CMDS
 	(cd $(@D) && $(TARGET_MAKE_ENV) ./configure \

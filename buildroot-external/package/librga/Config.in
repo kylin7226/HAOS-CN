@@ -3,10 +3,16 @@ config BR2_PACKAGE_LIBRGA
 	depends on BR2_aarch64
 	depends on BR2_INSTALL_LIBSTDCPP
 	depends on BR2_TOOLCHAIN_USES_GLIBC
+	depends on BR2_TOOLCHAIN_HAS_THREADS
+	depends on !BR2_STATIC_LIBS
 	help
 	  Rockchip Raster Graphic Acceleration (RGA) userspace library
 	  (prebuilt aarch64, pinned to librga 1.10.6). Drives RGA2/RGA3 2D
 	  acceleration (blit/scale/convert/csc) via /dev/rga. Used by
 	  ffmpeg-rockchip.
+
+	  The prebuilt library requires glibc >= 2.29 and libstdc++ with
+	  GLIBCXX_3.4.21 and CXXABI_1.3. Verify the target toolchain ABI;
+	  selecting a glibc toolchain alone does not guarantee compatibility.
 
 	  https://github.com/airockchip/librga

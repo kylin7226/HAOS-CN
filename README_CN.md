@@ -126,7 +126,13 @@ Rock 5B 的适配在分支 `rock5b-port` 上开发，镜像发布在
 `rock5b-stable` 为稳定版）。适配内容、构建方法、刷写步骤和当前验证状态见
 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
-> 该适配目前只完成了 CI 编译验证，**尚未在实机上验证**，请谨慎使用。
+> 实机已确认启动、有线网络、Home Assistant Core 和风扇转动；GPU 仅完成初始化，未验渲染。
+> 媒体实测仅限 Frigate 自带 FFmpeg 6.0：H.264 768×432@12fps（检测 5fps）、同尺寸 RGA
+> filter/session（**非真正缩放**）、NPU 推理约 33ms（Core0 25–59%，使用 `/dev/dri/card2`，
+> 无 `/dev/rknpu`）。宿主 FFmpeg/MPP/RGA、HEVC/VP9/AV1、编码、2K/4K、10bit 和 RAUC
+> 在线升级仍未实测。媒体升级与内核 RGA 1.3.13 定向回移尚未编译；签名已拆至独立 runner，
+> 滚动发布使用每次构建独立的资产和校验清单，新流程未运行 CI。fork 尚未接入 Supervisor 的
+> OS 自动更新索引。固定版本及必验的 1080p/2K/4K30 矩阵见板级说明，请谨慎使用。
 
 ---
 

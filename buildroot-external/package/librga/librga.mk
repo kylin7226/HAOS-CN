@@ -8,10 +8,7 @@
 #
 ################################################################################
 
-# 1.10.6 is airockchip/librga's current main-HEAD API version, but it has NO
-# release tag (tags stop at v1.10.0). Pin the exact version-bump commit so the
-# download is frozen/reproducible instead of tracking the moving branch.
-# LIBRGA_REAL_VERSION is the human-readable version reported in the generated .pc.
+# SONAME is librga.so; requires GLIBC_2.29, GLIBCXX_3.4.21 and CXXABI_1.3.
 LIBRGA_VERSION = 2b32edcb97b601b25683e2941d888c8515da6d55
 LIBRGA_REAL_VERSION = 1.10.6
 LIBRGA_SITE = $(call github,airockchip,librga,$(LIBRGA_VERSION))

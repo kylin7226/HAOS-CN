@@ -104,8 +104,15 @@ build instructions, flashing steps and current verification status are documente
 in the [Rock 5B port notes](buildroot-external/board/radxa/rock5b/README.md)
 (Chinese).
 
-> The port has only been compile-verified in CI so far and **has not been
-> validated on real hardware**. Use with care.
+> Boot, wired networking, Home Assistant Core and fan operation have been tested on hardware;
+> GPU initialization is confirmed, but rendering is not. Media tests used only Frigate's
+> FFmpeg 6.0: H.264 768×432@12 fps (detection at 5 fps) and same-size RGA filter sessions
+> (**not actual resizing**). Frigate's NPU inference was ~33 ms (Core0 25–59%, `/dev/dri/card2`, no
+> `/dev/rknpu`). Host FFmpeg/MPP/RGA, HEVC/VP9/AV1, encoding, 2K/4K, 10-bit and RAUC
+> updates remain untested. The media refresh and scoped kernel RGA 1.3.13 backport have not
+> yet been built. Signing now uses a separate runner and rolling releases use build-specific
+> assets/checksums; this flow has not run in CI. The fork is not connected to Supervisor's OS
+> update index. See the port notes for pinned versions and the 1080p/2K/4K30 validation matrix.
 
 ---
 

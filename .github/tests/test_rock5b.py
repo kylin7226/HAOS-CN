@@ -1,9 +1,11 @@
+import importlib.util
 import os
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -66,6 +68,40 @@ class SigningTests(unittest.TestCase):
                 self.assertFalse((Path(tmp) / "key.pem").exists())
                 self.assertFalse((Path(tmp) / "cert.pem").exists())
 
+    def test_certificate_only_does_not_need_or_install_private_material(self):
+        cert = (self.base / "stable.crt").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, RAUC_CERTIFICATE=cert)
+            env.pop("RAUC_PRIVATE_KEY", None)
+            result = run("bash", str(ROOT / ".github/scripts/prepare-rauc-signing.sh"),
+                         "--certificate-only", tmp, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((Path(tmp) / "cert.pem").stat().st_mode & 0o777, 0o644)
+            self.assertFalse((Path(tmp) / "key.pem").exists())
+            (Path(tmp) / "cert.pem").unlink()
+            for kind in ("file", "symlink"):
+                with self.subTest(kind=kind):
+                    key = Path(tmp) / "key.pem"
+                    if kind == "file":
+                        key.write_text("must remain untouched")
+                    else:
+                        key.symlink_to("absent-key")
+                    result = run("bash", str(ROOT / ".github/scripts/prepare-rauc-signing.sh"),
+                                 "--certificate-only", tmp, env=env)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse((Path(tmp) / "cert.pem").exists())
+                    key.unlink()
+
+    def test_shell_tracing_does_not_expose_test_private_key(self):
+        cert = (self.base / "stable.crt").read_text()
+        key = (self.base / "stable.key").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            result = run("bash", "-x", str(ROOT / ".github/scripts/prepare-rauc-signing.sh"),
+                         tmp, env=dict(os.environ, RAUC_CERTIFICATE=cert, RAUC_PRIVATE_KEY=key))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for line in key.splitlines()[1:-1]:
+                self.assertNotIn(line, result.stdout + result.stderr)
+
 
 class PackagingTests(unittest.TestCase):
     def test_package_hash_names(self):
@@ -94,6 +130,53 @@ class PackagingTests(unittest.TestCase):
         self.assertNotIn("select BR2_PACKAGE_LIBRKNNRT",
                          (ROOT / "buildroot-external/package/rknpu/Config.in").read_text())
 
+    def test_media_build_dependencies_and_required_components(self):
+        packages = ROOT / "buildroot-external/package"
+        for name in ("ffmpeg-rockchip", "rockchip-mpp", "librga"):
+            with self.subTest(package=name):
+                config = (packages / name / "Config.in").read_text()
+                for symbol in ("BR2_INSTALL_LIBSTDCPP", "BR2_TOOLCHAIN_HAS_THREADS", "!BR2_STATIC_LIBS"):
+                    self.assertIn(f"depends on {symbol}", config)
+        ffmpeg = (packages / "ffmpeg-rockchip/ffmpeg-rockchip.mk").read_text()
+        for option in ("--disable-autodetect", '--host-cc="$(HOSTCC)"', "--disable-stripping", "--fatal-warnings",
+                       "--enable-pthreads", "--enable-zlib", "--enable-rkmpp", "--enable-rkrga",
+                       "--enable-decoder=h264_rkmpp,hevc_rkmpp,vp9_rkmpp,av1_rkmpp",
+                       "--enable-encoder=h264_rkmpp,hevc_rkmpp", "--enable-filter=scale_rkrga,vpp_rkrga"):
+            self.assertIn(option, ffmpeg)
+        dependencies = re.search(r"^FFMPEG_ROCKCHIP_DEPENDENCIES = (.+)$", ffmpeg, re.M)[1].split()
+        self.assertEqual(set(dependencies), {"rockchip-mpp", "librga", "libdrm", "zlib", "host-pkgconf"})
+        mpp = (packages / "rockchip-mpp/rockchip-mpp.mk").read_text()
+        self.assertNotIn("-DENABLE_STATIC=", mpp)
+        self.assertIn("-DBUILD_TEST=OFF", mpp)
+        self.assertIn("ROCKCHIP_MPP_BUILD_OPTS = --target rockchip_mpp", mpp)
+
+    def test_mpp_install_preserves_soname_without_static_or_legacy_libraries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            build = base / "mpp-source"
+            (build / "mpp").mkdir(parents=True)
+            (build / "inc").mkdir()
+            (build / "inc/rk_mpi.h").write_text("header")
+            (build / "rockchip_mpp.pc").write_text("Version: 1.3.10\n")
+            for name in ("librockchip_mpp.so.0", "librockchip_mpp.a", "librockchip_vpu.so.0"):
+                (build / "mpp" / name).write_bytes(b"ELF")
+            (build / "mpp/librockchip_mpp.so.1").symlink_to("librockchip_mpp.so.0")
+            (build / "mpp/librockchip_mpp.so").symlink_to("librockchip_mpp.so.1")
+            mk = base / "Makefile"
+            mk.write_text(f"STAGING_DIR = {base / 'staging'}\nTARGET_DIR = {base / 'target'}\n"
+                          f"ROCKCHIP_MPP_BUILDDIR = {build}\nINSTALL = install\n"
+                          f"include {ROOT}/buildroot-external/package/rockchip-mpp/rockchip-mpp.mk\n"
+                          f"{build}/install-test:\n\t$(ROCKCHIP_MPP_INSTALL_STAGING_CMDS)\n\t$(ROCKCHIP_MPP_INSTALL_TARGET_CMDS)\n")
+            result = run("make", "--no-print-directory", "-f", str(mk))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for tree in ("staging", "target"):
+                library = base / tree / "usr/lib"
+                self.assertEqual(sorted(p.name for p in library.glob("lib*")),
+                                 ["librockchip_mpp.so", "librockchip_mpp.so.0", "librockchip_mpp.so.1"])
+                self.assertEqual(os.readlink(library / "librockchip_mpp.so"), "librockchip_mpp.so.1")
+            self.assertTrue((base / "staging/usr/include/rockchip/rk_mpi.h").is_file())
+            self.assertFalse((base / "target/usr/include").exists())
+
     def test_runtime_extract_uses_package_cache_without_network(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -119,7 +202,8 @@ class PackagingTests(unittest.TestCase):
 
 class PatchSeriesTests(unittest.TestCase):
     # Patches of this port itself, applied after the vendored ysp series.
-    OWN_PATCHES = ["rock5b-0001-ASoC-rate-limit-the-error-message-of-snd_soc_ret.patch"]
+    OWN_PATCHES = ["rock5b-0001-ASoC-rate-limit-the-error-message-of-snd_soc_ret.patch",
+                   "rock5b-0002-video-rockchip-rga-backport-1.3.13-for-RK3588.patch"]
 
     def test_vendored_series_is_complete_and_in_order(self):
         patches = sorted(PATCHES.iterdir())
@@ -172,7 +256,7 @@ class WorkflowTests(unittest.TestCase):
             base = Path(tmp)
             files = ["build/linux-test/arch/arm64/boot/Image",
                      "build/linux-test/arch/arm64/boot/dts/rockchip/rk3588-rock-5b.dtb",
-                     "build/rknpu-test/rknpu.ko", "images/haos_rock5b-test.raucb"]
+                     "build/rknpu-test/rknpu.ko", "images/haos_rock5b-test.img.xz"]
             for name in files:
                 path = base / name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -180,7 +264,7 @@ class WorkflowTests(unittest.TestCase):
             symbols = re.search(r"for s in (CONFIG_ROCKCHIP_MPP_SERVICE.*?)\; do",
                                 script, re.S)[1].replace("\\\n", " ").split()
             (base / "build/linux-test/.config").write_text(
-                "".join(symbol + "=y\n" for symbol in symbols))
+                "".join(symbol + ("=m\n" if symbol == "CONFIG_DRM_PANTHOR" else "=y\n") for symbol in symbols))
             modules = base / "target/lib/modules/test/kernel/drivers"
             modules.mkdir(parents=True)
             script = script.replace("/mnt/output", str(base))
@@ -189,7 +273,18 @@ class WorkflowTests(unittest.TestCase):
             module = modules / "rknpu.ko.xz"
             module.touch()
             result = run("bash", "-c", script, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("panthor.ko", result.stdout + result.stderr)
+            (modules / "panthor.ko.xz").touch()
+            result = run("bash", "-c", script, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            config = base / "build/linux-test/.config"
+            original = config.read_text()
+            config.write_text(original.replace("CONFIG_DRM_PANTHOR=m", "CONFIG_DRM_PANTHOR=y"))
+            result = run("bash", "-c", script, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("must be a module", result.stdout + result.stderr)
+            config.write_text(original)
             env["STAGE"] = "full"
             self.assertNotEqual(run("bash", "-c", script, env=env).returncode, 0)
             firmware = base / "target/usr/lib/firmware/arm/mali/arch10.8/mali_csffw.bin"
@@ -201,8 +296,61 @@ class WorkflowTests(unittest.TestCase):
             firmware = base / "target/usr/lib/firmware/rtl_nic/rtl8125b-2.fw"
             firmware.parent.mkdir(parents=True)
             firmware.touch()
+            payload = base / "images/rauc-payload"
+            payload.mkdir()
+            for name in ("manifest.raucm", "hook", "spl.img", "boot.vfat", "kernel.img", "rootfs.img"):
+                (payload / name).write_text("payload")
+            for name in ("rauc-keyring.pem", "rauc-intermediate.pem"):
+                (base / "images" / name).write_text("public certificate")
             result = run("bash", "-c", script, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            (payload / "spl.img").unlink()
+            result = run("bash", "-c", script, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("missing unsigned OTA payload: spl.img", result.stdout)
+            (payload / "spl.img").write_text("payload")
+            (base / "images/haos_rock5b-test.raucb").write_text("unexpected signed bundle")
+            self.assertNotEqual(run("bash", "-c", script, env=env).returncode, 0)
+
+    def test_deferred_signing_flag_survives_builder_environment_reset(self):
+        script = workflow_script("rock5b-image-build.yml", "Build stage '${{ env.STAGE }}'")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "Makefile").write_text('all:\n\t@test "$(HAOS_DEFER_RAUC_SIGNING)" = 1\n')
+            script = script.replace("cd /build", f'cd "{base}"').replace("/tmp/build.log", str(base / "build.log"))
+            reset = '''docker() {
+    while [ "$1" != bash ]; do shift; done
+    shift
+    env -i PATH=/usr/bin:/bin /bin/bash "$@"
+}
+'''
+            result = run("bash", "-c", reset + script,
+                         env=dict(os.environ, STAGE="full", BUILD_TREE=tmp))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("finished OK", result.stdout)
+
+    def test_media_packages_cannot_be_dropped(self):
+        script = workflow_script("rock5b-image-build.yml", "Audit the resolved Buildroot config")
+        symbols = set(re.findall(r"\bBR2_[A-Za-z0-9_]+\b", script))
+        symbols -= {"BR2_PACKAGE_LIBRKNNRT", "BR2_PACKAGE_FFMPEG", "BR2_PACKAGE_RTL8821CU"}
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / ".config"
+            original = "".join(f"{symbol}=y\n" for symbol in sorted(symbols))
+            original += 'BR2_LINUX_KERNEL_INTREE_DTS_NAME="rockchip/rk3588-rock-5b"\n'
+            config.write_text(original)
+            script = script.replace("/mnt/output", tmp)
+            result = run("bash", "-c", script)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for symbol in ("BR2_PACKAGE_ROCKCHIP_MPP", "BR2_PACKAGE_LIBRGA", "BR2_PACKAGE_FFMPEG_ROCKCHIP"):
+                with self.subTest(symbol=symbol):
+                    config.write_text(original.replace(f"{symbol}=y\n", ""))
+                    result = run("bash", "-c", script)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"Required Rock 5B configuration {symbol}", result.stdout)
+            for symbol in ("BR2_PACKAGE_FFMPEG", "BR2_PACKAGE_LIBRKNNRT"):
+                with self.subTest(conflict=symbol):
+                    config.write_text(original + f"{symbol}=y\n")
+                    self.assertNotEqual(run("bash", "-c", script).returncode, 0)
 
     def test_target_selection_and_ova_gate(self):
         script = workflow_script("Builder.yml", "set-matrix")
@@ -257,7 +405,8 @@ class WorkflowTests(unittest.TestCase):
                 meta.write_text('VERSION_SUFFIX="dev"\n')
                 output = base / "env"
                 output.write_text("")
-                env = dict(os.environ, BUILD_TREE=tmp, GITHUB_ENV=str(output), CHANNEL="dev",
+                env = dict(os.environ, BUILD_TREE=tmp, GITHUB_ENV=str(output),
+                           GITHUB_OUTPUT=str(output), CHANNEL="dev",
                            GITHUB_RUN_ID="12", GITHUB_RUN_ATTEMPT=attempt, GITHUB_SHA="abcdef123456")
                 result = run("bash", "-c", script, env=env)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -265,7 +414,202 @@ class WorkflowTests(unittest.TestCase):
                 versions.append(meta.read_text())
                 tags.append(output.read_text())
             self.assertNotEqual(*versions)
-            self.assertNotEqual(*tags)
+            self.assertEqual(*tags)
+            self.assertRegex(tags[0], r'^history_prefix=v[0-9.]+-rock5b\.12\n$')
+
+
+class MediaAuditTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("media_audit", ROOT / ".github/scripts/audit-rock5b-media.py")
+        cls.audit = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.audit)
+
+    def test_rootfs_symlinks_and_escape_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "lib").mkdir()
+            (root / "lib/library.so").write_bytes(b"ELF")
+            (root / "lib/absolute.so").symlink_to("/lib/library.so")
+            self.assertEqual(self.audit.rooted_file(root, "lib/absolute.so"), root / "lib/library.so")
+            (root / "lib/escape.so").symlink_to("../../outside")
+            with self.assertRaisesRegex(ValueError, "escapes rootfs"):
+                self.audit.rooted_file(root, "lib/escape.so")
+            (root / "lib/loop.so").symlink_to("loop.so")
+            with self.assertRaisesRegex(ValueError, "Symlink loop"):
+                self.audit.rooted_file(root, "lib/loop.so")
+
+    def test_components_are_all_mandatory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = "".join(f"#define CONFIG_{name} 1\n" for name in self.audit.COMPONENTS)
+            (root / "config_components.h").write_text(config)
+            (root / "config.h").write_text("".join(f"#define CONFIG_{name} 1\n" for name in ("RKMPP", "RKRGA", "LIBDRM")))
+            self.audit.check_components(root)
+            for name in self.audit.COMPONENTS:
+                with self.subTest(component=name):
+                    (root / "config_components.h").write_text(config.replace(f"CONFIG_{name} 1", f"CONFIG_{name} 0"))
+                    with self.assertRaisesRegex(ValueError, name):
+                        self.audit.check_components(root)
+
+    def test_readelf_version_needs_and_definitions_are_distinct(self):
+        output = {
+            "--file-header": "Class: ELF64\nMachine: AArch64\nType: DYN (Shared object file)\n",
+            "--dynamic": "(NEEDED) Shared library: [libc.so.6]\n(SONAME) Library soname: [librga.so]\n",
+            "--version-info": "Version definition section '.gnu.version_d':\n  Name: RGA_1\nVersion needs section '.gnu.version_r':\n  File: libc.so.6 Cnt: 1\n  Name: GLIBC_2.29 Flags: none Version: 2\n",
+            "--program-headers": "",
+        }
+        with mock.patch.object(self.audit, "readelf", side_effect=lambda path, option: output[option]):
+            info = self.audit.elf_info(Path("librga.so"))
+            self.assertEqual(info["definitions"], {"RGA_1"})
+            self.assertEqual(info["requirements"], {"libc.so.6": {"GLIBC_2.29"}})
+            self.assertEqual(info["soname"], "librga.so")
+            output["--dynamic"] += "(RUNPATH) Library runpath: [/home/build/lib]\n"
+            with self.assertRaisesRegex(ValueError, "search path"):
+                self.audit.elf_info(Path("librga.so"))
+            output["--file-header"] = "Class: ELF64\nMachine: AArch64\nType: REL (Relocatable file)\n"
+            with self.assertRaisesRegex(ValueError, "linked executable"):
+                self.audit.elf_info(Path("librga.so"))
+            output["--file-header"] = "Class: ELF64\nMachine: Advanced Micro Devices X86-64\n"
+            with self.assertRaisesRegex(ValueError, "AArch64"):
+                self.audit.elf_info(Path("librga.so"))
+
+    def test_actual_dependency_provider_must_supply_required_abi(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "usr/lib").mkdir(parents=True)
+            (root / "usr/lib/librga.so").write_bytes(b"ELF")
+            (root / "usr/lib/libc.so.6").write_bytes(b"ELF")
+            infos = {
+                "librga.so": {"needed": ["libc.so.6"], "soname": "librga.so", "definitions": set(),
+                              "requirements": {"libc.so.6": {"GLIBC_2.29"}}, "interpreter": None},
+                "libc.so.6": {"needed": [], "soname": "libc.so.6", "definitions": {"GLIBC_2.29"},
+                              "requirements": {}, "interpreter": None},
+            }
+            with mock.patch.object(self.audit, "elf_info", side_effect=lambda path: infos[path.name]):
+                result = self.audit.audit_elf_tree(root, ["usr/lib/librga.so"])
+                self.assertEqual(len(result), 2)
+                infos["librga.so"]["needed"] = []
+                with self.assertRaisesRegex(ValueError, "not in its DT_NEEDED"):
+                    self.audit.audit_elf_tree(root, ["usr/lib/librga.so", "usr/lib/libc.so.6"])
+                infos["librga.so"]["needed"] = ["libc.so.6"]
+                infos["libc.so.6"]["definitions"] = {"GLIBC_2.17"}
+                with self.assertRaisesRegex(ValueError, "lacks GLIBC_2.29"):
+                    self.audit.audit_elf_tree(root, ["usr/lib/librga.so"])
+                (root / "usr/lib/libc.so.6").unlink()
+                with self.assertRaisesRegex(ValueError, "Unresolved target dependency"):
+                    self.audit.audit_elf_tree(root, ["usr/lib/librga.so"])
+
+    def test_complete_media_audit_and_mixed_header_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / ".github/scripts/audit-rock5b-media.py"
+            script.parent.mkdir(parents=True)
+            script.touch()
+            output = root / "output"
+            for name in ("ffmpeg-rockchip", "rockchip-mpp", "librga"):
+                package = root / "buildroot-external/package" / name
+                package.mkdir(parents=True)
+                (package / f"{name}.mk").write_text(f"{name.upper().replace('-', '_')}_VERSION = test\n")
+                (output / "build" / f"{name}-test").mkdir(parents=True)
+            ffmpeg = output / "build/ffmpeg-rockchip-test"
+            (ffmpeg / "config_components.h").write_text("".join(f"#define CONFIG_{name} 1\n" for name in self.audit.COMPONENTS))
+            (ffmpeg / "config.h").write_text("".join(f"#define CONFIG_{name} 1\n" for name in ("RKMPP", "RKRGA", "LIBDRM")))
+            (ffmpeg / "RELEASE").write_text("8.1.3\n")
+            rga = output / "build/librga-test"
+            (rga / "include").mkdir()
+            (rga / "include/im2d.h").write_text("pinned header")
+            (rga / "libs/Linux/gcc-aarch64").mkdir(parents=True)
+            (rga / "libs/Linux/gcc-aarch64/librga.so").write_bytes(b"ELF")
+            for tree, files in (
+                ("target", ["usr/bin/ffmpeg", "usr/bin/ffprobe", "usr/lib/librockchip_mpp.so", "usr/lib/librga.so", "usr/lib/libavcodec.so", "usr/lib/libavfilter.so"]),
+                ("host/aarch64-buildroot-linux-gnu/sysroot", ["usr/lib/librockchip_mpp.so", "usr/lib/librga.so", "usr/lib/libavcodec.so", "usr/lib/libavfilter.so"]),
+            ):
+                for name in files:
+                    path = output / tree / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"ELF")
+            headers = output / "host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rockchip"
+            headers.mkdir(parents=True)
+            for name in ("rk_mpi.h", "mpp_buffer.h", "mpp_frame.h", "rk_venc_cfg.h"):
+                (headers / name).write_text("header")
+            headers = output / "host/aarch64-buildroot-linux-gnu/sysroot/usr/include/rga"
+            headers.mkdir()
+            (headers / "im2d.h").write_text("pinned header")
+            pc = output / "host/aarch64-buildroot-linux-gnu/sysroot/usr/lib/pkgconfig"
+            pc.mkdir()
+            (pc / "rockchip_mpp.pc").write_text("Version: 1.3.10\n")
+            (pc / "librga.pc").write_text("Version: 1.10.6\n")
+            info = {"needed": [], "soname": None, "definitions": set(), "requirements": {}, "interpreter": None}
+            sonames = {"librockchip_mpp.so": "librockchip_mpp.so.1", "librga.so": "librga.so",
+                       "libavcodec.so": "libavcodec.so.62", "libavfilter.so": "libavfilter.so.11"}
+            dependencies = {"ffmpeg": ["libavcodec.so.62", "libavfilter.so.11"],
+                            "ffprobe": ["libavcodec.so.62"],
+                            "librockchip_mpp.so": ["libc.so.6"],
+                            "librga.so": ["libc.so.6", "libstdc++.so.6"],
+                            "libavcodec.so": ["librockchip_mpp.so.1"], "libavfilter.so": ["librga.so"]}
+            for tree in (output / "target", output / "host/aarch64-buildroot-linux-gnu/sysroot"):
+                for name, soname in sonames.items():
+                    if name != soname:
+                        (tree / "usr/lib" / soname).symlink_to(name)
+            for name in ("libc.so.6", "libstdc++.so.6"):
+                (output / "target/usr/lib" / name).write_bytes(b"ELF")
+            metadata = {name: dict(info, soname=sonames.get(name), needed=dependencies.get(name, []))
+                        for name in (*dependencies, "libc.so.6", "libstdc++.so.6")}
+            with mock.patch.object(self.audit, "__file__", str(script)), \
+                    mock.patch.object(self.audit, "elf_info", side_effect=lambda path: metadata[path.name]), \
+                    mock.patch.object(self.audit, "readelf", side_effect=lambda path, option: path.read_bytes().hex()):
+                result = self.audit.audit(output)
+                self.assertEqual(result["ffmpeg_release"], "8.1.3")
+                self.assertEqual(result["source_revisions"]["librga"], "test")
+                self.assertIn("not performed", result["hardware_validation"])
+                (output / "staging").symlink_to("/build/output/host/aarch64-buildroot-linux-gnu/sysroot")
+                self.assertEqual(self.audit.audit(output)["source_revisions"], result["source_revisions"])
+                for name in sonames:
+                    with self.subTest(missing_soname=name):
+                        original = metadata[name]["soname"]
+                        metadata[name]["soname"] = None
+                        with self.assertRaisesRegex(ValueError, "SONAME"):
+                            self.audit.audit(output)
+                        metadata[name]["soname"] = original
+                    with self.subTest(missing_dependency=name):
+                        original = metadata[name]["needed"]
+                        metadata[name]["needed"] = []
+                        with self.assertRaisesRegex(ValueError, "media dependency|media library"):
+                            self.audit.audit(output)
+                        metadata[name]["needed"] = original
+                target_rga = output / "target/usr/lib/librga.so"
+                target_rga.write_bytes(b"wrong target code")
+                with self.assertRaisesRegex(ValueError, "RGA target .text differs"):
+                    self.audit.audit(output)
+                with mock.patch.object(self.audit, "readelf", return_value="pinned section data"):
+                    self.audit.audit(output)
+                target_rga.write_bytes(b"ELF")
+                (headers / "im2d.h").write_text("wrong version")
+                with self.assertRaisesRegex(ValueError, "header differs"):
+                    self.audit.audit(output)
+
+    def test_sysroot_selection_rejects_missing_or_ambiguous_toolchains(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "sysroot, got 0"):
+                self.audit.staging_root(root)
+            (root / "host/aarch64-buildroot-linux-gnu/sysroot").mkdir(parents=True)
+            self.assertEqual(self.audit.staging_root(root), root / "host/aarch64-buildroot-linux-gnu/sysroot")
+            (root / "host/other-target/sysroot").mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "sysroot, got 2"):
+                self.audit.staging_root(root)
+
+    def test_empty_artifact_and_stale_build_directories_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "empty").touch()
+            with self.assertRaisesRegex(ValueError, "empty artifact"):
+                self.audit.rooted_file(root, "empty")
+            (root / "build/ffmpeg-rockchip-old").mkdir(parents=True)
+            (root / "build/ffmpeg-rockchip-new").mkdir()
+            with self.assertRaisesRegex(ValueError, "got 2"):
+                self.audit.one_build(root, "ffmpeg-rockchip")
 
 
 class KernelBoundsTests(unittest.TestCase):

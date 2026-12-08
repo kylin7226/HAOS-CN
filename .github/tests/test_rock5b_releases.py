@@ -103,6 +103,42 @@ class ReleaseDetectionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "403"):
                 resolver.resolve("owner/repo", "")
 
+    def test_publication_preserves_complete_releases_and_refuses_partial_assets(self):
+        for releases, allowed in (([], True), ([dict(self.complete, assets=[])], True),
+                                  ([self.complete], False)):
+            with self.subTest(allowed=allowed), patch.object(resolver, "api", return_value=
+                    "\n".join(json.dumps(release) for release in releases)) as api:
+                self.assertEqual(resolver.publication_allowed("owner/repo", "18.5"), allowed)
+                api.assert_called_once_with("repos/owner/repo/releases", "--paginate", "--jq", ".[] | @json")
+        for change in ({"assets": self.complete["assets"][:-1]}, {"draft": True}, {"prerelease": True}):
+            with self.subTest(change=change), patch.object(resolver, "api", return_value=
+                    json.dumps(dict(self.complete, **change))):
+                with self.assertRaisesRegex(ValueError, "refusing to overwrite"):
+                    resolver.publication_allowed("owner/repo", "18.5")
+        with patch.object(resolver, "api", side_effect=RuntimeError("HTTP 403")):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
+                resolver.publication_allowed("owner/repo", "18.5")
+        with patch.object(resolver, "api") as api:
+            with self.assertRaises(ValueError):
+                resolver.publication_allowed("owner/repo", "18.5\npublish=true")
+            api.assert_not_called()
+
+    def test_publication_check_outputs_and_errors_are_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            env = {"GITHUB_REPOSITORY": "owner/repo", "UPSTREAM_REF": "18.5", "GITHUB_OUTPUT": str(output)}
+            with patch.dict(os.environ, env), patch.object(resolver.sys, "argv", ["resolver", "--publish-check"]):
+                for allowed in (True, False):
+                    output.write_text("")
+                    with patch.object(resolver, "publication_allowed", return_value=allowed):
+                        resolver.main()
+                    self.assertEqual(output.read_text(), f"publish={str(allowed).lower()}\n")
+                output.write_text("")
+                with patch.object(resolver, "publication_allowed", side_effect=RuntimeError("HTTP 403")):
+                    with self.assertRaises(RuntimeError):
+                        resolver.main()
+                self.assertEqual(output.read_text(), "")
+
     def test_main_outputs_and_failure_do_not_mark_a_build_complete(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
@@ -154,6 +190,9 @@ class StableBuildTests(unittest.TestCase):
                     (["fix [stage:full]", "docs"], "dev", "full"),
                     (["[stage:kernel]", "[stage:fullish]", "[stage:packages]"], "dev", "kernel"),
                     (["a", "b"], "dev", "config"),
+                    (["[release:stable]", "unrelated head"], "stable", "full"),
+                    (["[RELEASE:STABLE]", "unrelated head"], "stable", "full"),
+                    (["[release:stableish]", "docs"], "dev", "config"),
                     (["it's \"q\" $(id) [release:stable]"], "stable", "full")):
                 with self.subTest(messages=messages):
                     output.write_text("")
@@ -164,6 +203,19 @@ class StableBuildTests(unittest.TestCase):
                     result = run("bash", "-c", script, env=env, cwd=ROOT)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn(f"channel={channel}\nstage={stage}\n", output.read_text())
+
+    def test_concurrency_uses_the_same_all_commit_stable_predicate(self):
+        workflow = (ROOT / ".github/workflows/rock5b-image-build.yml").read_text()
+        group = next(line for line in workflow.splitlines() if line.startswith("  group: "))
+        cancel = next(line for line in workflow.splitlines() if line.startswith("  cancel-in-progress: "))
+        predicate = group.split("${{ ", 1)[1].removesuffix(" && 'stable' || github.ref }}")
+        self.assertEqual(cancel.split("${{ !", 1)[1].removesuffix(" }}"), predicate)
+        for source in ("inputs.channel == 'stable'", "github.event_name == 'push'",
+                       "join(github.event.commits.*.message", "github.event.head_commit.message"):
+            self.assertIn(source, predicate)
+        self.assertEqual(predicate.count("'[release:stable]'"), 2)
+        selection = workflow_script("rock5b-image-build.yml", "Select build channel")
+        self.assertIn("grep -qiF '[release:stable]'", selection)
 
     def test_push_can_pin_one_official_version_without_pinning_the_schedule(self):
         script = workflow_script("rock5b-image-build.yml", "Select build channel")
@@ -196,6 +248,7 @@ class StableBuildTests(unittest.TestCase):
                     meta.write_text('VERSION_MAJOR="99"\nVERSION_MINOR="1"\nVERSION_SUFFIX="dev123"\n')
                     official = f'VERSION_MAJOR="18"\nVERSION_MINOR="5"\nVERSION_SUFFIX="{suffix}"\n'
                     env = dict(os.environ, BUILD_TREE=tmp, GITHUB_ENV=str(base / "env"),
+                               GITHUB_OUTPUT=str(base / "output"),
                                CHANNEL="stable", UPSTREAM_REF=version, OFFICIAL_META=official,
                                GITHUB_RUN_ID="12", GITHUB_RUN_ATTEMPT="1")
                     result = run("bash", "-c", script, env=env)

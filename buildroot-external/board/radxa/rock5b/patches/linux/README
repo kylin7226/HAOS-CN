@@ -3,7 +3,8 @@
 Buildroot applies every `*.patch` here to the kernel pinned by
 `configs/rock5b_defconfig` (`BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.18.58"`),
 in filename order: the vendored `rk3588-fwport-0001` through
-`rk3588-fwport-0109`, followed by this port's own `rock5b-0001`.
+`rk3588-fwport-0109`, followed by this port's own `rock5b-0001` and
+`rock5b-0002`.
 
 ## Patches of this port
 
@@ -20,6 +21,56 @@ call site to ten messages a minute; the first errors are still reported.
 
 Confirm on the board, with no monitor attached: `dmesg | grep -c "ASoC error"`
 must grow by at most ten lines a minute.
+
+`rock5b-0002-video-rockchip-rga-backport-1.3.13-for-RK3588.patch`:
+A scoped backport of official RGA 1.3.12/1.3.13 fixes, manually adapted to
+this port's complete, unchanged 109-patch series. It changes only six RGA
+files, not the driver directory or the upstream ysp repository. Sources in
+`rockchip-linux/kernel` are pinned to these exact commits:
+
+* https://github.com/rockchip-linux/kernel/commit/488af9c8a1951a475feb9d204f44363beb045f72
+  (1.3.12): full-CSC 10-bit register layout, coefficient masks and default
+  clipping register initialization.
+* https://github.com/rockchip-linux/kernel/commit/29075a4ec006b51d33c05a3ac66d3449a3d9a842
+  Correct the offset mask to 23 bits (`0x7fffff`) only in the 10-bit layout;
+  the RK3588/8-bit layout remains 21 bits (`0x1fffff`).
+* https://github.com/rockchip-linux/kernel/commit/9bf9dbb3e6146f43ae38432861d5de9dabeab180
+  (1.3.13): correct `DRIVER_MAJOR_VERISON` to `DRIVER_MAJOR_VERSION` and
+  synchronize the revision and version ioctl. The public ioctl spelling
+  `RGA_IOC_GET_DRVIER_VERSION` is kept for ABI compatibility.
+
+Signed coefficients are masked to 13 bits before packing clipping limits;
+unsigned clip masks also avoid signed-shift overflow. Non-full-CSC jobs
+restore the default clipping registers instead of reusing the last job's
+limits. Policy checks accept either full-CSC capability while retaining the
+feature-superset check and the existing RGA3 BT.709-limit exception.
+
+The new `RGA_FULL_CSC_10BIT` bit keeps the official value `1 << 17`, but is
+not enabled in any hardware table, including the RK3588 RGA2/RGA3 tables.
+This is a register-layout distinction, not new RK3588 10-bit full-CSC support.
+No RK3538, RK3572, CFA or other unrelated chip support is imported. All
+USERPTR, fence, DMA-BUF, task-lifetime and mainline-API hardening remains.
+The reported driver version is 1.3.13 for this scoped backport, not a claim
+of complete BSP-driver equivalence. Linux stays 6.18.58; NPU and userspace
+librga 1.10.6 are unchanged, with no switch to a BSP kernel.
+
+Offline regression:
+
+    python3 -m unittest discover -s .github/tests -p 'test_rock5b_rga.py' -v
+
+This reconstructs only the RGA subtree from all 109 patches, applies this
+patch with both `git apply` and `patch -p1 -F0`, and
+compiles extracted driver CSC functions against host MMIO stubs with
+undefined/bounds sanitizers. It covers distinct coefficients and offsets at
+each register position, signed boundaries, clip restoration, 8-bit/10-bit
+offset boundaries, version replies and capability policy.
+Local regression passed all six tests (2026-12-08), including both patch
+engines and the host C sanitizer run. Kernel cross-compilation, module/image
+build and board validation remain pending. This is not a full-kernel patch
+application test. The first deployment must check the modern driver-version
+ioctl reports 1.3.13, and test full-CSC with negative coefficients followed
+by non-full-CSC conversion, including real resizing and the existing RGA3
+BT.709 path. The prior Frigate results do not validate this new patch.
 
 ## What the series provides
 

@@ -38,3 +38,10 @@ to a container instead of naming the nodes.
 Running a model through `librknnrt.so` 2.3.2 (C API) was tested in a container
 on the board with image `18.5.dev476504674260001`, with the NPU's `renderD*`
 node passed into the container.
+Frigate 0.18.4 (`ghcr.io/blakeblackshear/frigate:stable-rk`, detector `rknn`)
+was also run on the board on 2026-12-08 with the whole of `/dev/dri` passed in:
+the `frigate-fp16-yolov9-t` model loaded, inference took about 33 ms and
+`/sys/kernel/debug/rknpu/load` showed 25–59% on Core0 while objects were being
+detected. In that run the detector process held the `card*` node (`card2`)
+open, not the `renderD*` one, which is a second reason to pass `/dev/dri` as a
+whole. Frigate needs no `/dev/rknpu` and needed no code change.
