@@ -7,8 +7,9 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 
 > **验证状态**：镜像已在实机上启动，有线网络和 Home Assistant Core 可用；启动、
 > 网卡等驱动在内核日志中完成初始化；NPU 驱动能加载并注册设备，风扇会随温度调速，
-> 也会随手动设定的档位转动。GPU、HDMI 音频日志限速的修复，以及硬件编解码、NPU 运行
-> 模型和在线升级，还没有在实机上确认，详见文末「验证状态与已知限制」。
+> 也会随手动设定的档位转动。GPU 驱动能加载并完成初始化，没接显示器时串口不再被错误
+> 日志刷屏，网卡驱动能加载固件。GPU 的实际使用、硬件编解码、NPU 运行模型和在线升级，
+> 还没有在实机上确认，详见文末「验证状态与已知限制」。
 
 ## 板级目录文件说明
 
@@ -50,7 +51,7 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 | 视频编解码 | RKVENC2（H.264/H.265 编码）、RKVDEC2（H.264/H.265/VP9 解码）、IEP2、AV1 解码，基于 MPP 服务框架 | 补丁系列，内核内置 |
 | 2D 加速 | RGA3 x2 + RGA2（`multi_rga`） | 补丁系列，内核内置 |
 | IOMMU | Verisilicon IOMMU 提供者和 Rockchip IOMMU | 补丁系列、`CONFIG_ROCKCHIP_IOMMU` |
-| NPU | `rknpu.ko`（lurenJBD/rk3588-rknn-core 主线移植版），设备节点是 `/dev/dri/card1` 和 `/dev/dri/renderD128`，没有 `/dev/rknpu` | [`package/rknpu`](../../../package/rknpu/README)，树外模块 |
+| NPU | `rknpu.ko`（lurenJBD/rk3588-rknn-core 主线移植版），设备节点是 `/dev/dri` 下的一个 `card*` 和一个 `renderD*`（编号随驱动的加载顺序变化，见「在设备上确认各项功能」），没有 `/dev/rknpu` | [`package/rknpu`](../../../package/rknpu/README)，树外模块 |
 | 用户态库 | `librockchip_mpp` 1.1.0、`librga` 1.10.6、`ffmpeg-rockchip` | [`package`](../../../package) |
 | GPU | 主线 Panthor 驱动 Mali-G610，不使用 libmali 闭源库；系统不自带 Mesa，由容器提供。驱动编译为模块 `panthor.ko`，原因见下文 | `CONFIG_DRM_PANTHOR=m` |
 | 显示 | Rockchip VOP DRM | `CONFIG_DRM_ROCKCHIP` |
@@ -189,13 +190,166 @@ Panthor 驱动编译为模块而不是内建在内核里。驱动在初始化显
 4. 首次启动时系统会完成初始化，之后访问 `http://homeassistant.local:8123` 或
    `http://homeassistant:8123`。
 
-需要排查启动问题时，串口控制台为 `ttyS2`，波特率 1500000（见 `cmdline.txt`）。
-串口登录的用户名是 `root`，密码为空（提示 `Password:` 时直接回车）。USB 转串口线
-的速率较高，用脚本向控制台输入命令时每个字符之间要留出间隔，否则会丢字符。
 从 SD 卡还是 eMMC 启动取决于 Rock 5B 的启动介质优先级，请以 Radxa 官方文档为准。
+
+排查启动问题和在板子上执行验证命令都要通过串口控制台进行，连接和输入方法见下一节。
 
 在线升级使用 `.raucb` 文件，方式与官方 HAOS 相同（通过系统界面的更新提示，或
 `ha os update` 命令）。这一步同样没有在实机上验证。
+
+## 连接开发板调试
+
+系统默认没有开放 SSH（实机上 22、22222 和 443 端口都未开放），调试只能使用串口控制台。
+下面的做法于 2026-12-07 在一台 Linux 电脑上实测可用，2026-12-08 遇到的问题记录在本节末尾。
+
+### 连接串口
+
+1. **硬件**：USB 转 TTL 串口线（CH341 芯片，USB 编号 `1a86:7523`），接到 Rock 5B 的调试
+   串口，接线方法以 Radxa 官方文档为准。控制台是 `ttyS2`，波特率 1500000，8 个数据位、
+   无校验、1 个停止位（见 `cmdline.txt`）。
+2. **设备名**：串口线插入后出现 `/dev/ttyUSB0`。`ls -l /dev/serial/by-id/` 列出的路径不会
+   因为插拔而变化，本例为 `usb-1a86_USB_Serial-if00-port0`。
+3. **权限**：设备属于 `root` 用户和 `dialout` 组，其他用户读写时会报 `Permission denied`。
+   需要由有 sudo 权限的人执行下面两条中的一条，没有 sudo 的工具要请使用者操作：
+
+   ```bash
+   sudo setfacl -m u:$USER:rw /dev/ttyUSB0   # 临时授权，串口线重新插入或电脑重启后失效
+   sudo usermod -aG dialout $USER            # 永久加入用户组，重新登录后生效
+   ```
+
+4. **设置波特率**：
+
+   ```bash
+   stty -F /dev/ttyUSB0 1500000 raw -echo clocal -crtscts
+   ```
+
+   串口线重新插入或电脑重启后，这个设置会丢失，设备回到 9600 波特率，此时读到的是乱码或
+   成串的空行。
+5. **登录**：出现 `homeassistant login:` 后输入 `root` 并回车，提示 `Password:` 时直接回车
+   （密码为空）。登录成功后显示 `Welcome to Home Assistant`，提示符为 `#`。
+
+### 用脚本向控制台输入命令
+
+串口的速率很高，一次写入一整行会丢字符。要先单独发一个回车，再逐个字符发送，每个字符
+之间间隔约 0.1 秒，并且一次只发送一条命令。板子繁忙时间隔要加到约 0.3 秒。
+
+先在电脑上启动一个后台进程，把串口收到的内容持续写入日志：
+
+```bash
+stdbuf -o0 cat /dev/ttyUSB0 | stdbuf -o0 tr -d '\r' >> /tmp/rk5b-raw.log &
+```
+
+下面的脚本 `/tmp/rk5b-run.sh` 按上述方式发送一条命令，并打印这次命令返回的内容：
+
+```bash
+#!/bin/bash
+# usage: rk5b-run.sh 'shell command' [seconds to wait]
+set -u
+PORT=/dev/ttyUSB0
+LOG=/tmp/rk5b-raw.log
+WAIT="${2:-5}"
+
+exec 3<>"${PORT}" || { echo "OPEN FAILED"; exit 1; }
+off=$(stat -c %s "${LOG}")
+# 这一连串字符的第一个有时会丢失，所以先单独发一个回车，稍等后再输入命令。
+printf '\r' >&3
+sleep 1
+for ((i = 0; i < ${#1}; i++)); do
+    printf '%s' "${1:$i:1}" >&3
+    sleep 0.1
+done
+printf '\r' >&3
+exec 3>&-
+sleep "${WAIT}"
+tail -c "+$((off + 1))" "${LOG}" | tr -d '\r' | sed 's/\x1b\[[0-9;]*m//g'
+```
+
+用法：`/tmp/rk5b-run.sh 'ls -l /dev/dri' 5`，第二个参数是等待输出的秒数。使用时注意：
+
+- 脚本只等待指定的时间。耗时长的命令要让它在板子的后台运行，并把输出写到日志文件，
+  之后用 `tail` 分次查看：
+
+  ```
+  <命令> > /mnt/data/test.log 2>&1 &
+  ```
+
+- 脚本和日志都放在电脑的 `/tmp` 下，电脑重启后需要按上面的内容重新建立。
+- 不要通过串口导出大的日志：实测导出一份 28 MB 的日志用了几分钟，其间之后发送的命令
+  的输出都被淹没了。需要从板子取回的小文件，用 `base64` 编码后从串口读出。
+
+### 板子上的环境
+
+- 以 `root` 身份登录，密码为空。系统是精简的 BusyBox：没有 `gzip`，没有 Python，`grep`
+  会把含有二进制内容的日志当作二进制文件。
+- `/tmp` 是容量很小的内存文件系统，文件放在 `/mnt/data` 下。
+- 板子上安装了 Docker，可以在容器里运行测试程序。
+
+### 传输文件
+
+从电脑向板子传输文件时，在电脑上文件所在的目录中启动 HTTP 服务：
+
+```bash
+python3 -m http.server 8765 --bind 0.0.0.0
+```
+
+然后在板子上下载（`<电脑IP>` 是电脑在局域网中的地址）：
+
+```
+cd /mnt/data && curl -sf -m 60 -O http://<电脑IP>:8765/<文件名>
+```
+
+下载速度约为每秒 100–300 KB，不支持断点续传，传输中断后要重新下载。用完后在电脑上
+按 Ctrl+C 停止服务。
+
+### 在容器里安装软件
+
+- 板子可以拉取 Docker Hub 上的公共镜像。
+- 容器里用 `apt` 安装软件时，默认的 `deb.debian.org` 会长时间没有响应（实测超过 3 分钟），
+  要先换成国内镜像：
+
+  ```
+  sed -i 's|deb.debian.org|mirrors.tuna.tsinghua.edu.cn|' /etc/apt/sources.list.d/debian.sources
+  ```
+
+- `pip` 安装时加上参数 `-i https://pypi.tuna.tsinghua.edu.cn/simple`。
+
+### 串口出现问题时
+
+| 现象 | 原因 | 处理方法 |
+|------|------|----------|
+| `/dev/ttyUSB0: Permission denied` | 当前用户没有串口的读写权限 | 按「连接串口」第 3 步授权 |
+| 读到乱码，或不停地收到空行 | 波特率不是 1500000 | 按「连接串口」第 4 步重新设置 |
+| 输入的命令缺少字符，或登录时出现 `Login incorrect` | 输入过快，或一次发送的内容太多 | 用上面的脚本逐字符发送，一次只发一条命令 |
+| 回车后收不到任何数据 | 波特率不对、串口线接触不良，或板子没有正常运行 | 按下面的顺序检查 |
+| 串口不停地输出错误日志 | 镜像不含 HDMI 音频日志限速的修复 | 见文末「已知限制」，更换镜像 |
+
+串口没有输出时，按下面的顺序检查：
+
+1. 波特率是否为 1500000。
+2. 板子是否正常运行（`<板子IP>` 是板子通过 DHCP 获得的地址）：
+
+   ```bash
+   ping <板子IP>
+   curl -s -o /dev/null -w '%{http_code}\n' http://<板子IP>:4357/
+   ```
+
+   能 ping 通，并且第二条命令输出 `200`，说明 Home Assistant 的 Supervisor 正在运行。
+3. 电脑这一侧的串口线：
+
+   ```bash
+   ls -l /dev/ttyUSB0
+   journalctl -k | grep -i ch341
+   ```
+
+   设备不存在时重新插拔串口线。日志中出现 `ch341-uart converter now disconnected`
+   表示串口线中途断开过，重新连接后要再次设置波特率和权限。
+4. 以上都正常，但回车后仍然收不到任何数据：多数情况是串口线接触不良，重新插紧或更换
+   串口线。仍然不通时，把要在板子上执行的命令交给使用者，由使用者执行后提供输出。
+
+**2026-12-08 的情况**：板子刷入了镜像 `haos_rock5b-18.5.dev478572833020001` 后，网络正常
+（能 ping 通，4357 端口返回 `200`），但串口在回车后收不到任何数据，电脑的内核日志里有
+串口线断开的记录。当时无法通过串口检查，之后使用者在串口控制台上执行了检查命令，
+结果见「已在实机上确认」。
 
 ## 签名密钥
 
@@ -250,7 +404,9 @@ Panthor 驱动编译为模块而不是内建在内核里。驱动在初始化显
 
 - 109 个上游补丁和本移植的 1 个补丁能干净地应用到 Linux 6.18.58，与官方全局补丁不冲突。
 - `kernel.config` 要求的符号在最终内核配置中生效。
-- 内核 `Image`、`rk3588-rock-5b.dtb` 和模块 `panthor.ko` 编译通过。
+- 内核 `Image`、`rk3588-rock-5b.dtb` 和模块 `panthor.ko` 编译通过。2026-12-08 之前的运行
+  在这一项上失败：校验只单独编译 `panthor.ko`，没有编译它依赖的三个模块，所以链接时报
+  符号未定义。现已改为编译全部模块，和镜像构建的做法一致；修改后的结果还没有确认。
 - 完整镜像构建成功，`rknpu.ko` 和 `panthor.ko` 针对新内核编译并安装到镜像。
 - 每个发布镜像的 `build-info.txt` 中记录了签名证书指纹。
 
@@ -276,15 +432,24 @@ Panthor 驱动编译为模块而不是内建在内核里。驱动在初始化显
     「风扇与温控」。
   风扇是两线风扇，没有转速信号，读不到转速。
 
+2026-12-08 在刷入了镜像 `haos_rock5b-18.5.dev478572833020001`（运行编号 `47857283302`）的
+板子上检查了这个镜像。命令由使用者在串口控制台上执行，输出由使用者提供。确认了以下各项：
+
+- GPU 驱动 `panthor` 在启动时自动加载，它依赖的 `gpu_sched`、`drm_gpuvm`、`drm_exec` 和
+  `drm_shmem_helper` 四个模块也都已加载。
+- 内核日志显示 GPU 的固件加载成功，驱动在启动约 4.3 秒时完成初始化，没有固件加载失败的
+  记录。此前镜像中「GPU 没有初始化」的问题由此确认已经解决。
+  以上只说明驱动加载成功，在板子上用 GPU 渲染还没有测试。
+- 没接显示器时，内核日志中 `ASoC error` 的条数是 10。修复前的镜像每秒增加约一千条，
+  所以日志限速的修复生效。
+- 网卡驱动的日志中不再有固件加载失败的记录，链路速率为 2.5Gbps/Full。
+
 ### 尚未在实机上验证
 
 以下各项都**没有在 Rock 5B 实机上测试过**，使用前请自行确认：
 
-- GPU（Panthor）。此前构建的镜像中 GPU 没有初始化，原因和修复见上文。包含修复的镜像
-  `haos_rock5b-18.5.dev478388686410001`（在 `rock5b-dev` 版本中）还没有上机确认。
-- 没接显示器时串口不再被 HDMI 音频的错误日志刷屏（由补丁 `rock5b-0001` 修复，包含在
-  同一个镜像中，还没有上机确认）。
-- 加入网卡固件（`BR2_PACKAGE_LINUX_FIRMWARE_RTL_8169`）之后的镜像还没有构建和上机确认。
+- GPU（Panthor）的实际使用。驱动的加载和初始化已在实机上确认（见上文），在板子上用
+  GPU 渲染还没有测试。
 - 从 SD 卡和 NVMe 启动。
 - 视频编解码（MPP）、2D 加速（RGA）和 NPU 的实际使用。
 - 在线升级（RAUC）能否成功。
@@ -292,22 +457,40 @@ Panthor 驱动编译为模块而不是内建在内核里。驱动在初始化显
 
 ### 在设备上确认各项功能
 
-通过串口或 SSH 登录后执行，以下命令都只读取状态，不改动系统。每一组说明了各种输出
-分别代表什么。
+通过串口登录后执行，连接方法见「连接开发板调试」。以下命令都只读取状态，不改动系统。
+每一组说明了各种输出分别代表什么。
 
 GPU（需要包含提交 `54a9b7c` 的镜像）：
 
 ```
-lsmod | grep panthor
+lsmod | grep -E "panthor|gpu_sched|drm_gpuvm|drm_shmem"
 dmesg | grep -i -E "panthor|mali"
-ls /sys/class/drm/
+ls -l /dev/dri
+ls -l /dev/dri/by-path
 ```
 
-- `lsmod` 中出现 `panthor`，且 `dmesg` 中有 Panthor 初始化成功的日志、没有固件加载
-  失败的日志，说明 GPU 已启动。
-- Panthor 只注册渲染节点，不注册完整的显卡设备，所以 `/sys/class/drm/` 下应多出一个
-  `renderD*` 节点。`card0` 是显示控制器，`card1` 和 `renderD128` 是 NPU。
-  这一条是按驱动源码写的，还没有上机核对。
+- `lsmod` 列出 `panthor`，以及它依赖的 `drm_gpuvm`、`gpu_sched`、`drm_shmem_helper`，说明
+  驱动和它依赖的模块都已自动加载。2026-12-08 在镜像 `18.5.dev478572833020001` 上的输出：
+
+  ```
+  panthor               143360  0
+  drm_gpuvm              36864  1 panthor
+  gpu_sched              40960  1 panthor
+  drm_exec               12288  2 drm_gpuvm,panthor
+  drm_shmem_helper       28672  1 panthor
+  ```
+
+- `dmesg` 中有固件的信息（`Firmware git sha`、`CSF FW using interface`）和
+  `Initialized panthor 1.5.0 for fb000000.gpu on minor 1`，没有固件加载失败的日志，说明
+  GPU 已启动。实测这段日志出现在启动约 4.3 秒时。
+- 以上两项只说明驱动加载成功，在板子上用 GPU 渲染还没有测试。
+- 设备节点（2026-12-08 实测）：`ls -l /dev/dri/by-path` 显示 `card1` 和 `renderD128` 属于
+  GPU（`platform-fb000000.gpu`），`card0` 是显示控制器。Panthor 既注册 `card*` 节点，也注册
+  `renderD*` 节点。NPU 驱动在 Panthor 之后加载（启动约 4.4 秒时），内核日志中的
+  `Initialized rknpu 0.9.8 for rknpu on minor 2` 对应的节点是 `card2`。剩下的 `renderD129`
+  在 `by-path` 下没有链接，按排除法属于 NPU，这一点还没有直接核对。
+- 节点编号取决于各个驱动的加载顺序。GPU 驱动没有加载的镜像上，NPU 的节点是 `card1` 和
+  `renderD128`；GPU 驱动加载之后，NPU 的节点变为 `card2` 和 `renderD129`。所以向容器传递  设备时要把整个 `/dev/dri` 一起传递，不要写死节点的编号。
 
 HDMI 音频日志限速（需要包含提交 `54a9b7c` 的镜像）：
 
@@ -317,6 +500,8 @@ dmesg | grep -c "ASoC error"
 
 - 统计 ASoC 错误的条数。没接显示器时错误仍会发生，但日志被限制为每分钟最多
   10 条，所以条数应缓慢增长。修复前的镜像每秒增加约一千条。
+- 2026-12-08 在镜像 `18.5.dev478572833020001` 上（没接显示器）的输出是 `10`，串口没有被
+  刷屏。
 
 NPU：
 
@@ -328,10 +513,14 @@ cat /sys/kernel/debug/rknpu/version
 cat /sys/kernel/debug/rknpu/load
 ```
 
-- 出现 `/dev/dri/card1` 和 `/dev/dri/renderD128`，`version` 输出 `RKNPU driver: v0.9.8`，
-  说明驱动已加载。`load` 显示三个核心各自的占用率，空闲时为 0%。
-- 这些设备节点只对 root 可读写（`card1` 还允许 `video` 组）。应用需要在自己的容器里
-  使用 NPU 时，要把 `/dev/dri` 透传给容器。
+- `dmesg` 中有 `Initialized rknpu`，`version` 输出 `RKNPU driver: v0.9.8`，说明驱动已
+  加载。`load` 显示三个核心各自的占用率，空闲时为 0%。
+- 设备节点：驱动创建一个 `card*` 和一个 `renderD*`，编号取决于各个驱动加载的顺序（见
+  上文 GPU 一组）。日志末尾 `on minor N` 中的 `N` 就是 `card*` 的编号。2026-12-08 的镜像
+  `18.5.dev478572833020001` 上，NPU 的节点是 `card2`（日志为 `on minor 2`）和
+  `renderD129`（按排除法，还没有直接核对）。
+- `card*` 节点只允许 `root` 用户和 `video` 组读写，`renderD*` 节点所有用户都可以读写。
+  应用需要在自己的容器里使用 NPU 时，把整个 `/dev/dri` 传递给容器。
 - 运行模型还需要用户态运行库 `librknnrt.so`，它不在镜像里，由应用容器自带。
 
 视频编解码与 2D 加速：
@@ -383,6 +572,7 @@ ip -br link
 
 - 状态为 `UP`，且 `dmesg` 中有 `Link is Up - 2.5Gbps/Full`，说明网卡工作正常。
 - 包含网卡固件的镜像不应再出现 `Unable to load firmware rtl_nic/rtl8125b-2.fw`。
+  2026-12-08 在镜像 `18.5.dev478572833020001` 上确认不再出现这一行。
   出现这一行时网卡仍然可用。
 
 ### 已知限制

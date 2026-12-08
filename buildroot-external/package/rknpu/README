@@ -23,11 +23,18 @@ normally bring their own runtime inside their container). Verify after boot:
     modinfo rknpu ; dmesg | grep -i rknpu
     cat /sys/class/devfreq/fdab0000.npu/cur_freq
 
-The driver registers a DRM accelerator device, not a `/dev/rknpu` node: a
-loaded module shows up as an extra `/dev/dri/card*` (`[drm] Initialized rknpu
-0.9.8 for rknpu on minor 1` in the kernel log), next to `card0`, which is the
-display controller. On the board (2026-12-07) the module also creates the render
-node `/dev/dri/renderD128` next to `card1`; the two are the NPU's only device
-nodes, and there is no `/dev/rknpu`. `/sys/kernel/debug/rknpu/version` then
-reads `RKNPU driver: v0.9.8`. Running a model through `librknnrt.so` has not been
-tested on this image.
+The driver registers a DRM device, not a `/dev/rknpu` node: a loaded module shows
+up as an extra `/dev/dri/card*` (`[drm] Initialized rknpu 0.9.8 for rknpu on
+minor N` in the kernel log) with a `renderD*` node next to it, and there is no
+`/dev/rknpu`. The numbers depend on the order in which the DRM drivers register.
+On the board (2026-12-07), with an image whose GPU driver did not initialise,
+they were `card1` and `renderD128`, next to `card0`, the display controller.
+With the GPU driver loaded (2026-12-08, image `18.5.dev478572833020001`) the
+GPU took `card1` and `renderD128` and the NPU's nodes moved to `card2` and
+`renderD129` (`card2` is confirmed by `on minor 2` in the kernel log;
+`renderD129` by elimination). Pass the whole `/dev/dri`
+to a container instead of naming the nodes.
+`/sys/kernel/debug/rknpu/version` reads `RKNPU driver: v0.9.8`.
+Running a model through `librknnrt.so` 2.3.2 (C API) was tested in a container
+on the board with image `18.5.dev476504674260001`, with the NPU's `renderD*`
+node passed into the container.
