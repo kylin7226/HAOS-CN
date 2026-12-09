@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -393,7 +394,11 @@ class WorkflowTests(unittest.TestCase):
         script = workflow_script("rock5b-image-build.yml", "Build stage '${{ env.STAGE }}'")
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            (base / "Makefile").write_text('all:\n\t@test "$(HAOS_DEFER_RAUC_SIGNING)" = 1\n')
+            (base / "Makefile").write_text(
+                'all:\n\t@test "$(HAOS_DEFER_RAUC_SIGNING)" = 1\n'
+                '\t@test "$(HOST_TEMPIO_GO_ENV)" = "GOPROXY=https://proxy.golang.org"\n'
+                'host-tempio-download:\n'
+                '\t@test "$(HOST_TEMPIO_GO_ENV)" = "GOPROXY=https://proxy.golang.org"\n')
             script = script.replace("cd /build", f'cd "{base}"').replace("/tmp/build.log", str(base / "build.log"))
             reset = '''docker() {
     while [ "$1" != bash ]; do shift; done
@@ -405,6 +410,82 @@ class WorkflowTests(unittest.TestCase):
                          env=dict(os.environ, STAGE="full", BUILD_TREE=tmp))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("finished OK", result.stdout)
+
+    def run_tempio_build(self, stage, download_rc=0, build_rc=0):
+        script = workflow_script("rock5b-image-build.yml", "Build stage '${{ env.STAGE }}'")
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            script = script.replace("cd /build", f'cd "{base}"')
+            script = script.replace("/tmp/build.log", str(base / "build.log"))
+            stub = '''docker() {
+    while [ "$1" != bash ]; do shift; done
+    shift
+    bash "$@"
+}
+make() {
+    python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@" >> "$CALLS"
+    [ "$1" = 'HOST_TEMPIO_GO_ENV=GOPROXY=https://proxy.golang.org' ] || return 91
+    if [ "$2" = host-tempio-download ]; then
+        echo tempio-download
+        return "$DOWNLOAD_RC"
+    fi
+    [ "$HAOS_DEFER_RAUC_SIGNING" = 1 ] || return 92
+    echo main-build
+    return "$BUILD_RC"
+}
+export -f make
+'''
+            calls = base / "calls.jsonl"
+            result = run("bash", "-c", stub + script,
+                         env=dict(os.environ, STAGE=stage, BUILD_TREE=tmp, CALLS=str(calls),
+                                  DOWNLOAD_RC=str(download_rc), BUILD_RC=str(build_rc)))
+            return result, calls.read_text(), (base / "build.log").read_text()
+
+    def test_tempio_download_precedes_all_non_config_build_stages(self):
+        targets = {
+            "packages": "rockchip-mpp librga ffmpeg-rockchip hassio host-tempio os-agent",
+            "kernel": "rockchip-mpp librga ffmpeg-rockchip hassio host-tempio os-agent linux rknpu",
+            "full": "",
+        }
+        override = "HOST_TEMPIO_GO_ENV=GOPROXY=https://proxy.golang.org"
+        for stage, selected in targets.items():
+            with self.subTest(stage=stage):
+                result, calls, log = self.run_tempio_build(stage)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual([json.loads(line) for line in calls.splitlines()],
+                                 [[override, "host-tempio-download"], [override] + selected.split()])
+                self.assertLess(log.index("tempio-download"), log.index("main-build"))
+                self.assertIn("finished OK", result.stdout)
+
+    def test_tempio_download_failure_stops_main_build_and_survives_tee(self):
+        for stage in ("packages", "kernel", "full"):
+            with self.subTest(stage=stage):
+                result, calls, log = self.run_tempio_build(stage, download_rc=23)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(len(calls.splitlines()), 1)
+                self.assertIn("tempio-download", log)
+                self.assertNotIn("main-build", log)
+                self.assertIn("rc=23", result.stdout)
+                self.assertNotIn("finished OK", result.stdout)
+
+    def test_tempio_preflight_does_not_mask_main_build_failure(self):
+        result, calls, log = self.run_tempio_build("full", build_rc=24)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(calls.splitlines()), 2)
+        self.assertIn("main-build", log)
+        self.assertIn("rc=24", result.stdout)
+        self.assertNotIn("finished OK", result.stdout)
+
+    def test_tempio_proxy_does_not_affect_config_or_disable_checksums(self):
+        workflow = (ROOT / ".github/workflows/rock5b-image-build.yml").read_text()
+        self.assertIn("      - name: Build stage '${{ env.STAGE }}'\n"
+                      "        if: env.STAGE != 'config'", workflow)
+        config = workflow_script("rock5b-image-build.yml", "Generate build config (make rock5b_defconfig)")
+        self.assertNotIn("HOST_TEMPIO_GO_ENV", config)
+        script = workflow_script("rock5b-image-build.yml", "Build stage '${{ env.STAGE }}'")
+        self.assertEqual(script.count("HOST_TEMPIO_GO_ENV='GOPROXY=https://proxy.golang.org'"), 2)
+        for setting in ("GOSUMDB", "GONOSUMDB", "GOINSECURE", ",direct", "BR2_DL_HASH"):
+            self.assertNotIn(setting, script)
 
     def test_media_packages_cannot_be_dropped(self):
         script = workflow_script("rock5b-image-build.yml", "Audit the resolved Buildroot config")

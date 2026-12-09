@@ -819,7 +819,8 @@ class SigningWorkflowTests(unittest.TestCase):
         self.assertIn("RAUC_CERTIFICATE: ${{ secrets.RAUC_CERTIFICATE }}", certificate)
         self.assertIn("prepare-rauc-signing.sh --certificate-only", certificate)
         self.assertIn("prepare-rock5b-unsigned-build.py", certificate)
-        self.assertIn('HAOS_DEFER_RAUC_SIGNING=1 make ${targets}', "".join(build_steps))
+        self.assertIn("HAOS_DEFER_RAUC_SIGNING=1 make "
+                      "HOST_TEMPIO_GO_ENV='GOPROXY=https://proxy.golang.org' ${targets}", "".join(build_steps))
         self.assertNotIn('-e HAOS_DEFER_RAUC_SIGNING', "".join(build_steps))
         self.assertNotIn("secrets.RAUC_PRIVATE_KEY", prefix.split("\nenv:\n", 1)[-1])
 

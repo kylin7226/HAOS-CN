@@ -134,6 +134,14 @@ python3 -m unittest discover -s .github/tests -v
 
 手动触发 `rock5b-image-build` 时，可以直接选择阶段和通道。
 
+`packages`/`kernel`/`full` 在主体构建前先执行 `host-tempio-download`，与主体构建
+使用同一个容器和缓存。两次 `make` 都传入包级参数
+`HOST_TEMPIO_GO_ENV='GOPROXY=https://proxy.golang.org'`，覆盖 Buildroot 下载阶段的
+`GOPROXY=direct`，避免 `gopkg.in/yaml.v3?go-get=1` 返回 502 后再访问不存在的
+Buildroot 镜像归档。下载失败立即终止，输出保留在 `build.log`；不使用 `direct`
+回退、不关闭 Go 校验，也不修改 tempio 或 Go 版本。此预检可能需要先构建 host-go，
+不是单纯的网络探测；实际依赖下载和完整镜像仍需 CI 验证。
+
 用户态媒体包在配置中丢失会使构建失败；`packages`/`kernel`/`full` 构建后
 调用 `.github/scripts/audit-rock5b-media.py` 检查目标产物、静态 ABI/依赖和 FFmpeg 四个 RKMPP
 解码器（H.264/HEVC/VP9/AV1）、三个编码器（H.264/HEVC/MJPEG）、`scale_rkrga`/`vpp_rkrga` 等组件。

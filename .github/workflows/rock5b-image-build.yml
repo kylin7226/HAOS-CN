@@ -324,7 +324,9 @@ jobs:
           docker run --rm --privileged \
             -e BUILDER_UID="$(id -u)" -e BUILDER_GID="$(id -g)" \
             -v "${BUILD_TREE}:/build" -v /mnt/cache:/cache -v /mnt/output:/build/output \
-            haos-builder:local bash -c "cd /build && HAOS_DEFER_RAUC_SIGNING=1 make ${targets}" 2>&1 | tee -a /tmp/build.log
+            haos-builder:local bash -c "cd /build &&
+              make HOST_TEMPIO_GO_ENV='GOPROXY=https://proxy.golang.org' host-tempio-download &&
+              HAOS_DEFER_RAUC_SIGNING=1 make HOST_TEMPIO_GO_ENV='GOPROXY=https://proxy.golang.org' ${targets}" 2>&1 | tee -a /tmp/build.log
           rc=${PIPESTATUS[0]}
           if [ "${rc}" -ne 0 ]; then
             echo "::error::Buildroot build FAILED at stage '${STAGE}' (rc=${rc}). The failing package and its real output are re-emitted below and kept in the build-log artifact."
