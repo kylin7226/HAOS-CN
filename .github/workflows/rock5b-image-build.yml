@@ -285,7 +285,7 @@ jobs:
           for s in BR2_aarch64 BR2_LINUX_KERNEL BR2_PACKAGE_HOST_GENIMAGE BR2_TARGET_UBOOT \
                    BR2_PACKAGE_ROCKCHIP_BLOBS BR2_PACKAGE_HASSIO BR2_PACKAGE_OS_AGENT \
                    BR2_PACKAGE_RAUC BR2_PACKAGE_RAUC_DBUS BR2_PACKAGE_RAUC_JSON \
-                   BR2_PACKAGE_UTIL_LINUX_BINARIES BR2_PACKAGE_JQ BR2_PACKAGE_LIBCURL_CURL \
+                   BR2_PACKAGE_UTIL_LINUX_BINARIES BR2_PACKAGE_JQ BR2_PACKAGE_ONIGURUMA BR2_PACKAGE_LIBCURL_CURL \
                    BR2_PACKAGE_CA_CERTIFICATES BR2_PACKAGE_PYTHON3; do
             grep -q "^${s}=y$" "${cfg}" || { echo "::error::${s} is not enabled ($(grep "^${s}=" "${cfg}" || echo unset))"; fail=1; }
           done
@@ -484,6 +484,23 @@ jobs:
             fi
           fi
           exit "${fail}"
+
+      - name: Audit host OTA jq regex dependency
+        if: env.STAGE == 'full'
+        run: |
+          set -euo pipefail
+          jq=/mnt/output/target/usr/bin/jq
+          test -x "${jq}" || { echo '::error::Host OTA jq executable is missing'; exit 1; }
+          elfs=("${jq}")
+          for library in /mnt/output/target/usr/lib/libjq.so.*; do
+            test ! -f "${library}" || elfs+=("${library}")
+          done
+          dependency=$(readelf -d "${elfs[@]}" | grep -o 'libonig\.so\.[^]]*' | sort -u) || {
+            echo '::error::Host OTA jq lacks the Oniguruma regex dependency'; exit 1; }
+          library="/mnt/output/target/usr/lib/${dependency}"
+          test -s "${library}" || { echo '::error::Host OTA Oniguruma library is missing'; exit 1; }
+          readelf -d "${library}" | grep -Fq "Library soname: [${dependency}]" || {
+            echo '::error::Host OTA Oniguruma ELF library is invalid'; exit 1; }
 
       - name: Check Linux kernel config
         if: env.STAGE == 'full'

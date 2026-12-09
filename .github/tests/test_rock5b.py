@@ -253,6 +253,62 @@ def workflow_script(filename, step_name):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_host_ota_regex_config_and_actual_elf_dependency_gate(self):
+        workflow = (ROOT / ".github/workflows/rock5b-image-build.yml").read_text()
+        config = workflow_script("rock5b-image-build.yml", "Audit the resolved Buildroot config")
+        self.assertIn("BR2_PACKAGE_ONIGURUMA", config)
+        gate_name = "Audit host OTA jq regex dependency"
+        self.assertIn(f"      - name: {gate_name}\n        if: env.STAGE == 'full'", workflow)
+        script = workflow_script("rock5b-image-build.yml", gate_name)
+        self.assertIn("readelf -d", script)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            binary = base / "target/usr/bin/jq"
+            library = base / "target/usr/lib/libonig.so.5.0.0"
+            binary.parent.mkdir(parents=True)
+            library.parent.mkdir(parents=True)
+            script = script.replace("/mnt/output", str(base))
+            result = run("bash", "-c", script)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("jq executable is missing", result.stdout)
+            binary.write_bytes(Path("/bin/true").read_bytes())
+            binary.chmod(0o755)
+            result = run("gcc", "-shared", "-fPIC", "-x", "c", "-", "-Wl,-soname,libonig.so.5",
+                         "-o", str(library), input="int regex_fixture(void) { return 0; }\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            link = library.parent / "libonig.so.5"
+            link.symlink_to(library.name)
+            result = run("bash", "-c", script)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("lacks the Oniguruma regex dependency", result.stdout)
+            result = run("gcc", "-x", "c", "-", "-x", "none", str(library), "-o", str(binary),
+                         input="extern int regex_fixture(void); int main(void) { return regex_fixture(); }\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = run("bash", "-c", script)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            link.unlink()
+            result = run("bash", "-c", script)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Oniguruma library is missing", result.stdout)
+            link.symlink_to(library.name)
+            elf = library.read_bytes()
+            library.write_text("not an ELF library")
+            result = run("bash", "-c", script)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Oniguruma ELF library is invalid", result.stdout)
+            library.write_bytes(elf)
+            libjq = library.parent / "libjq.so.1"
+            result = run("gcc", "-shared", "-fPIC", "-x", "c", "-", "-x", "none", str(library),
+                         "-Wl,-soname,libjq.so.1", "-o", str(libjq),
+                         input="extern int regex_fixture(void); int jq_fixture(void) { return regex_fixture(); }\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = run("gcc", "-x", "c", "-", "-x", "none", str(libjq),
+                         f"-Wl,-rpath-link,{library.parent}", "-o", str(binary),
+                         input="extern int jq_fixture(void); int main(void) { return jq_fixture(); }\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = run("bash", "-c", script)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_missing_module_and_firmware_fail_the_actual_audit(self):
         script = workflow_script("rock5b-image-build.yml", "Assert stage artifacts")
         with tempfile.TemporaryDirectory() as tmp:
