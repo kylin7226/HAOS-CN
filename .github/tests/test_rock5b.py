@@ -253,6 +253,93 @@ def workflow_script(filename, step_name):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_console_launcher_permissions_and_actual_rootfs_gate(self):
+        launcher = ROOT / "buildroot-external/rootfs-overlay/usr/sbin/haos-cli"
+        self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
+        script = workflow_script("rock5b-image-build.yml", "Audit console launcher")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source/haos-cli"
+            target = root / "target/usr/sbin/haos-cli"
+            source.parent.mkdir()
+            target.parent.mkdir(parents=True)
+            source.write_bytes(launcher.read_bytes())
+            source.chmod(0o755)
+            script = script.replace("buildroot-external/rootfs-overlay/usr/sbin/haos-cli", str(source))
+            script = script.replace("/mnt/output", str(root))
+            for mode in (None, 0o644, 0o755):
+                with self.subTest(target_mode=mode):
+                    if mode is not None:
+                        target.write_bytes(source.read_bytes())
+                        target.chmod(mode)
+                    result = run("bash", "-c", script)
+                    self.assertEqual(result.returncode, 0 if mode == 0o755 else 1,
+                                     result.stdout + result.stderr)
+            target.write_text("changed launcher\n")
+            result = run("bash", "-c", script)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("differs from the reviewed source", result.stdout)
+            source.chmod(0o644)
+            result = run("bash", "-c", script)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("source is not executable", result.stdout)
+
+    def test_host_ota_regex_config_and_actual_elf_dependency_gate(self):
+        workflow = (ROOT / ".github/workflows/rock5b-image-build.yml").read_text()
+        config = workflow_script("rock5b-image-build.yml", "Audit the resolved Buildroot config")
+        self.assertIn("BR2_PACKAGE_ONIGURUMA", config)
+        gate_name = "Audit host OTA jq regex dependency"
+        self.assertIn(f"      - name: {gate_name}\n        if: env.STAGE == 'full'", workflow)
+        script = workflow_script("rock5b-image-build.yml", gate_name)
+        self.assertIn("readelf -d", script)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            binary = base / "target/usr/bin/jq"
+            library = base / "target/usr/lib/libonig.so.5.0.0"
+            binary.parent.mkdir(parents=True)
+            library.parent.mkdir(parents=True)
+            script = script.replace("/mnt/output", str(base))
+            result = run("bash", "-c", script)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("jq executable is missing", result.stdout)
+            binary.write_bytes(Path("/bin/true").read_bytes())
+            binary.chmod(0o755)
+            result = run("gcc", "-shared", "-fPIC", "-x", "c", "-", "-Wl,-soname,libonig.so.5",
+                         "-o", str(library), input="int regex_fixture(void) { return 0; }\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            link = library.parent / "libonig.so.5"
+            link.symlink_to(library.name)
+            result = run("bash", "-c", script)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("lacks the Oniguruma regex dependency", result.stdout)
+            result = run("gcc", "-x", "c", "-", "-x", "none", str(library), "-o", str(binary),
+                         input="extern int regex_fixture(void); int main(void) { return regex_fixture(); }\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = run("bash", "-c", script)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            link.unlink()
+            result = run("bash", "-c", script)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Oniguruma library is missing", result.stdout)
+            link.symlink_to(library.name)
+            elf = library.read_bytes()
+            library.write_text("not an ELF library")
+            result = run("bash", "-c", script)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Oniguruma ELF library is invalid", result.stdout)
+            library.write_bytes(elf)
+            libjq = library.parent / "libjq.so.1"
+            result = run("gcc", "-shared", "-fPIC", "-x", "c", "-", "-x", "none", str(library),
+                         "-Wl,-soname,libjq.so.1", "-o", str(libjq),
+                         input="extern int regex_fixture(void); int jq_fixture(void) { return regex_fixture(); }\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = run("gcc", "-x", "c", "-", "-x", "none", str(libjq),
+                         f"-Wl,-rpath-link,{library.parent}", "-o", str(binary),
+                         input="extern int jq_fixture(void); int main(void) { return jq_fixture(); }\n")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = run("bash", "-c", script)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_missing_module_and_firmware_fail_the_actual_audit(self):
         script = workflow_script("rock5b-image-build.yml", "Assert stage artifacts")
         with tempfile.TemporaryDirectory() as tmp:
@@ -841,6 +928,35 @@ class MediaAuditTests(unittest.TestCase):
                             self.audit.check_source_patches(builds)
                         self.assertEqual(source.read_text(), "old\n")
                         source.write_text("fixed\n")
+
+    def test_source_patch_gate_rejects_missing_second_patch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = run("git", "init", "-q", str(root))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            script = root / ".github/scripts/audit-rock5b-media.py"
+            builds = {}
+            for name in ("ffmpeg-rockchip", "rockchip-mpp"):
+                patches = root / "buildroot-external/board/radxa/rock5b/patches" / name
+                patches.mkdir(parents=True)
+                builds[name] = root / "output/build" / name
+                builds[name].mkdir(parents=True)
+                for number, filename in ((1, "existing.c"), (2, "decoder.c")):
+                    (patches / f"{number:04d}-test.patch").write_text(
+                        f"diff --git a/{filename} b/{filename}\n"
+                        f"--- a/{filename}\n+++ b/{filename}\n"
+                        "@@ -1 +1 @@\n-old\n+fixed\n")
+                    (builds[name] / filename).write_text("fixed\n")
+            with mock.patch.object(self.audit, "__file__", str(script)):
+                applied = self.audit.check_source_patches(builds)
+                for name, build in builds.items():
+                    self.assertEqual(applied[name], ["0001-test.patch", "0002-test.patch"])
+                    with self.subTest(package=name):
+                        decoder = build / "decoder.c"
+                        decoder.write_text("old\n")
+                        with self.assertRaisesRegex(ValueError, "0002-test.patch"):
+                            self.audit.check_source_patches(builds)
+                        decoder.write_text("fixed\n")
 
     def test_missing_board_source_patches_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
