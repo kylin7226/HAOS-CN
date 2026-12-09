@@ -1,0 +1,30 @@
+name: Rock 5B manager image build
+
+# Dev-channel full image for the manager add-on branch. Reuses the shared image
+# pipeline (full regression, manager rootfs audit, deferred RAUC signing) via a
+# local workflow_call so the build always matches this branch's commit. Dev
+# publishes only the rock5b-dev prerelease channel tag and a dated history tag;
+# it never touches stable revision tags or the rock5b-ota.json index.
+on:
+  push:
+    branches: [rock5b-manager]
+    paths:
+      - 'buildroot-external/**'
+      - '.github/workflows/rock5b-manager-build.yml'
+      - '.github/workflows/rock5b-image-build.yml'
+      - '.github/scripts/**'
+      - '.github/tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  image:
+    if: github.repository == 'kylin7226/HAOS-CN'
+    uses: ./.github/workflows/rock5b-image-build.yml
+    with:
+      channel: dev
+      stage: full
+      overlay_ref: ${{ github.sha }}
+    secrets: inherit
