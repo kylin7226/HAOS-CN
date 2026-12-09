@@ -1,0 +1,110 @@
+From: Rock 5B maintainers <rock5b@local>
+Subject: [PATCH] jpege: select VEPU2 HAL for the real JPEG capability
+
+For pinned rockchip-linux/mpp 9b56348cc61393c84662e6d6dd78feae67773a36:
+https://github.com/rockchip-linux/mpp/blob/9b56348cc61393c84662e6d6dd78feae67773a36/mpp/hal/mpp_enc_hal.c
+https://github.com/rockchip-linux/mpp/blob/9b56348cc61393c84662e6d6dd78feae67773a36/mpp/hal/vpu/jpege/hal_jpege_vepu2_v2.c
+
+mpp_enc_hal_api_get matches registry client identity. The existing VEPU2
+JPEG API has identity18; hal_jpege_vepu2_init already chooses actual
+client19 when its real bit exists. Thus TRY(client19) cannot find this API.
+Use the unchanged identity18 only for MJPEG when bit18 or bit19 really
+exists. Never fabricate bit18, change registry identity, or let a JPEG-only
+capability select H.264/HEVC/VP8 encoders. Retain RKVENC/JPEG_ENC precedence.
+---
+diff --git a/mpp/hal/mpp_enc_hal.c b/mpp/hal/mpp_enc_hal.c
+--- a/mpp/hal/mpp_enc_hal.c
++++ b/mpp/hal/mpp_enc_hal.c
+@@ -133,82 +133,91 @@
+         if (ret) {
+             mpp_err_f("hal_task_group_init failed ret %d\n", ret);
+             MPP_FREE(p->ctx);
+         }
+         cfg->tasks = p->tasks;
+     } else {
+         mpp_err_f("hal %s init failed ret %d\n", api->name, ret);
+     }
+ 
+     return ret;
+ }
+ 
+ MPP_RET mpp_enc_hal_init(MppEncHal *ctx, MppEncHalCfg *cfg)
+ {
+     MppEncHalImpl *p;
+     const MppEncHalApi *api;
+     MppCodingType coding;
+     MPP_RET ret = MPP_NOK;
+     RK_U32 vcodec_type;
+ 
+     if (NULL == ctx || NULL == cfg) {
+         mpp_err_f("found NULL input ctx %p cfg %p\n", ctx, cfg);
+         return MPP_ERR_NULL_PTR;
+     }
+ 
+     *ctx = NULL;
+ 
+     p = mpp_calloc(MppEncHalImpl, 1);
+     if (NULL == p) {
+         mpp_err_f("malloc failed\n");
+         return MPP_ERR_MALLOC;
+     }
+ 
+     enc_hal_dbg_flow("enter\n");
+ 
+     vcodec_type = mpp_get_vcodec_type();
+     coding = cfg->coding;
+ 
+     do {
+         TRY_GET_ENC_HAL_API(VPU_CLIENT_RKVENC);
+-        if (coding == MPP_VIDEO_CodingMJPEG)
++        if (coding == MPP_VIDEO_CodingMJPEG) {
+             TRY_GET_ENC_HAL_API(VPU_CLIENT_JPEG_ENC);
++            /* HAL identity18 initializes real client19 when JPEG capability exists. */
++            if (vcodec_type & (HAVE_VEPU2 | HAVE_VEPU2_JPEG)) {
++                api = mpp_enc_hal_api_get(coding, VPU_CLIENT_VEPU2);
++                if (api) {
++                    ret = hal_impl_init(p, api, cfg);
++                    break;
++                }
++            }
++        }
+         TRY_GET_ENC_HAL_API(VPU_CLIENT_VEPU2);
+         TRY_GET_ENC_HAL_API(VPU_CLIENT_VEPU1);
+         TRY_GET_ENC_HAL_API(VPU_CLIENT_VEPU22);
+     } while (0);
+ 
+     if (ret) {
+         mpp_err_f("could not found coding type %d\n", coding);
+         MPP_FREE(p);
+     }
+ 
+     *ctx = p;
+ 
+     enc_hal_dbg_flow("leave ret %d\n", ret);
+ 
+     return ret;
+ }
+ 
+ MPP_RET mpp_enc_hal_deinit(MppEncHal ctx)
+ {
+     MppEncHalImpl *p;
+ 
+     if (NULL == ctx) {
+         mpp_err_f("found NULL input\n");
+         return MPP_ERR_NULL_PTR;
+     }
+ 
+     enc_hal_dbg_flow("enter\n");
+ 
+     p = (MppEncHalImpl*)ctx;
+     p->api->deinit(p->ctx);
+     mpp_free(p->ctx);
+     if (p->tasks)
+         hal_task_group_deinit(p->tasks);
+     mpp_free(p);
+ 
+     enc_hal_dbg_flow("leave\n");
+ 
+     return MPP_OK;
+ }
+ 

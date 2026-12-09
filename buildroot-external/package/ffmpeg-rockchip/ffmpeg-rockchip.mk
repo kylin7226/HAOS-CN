@@ -36,7 +36,7 @@ FFMPEG_ROCKCHIP_CONF_OPTS = \
 	--enable-rkmpp \
 	--enable-rkrga \
 	--enable-decoder=h264_rkmpp,hevc_rkmpp,vp9_rkmpp,av1_rkmpp \
-	--enable-encoder=h264_rkmpp,hevc_rkmpp \
+	--enable-encoder=h264_rkmpp,hevc_rkmpp,mjpeg_rkmpp \
 	--enable-filter=scale_rkrga,vpp_rkrga
 
 define FFMPEG_ROCKCHIP_CONFIGURE_CMDS

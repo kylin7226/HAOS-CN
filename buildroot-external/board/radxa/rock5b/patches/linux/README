@@ -3,8 +3,8 @@
 Buildroot applies every `*.patch` here to the kernel pinned by
 `configs/rock5b_defconfig` (`BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.18.58"`),
 in filename order: the vendored `rk3588-fwport-0001` through
-`rk3588-fwport-0109`, followed by this port's own `rock5b-0001` and
-`rock5b-0002`.
+`rk3588-fwport-0109`, followed by this port's own `rock5b-0001` through
+`rock5b-0004`.
 
 ## Patches of this port
 
@@ -65,12 +65,69 @@ undefined/bounds sanitizers. It covers distinct coefficients and offsets at
 each register position, signed boundaries, clip restoration, 8-bit/10-bit
 offset boundaries, version replies and capability policy.
 Local regression passed all six tests (2026-12-08), including both patch
-engines and the host C sanitizer run. Kernel cross-compilation, module/image
-build and board validation remain pending. This is not a full-kernel patch
-application test. The first deployment must check the modern driver-version
-ioctl reports 1.3.13, and test full-CSC with negative coefficients followed
-by non-full-CSC conversion, including real resizing and the existing RGA3
-BT.709 path. The prior Frigate results do not validate this new patch.
+engines and the host C sanitizer run. This is not a full-kernel patch
+application test. The dev image from run 48035410700 already includes this
+patch: the board reports 1.3.13 and passed short 8-bit resize tests on both
+RGA3 cores and forced RGA2. This does not validate every CSC coefficient or
+negative-coefficient/full-CSC-to-default sequence. The new 0004 preflight
+patch still requires a new kernel/image build and independent board retests.
+
+`rock5b-0003-media-rockchip-add-rk3588-vepu2-jpeg.patch`:
+JPEG-only forward port of the official BSP backend at pinned commit
+`b4ef083dc0c3608e744deabb43dc6b781aadbe6e`; source links are in the patch header.
+Publish only the real MPP client19 after successful core initialization. Retype
+existing `vepu121_0` in place and reuse its mainline MMU; cores 1..3 and NPU
+nodes remain unchanged. The software CCU admits only core0. Reserve the
+0x800 codec window and the separate cache-clear word at +0xc10 without
+claiming the intervening MMU resource. No private IOMMU domain replacement.
+
+Require one complete 184-register WRITE; validate active plane fd/pinning,
+final format/stride/rotation and full 64-bit input/output DMA extents. Reject
+unused DMA registers and custom tables omitting live registers. Slice-only
+IRQs do not finish a frame. Reuse common worker
+IRQ/timeout/fault quiescence, unwind failed probes and suppress unsafe
+per-device hot unbind. No legacy client18 H.264/VP8 backend is added.
+The companion board-level `rockchip-mpp` patch selects the existing JPEG
+HAL identity18 using real bit18/19; its unchanged init chooses client19.
+This does not fabricate capabilities or alter non-JPEG encoder selection.
+
+Offline regression:
+
+    python3 -m unittest discover -s .github/tests -p 'test_rock5b_jpeg.py' -v
+
+All eight tests passed locally (2026-12-09), including both patch engines,
+actual request/IRQ/full-plane extent functions with host ASan/UBSan, short
+buffers, partial WRITE rejection and fixed HAL format/rotation/geometry
+matrices. These are subtree and single-threaded mock tests, not a full
+kernel/DTB build or proof of DMA/cache coherency and concurrent recovery.
+A new image must expose real client19 and encode MJPEG with independently
+validated output; H.264/HEVC, core ownership, failure cleanup and session
+release must also be retested. Cross compilation and board tests remain pending.
+
+`rock5b-0004-video-rockchip-rga-preflight-dma32-staging.patch`:
+Use a temporary, legal attachment/map on the existing IOMMU map core to
+inspect original SG page ranges. Confirmed high-memory RGA2 DMA-BUFs retain
+that mapping and enter the existing job-shared DMA32 staging path without
+first attempting a doomed SWIOTLB map. IOMMU IOVAs are not treated as
+physical addresses, and exporter-private data is never inspected.
+Low memory keeps direct RGA2 DMA, with an extra temporary IOMMU probe;
+unknown/incomplete/non-page tables and failed probes keep the ordinary map
+path and its exact -EIO fallback. Genuine mapper errors remain visible.
+All alias, successful-quiesced-copyback, budget and owner gates stay intact.
+High RGA2 buffers still require CPU copies; this is not a zero-copy claim.
+
+Offline regression:
+
+    python3 -m unittest discover -s .github/tests -p 'test_rock5b_rga*.py' -v
+
+All nine tests passed locally (2026-12-08). Both patch engines agree without
+fuzz or offsets. Extracted real mapping/staging functions run with host
+ASan/UBSan, covering low/high/unknown origins, retained/failed maps, shared
+aliases, partial writes, terminal-state copyback gates and budget failures.
+These single-threaded mocks do not validate DMA/cache coherency, real
+exporters, concurrency or IRQ/reset quiescence. Cross compilation and board
+retests remain required, including forced RGA2 resize and counters returning
+to zero; incompatible high buffers must not be called zero-copy.
 
 ## What the series provides
 
@@ -118,19 +175,22 @@ that (module exports clash with vmlinux) and is **not** used here.
 
 `../../kernel.config` enables the symbols the series adds:
 `CONFIG_ROCKCHIP_MPP_SERVICE/RKVENC2/RKVDEC2/IEP2/AV1DEC/PROC_FS` and
-`CONFIG_ROCKCHIP_MULTI_RGA/RGA_ASYNC/RGA_DEBUG_FS`. This mirrors the driver
-set of ysp's own `kernel-forward-port` kernel configuration. The optional
+`CONFIG_ROCKCHIP_MULTI_RGA/RGA_ASYNC/RGA_DEBUG_FS`, plus this port's
+`CONFIG_ROCKCHIP_MPP_VEPU2_JPEG`. The base driver selection follows ysp's
+`kernel-forward-port` kernel configuration. The optional
 `*_DEVFREQ` DVFS islands, `ROCKCHIP_RGA_PROC_FS` and
 `ROCKCHIP_RGA_GENPOOL` stay off, as they do upstream.
 
 The userspace counterparts (`librockchip_mpp`, `librga`) and `ffmpeg-rockchip`
 are separate Buildroot packages under `package/`.
 
-The series does not propagate a rejected `MPP_CMD_SET_REG_ADDR_OFFSET`
-request: on both the encoder and the decoder path nothing is copied, the
-error is logged and the task continues without those register offsets. The
-request-bounds functions themselves are exercised by the sanitizer regression
-in `.github/tests/test_rock5b.py`, which applies this series to extract them.
+The original forward-port encoder and decoder backends do not propagate a
+rejected `MPP_CMD_SET_REG_ADDR_OFFSET` request: nothing is copied, the error
+is logged and the task continues without those register offsets. This does
+not apply to the new VEPU2 JPEG backend, which rejects invalid offset requests
+before task submission. The original request-bounds functions are exercised by
+the sanitizer regression in `.github/tests/test_rock5b.py`; the JPEG rejection
+path is covered separately by `.github/tests/test_rock5b_jpeg.py`.
 
 ## Fan note
 

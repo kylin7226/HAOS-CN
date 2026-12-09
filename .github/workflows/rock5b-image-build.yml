@@ -275,7 +275,7 @@ jobs:
                    BR2_PACKAGE_ROCKCHIP_BLOBS BR2_PACKAGE_HASSIO BR2_PACKAGE_OS_AGENT \
                    BR2_PACKAGE_RAUC BR2_PACKAGE_RAUC_DBUS BR2_PACKAGE_RAUC_JSON \
                    BR2_PACKAGE_UTIL_LINUX_BINARIES BR2_PACKAGE_JQ BR2_PACKAGE_LIBCURL_CURL \
-                   BR2_PACKAGE_CA_CERTIFICATES; do
+                   BR2_PACKAGE_CA_CERTIFICATES BR2_PACKAGE_PYTHON3; do
             grep -q "^${s}=y$" "${cfg}" || { echo "::error::${s} is not enabled ($(grep "^${s}=" "${cfg}" || echo unset))"; fail=1; }
           done
           if grep -q '^BR2_PACKAGE_LIBRKNNRT=y$' "${cfg}"; then
@@ -422,14 +422,25 @@ jobs:
             fi
           fi
           if [ "${want_img}" = 1 ]; then
-            for f in sbin/haos-rock5b-update lib/haos-rock5b-update/ota.jq \
+            for f in sbin/haos-rock5b-update sbin/haos-supervisor \
+                     lib/haos-rock5b-update/ota.jq lib/haos-rock5b-update/bootstrap.py \
+                     lib/haos-rock5b-update/runtime.py lib/haos-rock5b-update/server.py \
+                     lib/haos-rock5b-update/supervisor-run \
+                     lib/systemd/system/haos-rock5b-ota.service \
                      lib/systemd/system/haos-rock5b-update.service \
                      lib/systemd/system/haos-rock5b-update.timer; do
               test -s "/mnt/output/target/usr/${f}" || {
                 echo "::error::Missing Rock 5B host OTA file: ${f}"; fail=1; }
+              cmp -s "buildroot-external/board/radxa/rock5b/rootfs-overlay/usr/${f}" "/mnt/output/target/usr/${f}" || {
+                echo "::error::Rock 5B host OTA file differs from the reviewed overlay: ${f}"; fail=1; }
             done
-            test -x /mnt/output/target/usr/sbin/haos-rock5b-update || {
-              echo '::error::Rock 5B host OTA tool is not executable'; fail=1; }
+            for f in bin/python3 sbin/haos-rock5b-update sbin/haos-supervisor \
+                     lib/haos-rock5b-update/supervisor-run; do
+              test -x "/mnt/output/target/usr/${f}" || {
+                echo "::error::Rock 5B host OTA executable is missing: ${f}"; fail=1; }
+            done
+            test "$(readlink /mnt/output/target/usr/lib/systemd/system/multi-user.target.wants/haos-rock5b-ota.service)" = ../haos-rock5b-ota.service || {
+              echo '::error::Rock 5B verified OS update service is not enabled'; fail=1; }
             test -x /mnt/output/target/usr/bin/flock || {
               echo '::error::flock is missing for host OTA locking'; fail=1; }
             test -x /mnt/output/target/usr/sbin/fw_printenv || test -x /mnt/output/target/usr/bin/fw_printenv || {
@@ -624,7 +635,8 @@ jobs:
           body: |
             Historical Rock 5B ${{ env.CHANNEL }} build from `${{ env.OVERLAY_SHA }}` against HAOS `${{ env.UPSTREAM_REF }}`.
             OTA requires compatible `haos-rock5b` and trust in the signing certificate recorded in `build-info.txt`.
-            Host OTA uses `haos-rock5b-update`; Core, Supervisor and add-ons retain official update routes.
+            HA's OS update button and `ha os update` use the guarded Rock 5B stable channel via an unofficial persistent startup extension and private Unix socket.
+            Core, Supervisor and add-ons retain official update routes. Older r1 devices require deliberate first migration.
           prerelease: true
           overwrite_files: false
           fail_on_unmatched_files: true
@@ -655,7 +667,10 @@ jobs:
             Older assets are retained and are not covered by this build's checksum manifest.
             Historical build: `${{ env.HISTORY_TAG }}`. Earlier temporary signing keys require
             a deliberate trust migration or a fresh installation.
-            Host OTA uses `haos-rock5b-update`, not `ha os update`. Supervisor's official index is unchanged.
+            HA's OS update button, `ha os update` and Supervisor's OS API accept only verified Rock 5B stable releases.
+            This uses an unofficial persistent startup extension and private Unix socket; incompatible Supervisor installation contracts refuse unguarded startup.
+            Core, Supervisor and add-ons retain official update routes. Older r1 devices require deliberate first migration.
+            Installation does not reboot automatically; shared boot/DTB/SPL are not protected by full A/B rollback.
           prerelease: ${{ env.CHANNEL != 'stable' }}
           make_latest: false
           overwrite_files: false
@@ -681,7 +696,10 @@ jobs:
             The `.img.xz` is for flashing; the `.raucb` is for devices trusting the configured
             persistent signing certificate with RAUC compatible `haos-rock5b`.
             See `SHA256SUMS.rock5b` and `build-info.txt` for checksums and source/signing provenance.
-            Host OTA uses `haos-rock5b-update`, not `ha os update`. Supervisor's official index is unchanged.
+            HA's OS update button, `ha os update` and Supervisor's OS API accept only verified Rock 5B stable releases.
+            This uses an unofficial persistent startup extension and private Unix socket; incompatible Supervisor installation contracts refuse unguarded startup.
+            Core, Supervisor and add-ons retain official update routes. Older r1 devices require deliberate first migration.
+            Installation does not reboot automatically; shared boot/DTB/SPL are not protected by full A/B rollback.
           prerelease: false
           make_latest: true
           overwrite_files: false

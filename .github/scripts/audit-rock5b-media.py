@@ -10,7 +10,7 @@ import sys
 
 COMPONENTS = (
     "H264_RKMPP_DECODER", "HEVC_RKMPP_DECODER", "VP9_RKMPP_DECODER",
-    "AV1_RKMPP_DECODER", "H264_RKMPP_ENCODER", "HEVC_RKMPP_ENCODER",
+    "AV1_RKMPP_DECODER", "H264_RKMPP_ENCODER", "HEVC_RKMPP_ENCODER", "MJPEG_RKMPP_ENCODER",
     "SCALE_RKRGA_FILTER", "VPP_RKRGA_FILTER",
 )
 
@@ -145,6 +145,40 @@ def check_components(ffmpeg):
             raise ValueError(f"FFmpeg hardware integration missing: {component}")
 
 
+def check_source_patches(builds):
+    board = Path(__file__).resolve().parents[2] / "buildroot-external/board/radxa/rock5b/patches"
+    applied = {}
+    for package in ("ffmpeg-rockchip", "rockchip-mpp"):
+        patches = sorted((board / package).glob("*.patch"))
+        if not patches:
+            raise ValueError(f"Missing Rock 5B source patches: {package}")
+        for patch in reversed(patches):
+            result = subprocess.run(
+                ["git", "apply", "--reverse", "--check", "--whitespace=nowarn", str(patch)],
+                cwd=builds[package], text=True, capture_output=True,
+                # A parent checkout makes git apply silently ignore package-relative paths.
+                env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(builds[package].resolve().parent)),
+            )
+            if result.returncode:
+                raise ValueError(f"Source patch not present in {package}: {patch.name}: {result.stderr.strip()}")
+        applied[package] = [patch.name for patch in patches]
+    return applied
+
+
+def check_kernel_config(output):
+    configs = [path for path in (output / "build").glob("linux-*/.config")
+               if not path.parent.name.startswith("linux-headers-")]
+    if not configs:
+        return "not configured; packages-only audit does not validate the kernel"
+    if len(configs) != 1:
+        raise ValueError(f"Expected one kernel configuration, got {len(configs)}")
+    config = configs[0].read_text()
+    for symbol in ("CONFIG_ROCKCHIP_MPP_SERVICE", "CONFIG_ROCKCHIP_MPP_VEPU2_JPEG"):
+        if not re.search(rf"^{symbol}=y$", config, re.M):
+            raise ValueError(f"Required JPEG kernel backend disabled: {symbol}")
+    return "MPP service and VEPU2 JPEG enabled; runtime capability not validated"
+
+
 def staging_root(output):
     # output/staging can be absent or point at the container's absolute /build path.
     roots = [path for path in (output / "host").glob("*/sysroot") if path.is_dir()]
@@ -177,6 +211,8 @@ def audit(output):
         if builds[name].name != f"{name}-{matches[0]}":
             raise ValueError(f"Build directory does not match pinned version: {builds[name].name}")
     check_components(builds["ffmpeg-rockchip"])
+    source_patches = check_source_patches(builds)
+    kernel_configuration = check_kernel_config(output)
     staging = staging_root(output)
     versions = {"rockchip_mpp": pc_version(staging, "rockchip_mpp"), "librga": pc_version(staging, "librga")}
     if versions != {"rockchip_mpp": "1.3.10", "librga": "1.10.6"}:
@@ -221,6 +257,8 @@ def audit(output):
     return {
         "builds": {name: path.name for name, path in builds.items()},
         "source_revisions": revisions,
+        "source_patches": source_patches,
+        "kernel_configuration": kernel_configuration,
         "ffmpeg_release": (builds["ffmpeg-rockchip"] / "RELEASE").read_text().strip(),
         "pkg_config_versions": versions,
         "components": list(COMPONENTS),

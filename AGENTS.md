@@ -4,7 +4,7 @@
 必须遵守的规则、改完如何验证，以及已经踩过的坑。技术细节不在这里展开，见
 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
-- 本文件最后核对：2026-12-08，对应分支 `rock5b-port` 的最新提交。
+- 本文件最后核对：2026-12-09，分支 `rock5b-port` 的 r2 发行修订；构建和发布结果以对应 CI 为准。
 - 本文件与代码不一致时，以代码和 CI 为准，并顺手修正本文件。
 
 ## 先读什么
@@ -33,14 +33,14 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 | 目标 | 具体要求 | 进度（2026-12-08） |
 |------|----------|--------------------|
 | 板级移植可用 | 内核、U-Boot、分区布局、启动脚本和构建配置齐全，能生成完整镜像 | 实机已从 eMMC 启动 |
-| 硬件能力可用 | 视频编解码（MPP）、2D 加速（RGA）、GPU、风扇温控、NPU 都能工作 | 既有驱动已编译；Frigate 容器已验证 NPU 推理、H.264 硬解及 RGA 过滤路径；GPU 已初始化、风扇已转动；本轮 RGA 回移未交叉编译，宿主媒体库、其他编解码、真正缩放与 GPU 渲染未实测 |
+| 硬件能力可用 | 视频编解码（MPP）、2D 加速（RGA）、GPU、风扇温控、NPU 都能工作 | 宿主 8bit H.264/HEVC/VP9/AV1 硬解、H.264/HEVC 硬编和真正 RGA 缩放已覆盖 1080p/2K/4K 短流；发现编码退出告警、MJPEG 失败及 RGA2 映射 EIO，修复需新镜像复验；Frigate NPU 推理、GPU 初始化、风扇转动已确认，GPU 渲染未验 |
 | 使用主线内核 | 不使用 Rockchip 的 BSP 内核，厂商驱动以补丁方式前向移植到主线 | 已采用 Linux 6.18.58 |
 | CI 可以在 fork 上独立运行 | 不依赖私有脚本仓库；只有完整镜像的签名需要密钥 | 已实现 |
-| 发布的镜像可以回滚 | 每个镜像都有签名、在线升级包和校验值；保留按日期命名的历史版本 | 既有流程已发布；本轮独立签名与唯一资产流程待完整 CI，实机 OTA/回滚未验 |
+| 发布的镜像可以回滚 | 每个镜像都有签名、在线升级包和校验值；保留按日期命名的历史版本 | 正式 r1 已构建发布，索引与资产摘要已核对；未独立下载完整 bundle 验签，实机 OTA/回滚未验 |
 | 自动跟进官方版本 | 官方发布新的正式版后，自动构建对应的 stable 镜像 | 已实现，尚未经历一次官方新版本 |
 | 修改范围受控 | 只新增 Rock 5B 相关内容，不改上游已有的板级目录 | 只改动了两个上游工作流和 `.gitignore` |
 | 文档齐全 | clone 之后可以快速修订和使用，AI 工具可以接手 | 已补齐；实机验证命令已覆盖 GPU、音频日志、NPU、编解码、风扇和网络 |
-| 实机验证通过 | 启动、网络、各项硬件功能和在线升级在板子上确认可用 | 已确认启动、网络、Home Assistant Core、Frigate NPU 推理、H.264 硬解、RGA 过滤路径、GPU 初始化和风扇转动；宿主媒体库、其他格式、编码、2K/4K、GPU 渲染和在线升级未验证 |
+| 实机验证通过 | 启动、网络、各项硬件功能和在线升级在板子上确认可用 | 已确认启动、网络、Home Assistant Core、Frigate NPU 推理、宿主 8bit 媒体短流基线、GPU 初始化和风扇转动；三个媒体修复、10bit/AFBC/并发/长稳、GPU 渲染和在线升级未验证 |
 
 判断一项改动是否符合这些目标时，可以用下面几条衡量：
 
@@ -67,17 +67,19 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 1. **新增板级内核补丁。** `buildroot-external/board/radxa/rock5b/patches/linux/` 下有两类
    补丁。109 个补丁 `rk3588-fwport-0001..0109` 来自上游 ysp 仓库，原样引入，没有逐个修改
    补丁原文。它们提供 RK3588 的视频编解码、图像增强、AV1 解码、RGA 驱动、IOMMU 支持，
-   以及这些驱动需要的设备树节点。另有 2 个本分支自己维护的补丁：`rock5b-0001` 给 ASoC
-   错误日志限速；`rock5b-0002` 定向回移官方 RGA 1.3.12/1.3.13 CSC 修复，报告版本 1.3.13。
+   以及这些驱动需要的设备树节点。另有 4 个本分支自己维护的补丁：`rock5b-0001` 给 ASoC
+   错误日志限速；`0002` 定向回移官方 RGA 1.3.12/1.3.13 CSC 修复，报告版本 1.3.13；
+   `0003` 增加 VEPU2 JPEG 后端；`0004` 为 RGA2 高地址 DMA-BUF 前置兼容性预检。
    RK3588 保留 8bit CSC 寄存器布局和 21bit offset，不启用新芯片的 10bit 能力；原有加固、
-   Linux 6.18.58、NPU 和用户态 librga 不变。新增补丁尚未交叉编译或实机验证。
+   Linux 6.18.58、NPU 和用户态 librga 不变。`0002` 已随 dev 镜像实测缩放；本轮新增
+   `0003/0004` 尚未交叉编译或实机验证。
    官方三个全局内核补丁（ipv6、vlan、btusb）保持原样，先于板级补丁应用。
 2. **追加内核配置片段。** 在官方基础配置和官方配置片段之后，追加板级的
    `kernel.config`，按功能分为以下几组：
 
    | 分组 | 主要选项 |
    |------|----------|
-   | 视频编解码（MPP） | `ROCKCHIP_MPP_SERVICE`、`ROCKCHIP_MPP_PROC_FS`、`ROCKCHIP_MPP_RKVENC2`、`ROCKCHIP_MPP_RKVDEC2`、`ROCKCHIP_MPP_IEP2`、`ROCKCHIP_MPP_AV1DEC` |
+   | 视频编解码（MPP） | `ROCKCHIP_MPP_SERVICE`、`ROCKCHIP_MPP_PROC_FS`、`ROCKCHIP_MPP_RKVENC2`、`ROCKCHIP_MPP_VEPU2_JPEG`、`ROCKCHIP_MPP_RKVDEC2`、`ROCKCHIP_MPP_IEP2`、`ROCKCHIP_MPP_AV1DEC` |
    | 2D 加速 | `ROCKCHIP_MULTI_RGA`、`ROCKCHIP_RGA_ASYNC`、`ROCKCHIP_RGA_DEBUG_FS` |
    | GPU | `DRM_PANTHOR`（编译为模块）；关闭主线的 Rocket NPU 驱动 `DRM_ACCEL_ROCKET` |
    | IOMMU 与内存共享 | `IOMMU_SUPPORT`、`IOMMU_API`、`IOMMU_DMA`、`ROCKCHIP_IOMMU`、`DMA_SHARED_BUFFER`、`DMA_CMA`（256 MB）、`DMABUF_HEAPS_SYSTEM`、`DMABUF_HEAPS_CMA` |
@@ -93,8 +95,12 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
    只给出警告。媒体产物另由 `.github/scripts/audit-rock5b-media.py` 在 `packages` 及以后阶段
    检查必选编解码组件、AArch64 ELF、必需 SONAME/依赖、目标 RGA 代码与来源一致性，
    以及实际库提供的 ABI 版本；RGA 比较代码/只读数据段以允许正常剥离符号。
-3. **更换设备树和引导固件。** 使用主线自带的 `rk3588-rock-5b` 设备树，没有单独的板级
-   设备树补丁；U-Boot 使用主线的 `rock5b-rk3588` 配置，ATF 和 DDR 初始化固件换成
+   板级 `patches/ffmpeg-rockchip/` 和 `patches/rockchip-mpp/` 由既有全局补丁目录应用；
+   审计反向检查实际源码已应用补丁，并隔离父 Git 仓库，避免嵌套构建缓存误通过。
+   已有内核配置时要求 MPP 服务和 VEPU2 JPEG 均为 `=y`；仅构建包不能证明内核后端可用。
+3. **选择设备树和引导固件。** 使用主线自带的 `rk3588-rock-5b` 设备树，媒体节点由上述
+   内核补丁调整；本轮 `0003` 仅原位重类型 JPEG core0，不新增重复 MMIO/MMU 所有者。
+   U-Boot 使用主线的 `rock5b-rk3588` 配置，ATF 和 DDR 初始化固件换成
    RK3588 的版本（`rk3588_bl31_v1.40.elf`、`rk3588_ddr_lp4_2112MHz_lp5_2736MHz_v1.12.bin`）。
    U-Boot 没有补丁。
 
@@ -148,9 +154,9 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 
 | 软件包 | 来源和固定版本 | 构建方式 | 说明 |
 |--------|----------------|----------|------|
-| `rockchip-mpp` | rockchip-linux/mpp，固定提交 `9b56348c`（非发布标签） | CMake 仅构建共享 MPP，依赖 `libdrm`、C++、线程 | 含 VP9/AV1 修复，pkg-config 仍报告 1.3.10；本轮尚待交叉编译与实机验收 |
+| `rockchip-mpp` | rockchip-linux/mpp，固定提交 `9b56348c`（非发布标签） | CMake 仅构建共享 MPP，依赖 `libdrm`、C++、线程 | 含 VP9/AV1 修复，pkg-config 仍报告 1.3.10；固定版本基线已实测，本轮 JPEG 选择修复待新镜像复验 |
 | `librga` | airockchip/librga，提交 `2b32edcb`（版本 1.10.6） | 直接安装上游的预编译库和头文件，并自行生成 `librga.pc` | 2D 加速的用户态库。该版本没有发布标签，所以固定到提交 |
-| `ffmpeg-rockchip` | nyanmisaka/ffmpeg-rockchip，8.1 维护提交 `3214b34b`（RELEASE 8.1.3） | 从源码编译，显式依赖 MPP、RGA、libdrm、zlib，关闭外部库自动探测 | 必选 H.264/HEVC/VP9/AV1 硬解、H.264/HEVC 硬编及 RGA 过滤器；与 Buildroot FFmpeg 互斥，本轮尚未实测 |
+| `ffmpeg-rockchip` | nyanmisaka/ffmpeg-rockchip，8.1 维护提交 `3214b34b`（RELEASE 8.1.3） | 从源码编译，显式依赖 MPP、RGA、libdrm、zlib，关闭外部库自动探测 | 必选 H.264/HEVC/VP9/AV1 硬解、H.264/HEVC/MJPEG 硬编及 RGA 过滤器；与 Buildroot FFmpeg 互斥，H26x 基线已实测，本轮帧生命周期与 MJPEG 修复待新镜像复验 |
 | `rknpu` | lurenJBD/rk3588-rknn-core，提交 `a6bcdb12` | 作为树外内核模块，针对镜像内核编译 | NPU 内核驱动，加载后表现为一个额外的 `/dev/dri/card*`，不创建 `/dev/rknpu` |
 | `librknnrt` | airockchip/rknn-toolkit2，标签 `v2.3.2` | 只下载运行库、头文件和许可证共 5 个文件，直接安装 | NPU 用户态运行库。**可选，默认未启用**，由应用容器自带 |
 
@@ -355,7 +361,7 @@ python3 -m unittest discover -s .github/tests -v
   寄存器会返回 `Bad address`，镜像里也没有 `devmem`。需要引脚电平这类信息时，请用户用
   万用表或示波器测量。
 
-## 当前状态（2026-12-08）
+## 当前状态（2026-12-09）
 
 - 提交 `efcd3a5` 构建的镜像（运行编号 `47650467426`）已在实机上从 eMMC 启动，有线网络和
   Home Assistant Core（2026.12.0）正常。启动修复（RK806 的 SPI 驱动）由此确认有效。
@@ -380,28 +386,60 @@ python3 -m unittest discover -s .github/tests -v
   独立 runner 以发行版 RAUC 签名并验签后发布；通道和并发均检查全部 push 提交；
   渠道资产/清单按 run/attempt 唯一命名，历史标签使用当前发布 attempt，发布禁止同名覆盖。
   完整版本化 Release 保留不动；不完整且已有资产时要求明确恢复，不混合新旧产物。
-  延迟签名变量在 builder sudo 之后设置。新签名发布流程尚未经过完整 CI 验收。
+  延迟签名变量在 builder sudo 之后设置。正式 r1 已使用该流程构建发布，实机 OTA 未验。
   私钥未进入普通构建树、Docker context 或 builder 挂载；签名任务仍信任审核过的仓库代码。
 - 既有提交 `92c40b4` 的 `rock5b-kernel-verify`（`47966602586`）和完整镜像构建
   （`47966602564`）均已成功。编译全部模块修复了之前的 Panthor 链接失败。
-  这些结果不覆盖本轮 FFmpeg/MPP、RGA 定向回移和签名发布隔离，仍需新的 `packages`、
-  `kernel`、`full` CI 以及实机验收；推送和本地测试通过不等于构建或发布完成。
+  后续 `48035410700` 已构建宿主媒体基线，正式 r1 由 `48059357449` 发布。
+  本轮 FFmpeg 生命周期、VEPU2 JPEG 和 RGA2 预检补丁已在工作区实现。复审发现的
+  FFmpeg 无界积累/空队列无限等待已改为满 cap 先排旧包、当前输入成功提交和有限等待；
+  JPEG 已要求单次完整寄存器镜像及最终格式/stride/旋转下完整输入 DMA 范围和 pin 校验。
+  新增真实 legacy 框架和固定 HAL 负例，独立复核未发现新的确定 P1/P2。
+  2026-12-09 当前工作区全仓 166 项回归通过，无失败或跳过，其中 FFmpeg 3 项、JPEG 8 项、
+  RGA CSC/staging 9 项、媒体审计 10 项；宿主 OTA 21 项、Unix socket 服务 21 项及固定
+  Supervisor 源码契约 18 项通过，不等于真实容器、HA 界面或板端升级验收。
+  固定 MPP HAL 联测依赖本机缓存，新 CI 缺少缓存时会跳过，不能声称相同覆盖。
+  发布前 OS/媒体独立复审未发现新的确定 P1/P2；已补齐最终 rootfs 的 Python、OTA 服务
+  启用链接及 Supervisor 扩展文件/内容/执行权限门禁，签名流程保持不变。
+  用户已授权本轮提交、推送到 fork 及正式 r2 完整构建，提交需带
+  `[release:stable] [stage:full] [upstream:18.5]`。仍需新的 `packages`、`kernel`、
+  `full` CI 及新镜像实机验收；以实际运行和五项发行资产确认完成，不以推送代替发布。
 - RGA 回移已在重建的 RGA 子树上通过双引擎应用和 host C sanitizer；另以临时测试证书、
   隔离解包的发行版 RAUC 1.15.1 完成合成载荷 verity 打包、双重验签和两套清单校验。
   不使用正式私钥，不代表新 ubuntu-24.04 CI 工具版本、完整镜像或实机 OTA 已验收。
 - 宿主发行已增加四段数字版本和独立 OTA 工具：官方 `18.5` + 修订 `r1` 对应
   `18.5.0.1`、标签 `rock5b-18.5-r1`。`haos-rock5b-update` 只自动检查本 fork 的
   完整版本化 stable Release，安装需明确输入版本确认，成功后不自动重启。
-  Core、Supervisor、官方插件及加载项保留原更新通道，不修改 Supervisor 容器或共享索引；
-  `ha os update` 不是自有 OTA 的安装入口。索引与宿主工具、RAUC JSON/flock 配置已实现，
-  完整镜像及实机 OTA/回滚仍未验收。kernel/rootfs 是 A/B，boot/DTB/SPL 共享，不能承诺完整回滚。
-  初次迁移、命令和安全边界见板级 README「独立宿主 OTA」。
+  r1 未接管正常 OS 入口，不能用其旧 HA 按钮自举发现 r2。工作区已增加持久化只读
+  启动扩展和宿主校验服务，覆盖 HA OS 按钮、`ha os update` 及 Supervisor OS API；
+  正常入口只允许本 fork 的兼容正式镜像，忽略旧官方 `ota` 缓存与升级 map。
+  Core、Supervisor、官方插件和加载项的版本/镜像来源仍官方。扩展不是官方支持接口；
+  服务失败只拒绝 OS，安装函数契约不兼容则拒绝无保护启动，需审查后恢复 Supervisor。
+  复审发现明文桥接 HTTP 可被加载项冒充，已移除 TCP 通道，改为仅监听
+  `/run/supervisor/rock5b-ota.sock`（生产 root/0600 并核查 peer UID）；Supervisor 固定
+  UnixConnector、禁用代理，socket 失败不回退网络。宿主使用 Buildroot 固定 Python 3，
+  启动时序仍未板测；有宿主 root/Docker/该挂载权限的加载项不属于此隔离保证。
+  已有 Core 镜像的只读禁网容器内，以真实 aiohttp 3.14.5 联测生产 Unix 服务，验证
+  peer UID/0600、代理/DNS 隔离、ready/socket 失败拒绝安装与清理；校验 helper 和 RAUC
+  仍为替身，不代表正式 Supervisor、HA 界面或板端验收。
+  正常安装与独立工具共用 `/run/supervisor/rock5b-update.lock`，持锁到安装结束；
+  服务完整校验大小/SHA/签名/compatible/版本/verity，Supervisor 二验传输与安装前槽位。
+  工作区修订号已递增为 r2（18.5.0.2），未构建或发布，不覆盖 r1。r1 状态保持如下：
+  `18.5.0.1`（overlay `1a44384`）已由运行 `48059357449` 构建发布，五项资产及 OTA 索引与
+  GitHub 摘要/清单一致，记录的证书指纹匹配正式证书；未下载完整 bundle 独立验签，实机
+  OTA/回滚未验。此版本不含本轮三个媒体修复。kernel/rootfs 是 A/B，boot/DTB/SPL 共享，
+  不能承诺完整回滚。
+  初次迁移、命令和安全边界见板级 README「宿主 OTA」。真实容器、HA 界面及板端升级未验。
 
 未完成的事项：
 
-- GPU 渲染、宿主媒体库、HEVC/VP9/AV1 解码、H.264/HEVC 编码、2K/4K 和在线升级未验证。
-  NPU 推理、H.264 硬解及 RGA 过滤路径已在 Frigate 0.18.4 容器中测试（2026-12-08）；
-  输入输出同为 768×432，不证明真正变尺寸缩放。Frigate 不使用 GPU，也没有修改其代码。
+- 宿主媒体基线已在 `18.5.dev480354107000001` 实测：四解码 × 三分辨率 12 项、H26x
+  CBR/VBR 编码 8 项及复测、四解码 × 两编码 × 三分辨率缩放 24 项和三个强制 RGA 核通过。
+  仅 8bit NV12 linear、AFBC off、每项 180 帧短流；每次编码退出仍有 4 条 MPP 内存池告警，
+  MJPEG 640×480 编码失败，RGA2 通过 DMA32 staging 成功但仍有映射 EIO 与 CPU 复制。
+  本轮三个修复需新镜像实测；10bit/AFBC/4K60/并发/长稳、GPU 渲染和在线升级仍未验证。
+  NPU 推理、H.264 硬解及同尺寸 RGA 路径此前已在 Frigate 0.18.4 容器中测试；
+  不把容器结果当作宿主测试。Frigate 不使用 GPU，也没有修改其代码。
 - GPU 驱动加载之后，NPU 的设备节点是 `card2`（内核日志 `on minor 2` 已确认）和
   `renderD129`（按排除法，还没有直接核对）。
 - 板级 README 的验证命令按功能分组；状态查询只读，媒体测试、采样间隔及风扇设定会写入，

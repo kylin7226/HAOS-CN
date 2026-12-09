@@ -141,7 +141,7 @@ class PackagingTests(unittest.TestCase):
         for option in ("--disable-autodetect", '--host-cc="$(HOSTCC)"', "--disable-stripping", "--fatal-warnings",
                        "--enable-pthreads", "--enable-zlib", "--enable-rkmpp", "--enable-rkrga",
                        "--enable-decoder=h264_rkmpp,hevc_rkmpp,vp9_rkmpp,av1_rkmpp",
-                       "--enable-encoder=h264_rkmpp,hevc_rkmpp", "--enable-filter=scale_rkrga,vpp_rkrga"):
+                       "--enable-encoder=h264_rkmpp,hevc_rkmpp,mjpeg_rkmpp", "--enable-filter=scale_rkrga,vpp_rkrga"):
             self.assertIn(option, ffmpeg)
         dependencies = re.search(r"^FFMPEG_ROCKCHIP_DEPENDENCIES = (.+)$", ffmpeg, re.M)[1].split()
         self.assertEqual(set(dependencies), {"rockchip-mpp", "librga", "libdrm", "zlib", "host-pkgconf"})
@@ -203,7 +203,9 @@ class PackagingTests(unittest.TestCase):
 class PatchSeriesTests(unittest.TestCase):
     # Patches of this port itself, applied after the vendored ysp series.
     OWN_PATCHES = ["rock5b-0001-ASoC-rate-limit-the-error-message-of-snd_soc_ret.patch",
-                   "rock5b-0002-video-rockchip-rga-backport-1.3.13-for-RK3588.patch"]
+                   "rock5b-0002-video-rockchip-rga-backport-1.3.13-for-RK3588.patch",
+                   "rock5b-0003-media-rockchip-add-rk3588-vepu2-jpeg.patch",
+                   "rock5b-0004-video-rockchip-rga-preflight-dma32-staging.patch"]
 
     def test_vendored_series_is_complete_and_in_order(self):
         patches = sorted(PATCHES.iterdir())
@@ -305,13 +307,26 @@ class WorkflowTests(unittest.TestCase):
             result = run("bash", "-c", script, env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Missing Rock 5B host OTA file", result.stdout)
-            for name in ("sbin/haos-rock5b-update", "lib/haos-rock5b-update/ota.jq",
-                         "lib/systemd/system/haos-rock5b-update.service", "lib/systemd/system/haos-rock5b-update.timer"):
+            ota_files = ("sbin/haos-rock5b-update", "sbin/haos-supervisor",
+                         "lib/haos-rock5b-update/ota.jq", "lib/haos-rock5b-update/bootstrap.py",
+                         "lib/haos-rock5b-update/runtime.py", "lib/haos-rock5b-update/server.py",
+                         "lib/haos-rock5b-update/supervisor-run", "lib/systemd/system/haos-rock5b-ota.service",
+                         "lib/systemd/system/haos-rock5b-update.service", "lib/systemd/system/haos-rock5b-update.timer")
+            overlay = ROOT / "buildroot-external/board/radxa/rock5b/rootfs-overlay/usr"
+            for name in ota_files:
                 path = base / "target/usr" / name
+                source = overlay / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("host OTA fixture")
+                path.write_bytes(source.read_bytes())
+                path.chmod(source.stat().st_mode & 0o777)
+            python = base / "target/usr/bin/python3"
+            python.parent.mkdir()
+            python.write_text("host Python fixture")
+            python.chmod(0o755)
+            ota_link = base / "target/usr/lib/systemd/system/multi-user.target.wants/haos-rock5b-ota.service"
+            ota_link.parent.mkdir()
+            ota_link.symlink_to("../haos-rock5b-ota.service")
             tool = base / "target/usr/sbin/haos-rock5b-update"
-            tool.chmod(0o755)
             fw_printenv = base / "target/usr/sbin/fw_printenv"
             fw_printenv.write_text("U-Boot environment reader fixture")
             fw_printenv.chmod(0o755)
@@ -322,12 +337,42 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("flock is missing", result.stdout)
             flock = base / "target/usr/bin/flock"
-            flock.parent.mkdir()
+            flock.parent.mkdir(exist_ok=True)
             flock.write_text("host OTA lock fixture")
             result = run("bash", "-c", script, env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("flock is missing", result.stdout)
             flock.chmod(0o755)
+            result = run("bash", "-c", script, env=env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for name in ota_files + ("bin/python3",):
+                with self.subTest(missing=name):
+                    path = base / "target/usr" / name
+                    hidden = path.with_name(path.name + ".hidden")
+                    path.rename(hidden)
+                    self.assertNotEqual(run("bash", "-c", script, env=env).returncode, 0)
+                    hidden.rename(path)
+            for name in ("bin/python3", "sbin/haos-supervisor", "lib/haos-rock5b-update/supervisor-run"):
+                with self.subTest(non_executable=name):
+                    path = base / "target/usr" / name
+                    mode = path.stat().st_mode & 0o777
+                    path.chmod(0o644)
+                    self.assertNotEqual(run("bash", "-c", script, env=env).returncode, 0)
+                    path.chmod(mode)
+            runtime = base / "target/usr/lib/haos-rock5b-update/runtime.py"
+            original_runtime = runtime.read_bytes()
+            runtime.write_bytes(original_runtime + b"\n")
+            result = run("bash", "-c", script, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("differs from the reviewed overlay", result.stdout)
+            runtime.write_bytes(original_runtime)
+            ota_link.unlink()
+            ota_link.symlink_to("../haos-rock5b-update.service")
+            result = run("bash", "-c", script, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("verified OS update service is not enabled", result.stdout)
+            ota_link.unlink()
+            ota_link.symlink_to("../haos-rock5b-ota.service")
             result = run("bash", "-c", script, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             tool.chmod(0o644)
@@ -374,7 +419,7 @@ class WorkflowTests(unittest.TestCase):
             result = run("bash", "-c", script)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             for symbol in ("BR2_PACKAGE_ROCKCHIP_MPP", "BR2_PACKAGE_LIBRGA", "BR2_PACKAGE_FFMPEG_ROCKCHIP",
-                           "BR2_PACKAGE_RAUC_JSON", "BR2_PACKAGE_UTIL_LINUX_BINARIES"):
+                           "BR2_PACKAGE_RAUC_JSON", "BR2_PACKAGE_UTIL_LINUX_BINARIES", "BR2_PACKAGE_PYTHON3"):
                 with self.subTest(symbol=symbol):
                     config.write_text(original.replace(f"{symbol}=y\n", ""))
                     result = run("bash", "-c", script)
@@ -544,7 +589,15 @@ class MediaAuditTests(unittest.TestCase):
                 package = root / "buildroot-external/package" / name
                 package.mkdir(parents=True)
                 (package / f"{name}.mk").write_text(f"{name.upper().replace('-', '_')}_VERSION = test\n")
-                (output / "build" / f"{name}-test").mkdir(parents=True)
+                build = output / "build" / f"{name}-test"
+                build.mkdir(parents=True)
+                if name != "librga":
+                    patches = root / "buildroot-external/board/radxa/rock5b/patches" / name
+                    patches.mkdir(parents=True)
+                    (patches / "0001-test.patch").write_text(
+                        "diff --git a/fix.c b/fix.c\n--- a/fix.c\n+++ b/fix.c\n"
+                        "@@ -1 +1 @@\n-old\n+fixed\n")
+                    (build / "fix.c").write_text("fixed\n")
             ffmpeg = output / "build/ffmpeg-rockchip-test"
             (ffmpeg / "config_components.h").write_text("".join(f"#define CONFIG_{name} 1\n" for name in self.audit.COMPONENTS))
             (ffmpeg / "config.h").write_text("".join(f"#define CONFIG_{name} 1\n" for name in ("RKMPP", "RKRGA", "LIBDRM")))
@@ -596,6 +649,16 @@ class MediaAuditTests(unittest.TestCase):
                 self.assertEqual(result["ffmpeg_release"], "8.1.3")
                 self.assertEqual(result["source_revisions"]["librga"], "test")
                 self.assertIn("not performed", result["hardware_validation"])
+                self.assertEqual(result["source_patches"], {
+                    "ffmpeg-rockchip": ["0001-test.patch"], "rockchip-mpp": ["0001-test.patch"],
+                })
+                for name in ("ffmpeg-rockchip", "rockchip-mpp"):
+                    source = output / "build" / f"{name}-test" / "fix.c"
+                    with self.subTest(unpatched_source=name):
+                        source.write_text("old\n")
+                        with self.assertRaisesRegex(ValueError, f"Source patch not present in {name}"):
+                            self.audit.audit(output)
+                        source.write_text("fixed\n")
                 (output / "staging").symlink_to("/build/output/host/aarch64-buildroot-linux-gnu/sysroot")
                 self.assertEqual(self.audit.audit(output)["source_revisions"], result["source_revisions"])
                 for name in sonames:
@@ -621,6 +684,66 @@ class MediaAuditTests(unittest.TestCase):
                 (headers / "im2d.h").write_text("wrong version")
                 with self.assertRaisesRegex(ValueError, "header differs"):
                     self.audit.audit(output)
+
+    def test_jpeg_kernel_configuration_gate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            self.assertIn("packages-only", self.audit.check_kernel_config(output))
+            headers = output / "build/linux-headers-6.18.58/.config"
+            headers.parent.mkdir(parents=True)
+            headers.write_text("CONFIG_ROCKCHIP_MPP_SERVICE=y\n")
+            self.assertIn("packages-only", self.audit.check_kernel_config(output))
+            config = output / "build/linux-6.18.58/.config"
+            config.parent.mkdir()
+            required = ("CONFIG_ROCKCHIP_MPP_SERVICE", "CONFIG_ROCKCHIP_MPP_VEPU2_JPEG")
+            contents = "".join(f"{symbol}=y\n" for symbol in required)
+            config.write_text(contents)
+            self.assertIn("VEPU2 JPEG enabled", self.audit.check_kernel_config(output))
+            for symbol in required:
+                for value in ("m", "n"):
+                    with self.subTest(symbol=symbol, value=value):
+                        config.write_text(contents.replace(f"{symbol}=y", f"{symbol}={value}"))
+                        with self.assertRaisesRegex(ValueError, symbol):
+                            self.audit.check_kernel_config(output)
+            second = output / "build/linux-old/.config"
+            second.parent.mkdir()
+            second.write_text(contents)
+            with self.assertRaisesRegex(ValueError, "kernel configuration, got 2"):
+                self.audit.check_kernel_config(output)
+
+    def test_source_patch_gate_inside_parent_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = run("git", "init", "-q", str(root))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            script = root / ".github/scripts/audit-rock5b-media.py"
+            builds = {}
+            for name in ("ffmpeg-rockchip", "rockchip-mpp"):
+                patches = root / "buildroot-external/board/radxa/rock5b/patches" / name
+                patches.mkdir(parents=True)
+                (patches / "0001-test.patch").write_text(
+                    "diff --git a/fix.c b/fix.c\n--- a/fix.c\n+++ b/fix.c\n"
+                    "@@ -1 +1 @@\n-old\n+fixed\n")
+                builds[name] = root / "output/build" / name
+                builds[name].mkdir(parents=True)
+                (builds[name] / "fix.c").write_text("fixed\n")
+            with mock.patch.object(self.audit, "__file__", str(script)):
+                self.assertEqual(set(self.audit.check_source_patches(builds)), set(builds))
+                for name, build in builds.items():
+                    with self.subTest(package=name):
+                        source = build / "fix.c"
+                        source.write_text("old\n")
+                        with self.assertRaisesRegex(ValueError, f"Source patch not present in {name}"):
+                            self.audit.check_source_patches(builds)
+                        self.assertEqual(source.read_text(), "old\n")
+                        source.write_text("fixed\n")
+
+    def test_missing_board_source_patches_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / ".github/scripts/audit-rock5b-media.py"
+            with mock.patch.object(self.audit, "__file__", str(script)):
+                with self.assertRaisesRegex(ValueError, "Missing Rock 5B source patches: ffmpeg-rockchip"):
+                    self.audit.check_source_patches({})
 
     def test_sysroot_selection_rejects_missing_or_ambiguous_toolchains(self):
         with tempfile.TemporaryDirectory() as tmp:

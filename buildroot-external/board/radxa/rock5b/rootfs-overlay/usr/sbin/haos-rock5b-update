@@ -5,7 +5,7 @@ repository=kylin7226/HAOS-CN
 os_release=/usr/lib/os-release
 library=/usr/lib/haos-rock5b-update
 state=/mnt/data/rock5b-update
-lock=/run/haos-rock5b-update.lock
+lock=/run/supervisor/rock5b-update.lock
 keyring=/etc/rauc/keyring.pem
 boot_id=/proc/sys/kernel/random/boot_id
 
@@ -27,15 +27,15 @@ fetch() {
 }
 
 usage() {
-    fail 'Usage: haos-rock5b-update check | status | install VERSION'
+    fail 'Usage: haos-rock5b-update check | status | install VERSION | prepare VERSION | ready'
 }
 
 [ "$#" -ge 1 ] || usage
 command=$1
 requested=
 case "$command" in
-    check|status) [ "$#" -eq 1 ] || usage ;;
-    install) [ "$#" -eq 2 ] || usage; requested=$2 ;;
+    check|status|ready) [ "$#" -eq 1 ] || usage ;;
+    install|prepare) [ "$#" -eq 2 ] || usage; requested=$2 ;;
     *) usage ;;
 esac
 [ "$(id -u)" = 0 ] || fail 'Run this tool as root on the HAOS host.'
@@ -43,9 +43,10 @@ esac
 [ "${ID:-}" = haos ] && [ "${VARIANT_ID:-}" = rock5b ] || fail 'This tool only updates HAOS on Rock 5B.'
 current=${VERSION_ID:?}
 json '$value | version_key' -en --arg value "$current" >/dev/null
-if [ -n "$requested" ]; then
-    json '$value | test("^[0-9]+\\.[0-9]+\\.[0-9]+\\.[1-9][0-9]*$")' \
+if [ "$command" = install ] || [ "$command" = prepare ]; then
+    json '$value | test("^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.[1-9][0-9]*$")' \
         -en --arg value "$requested" >/dev/null || fail 'Use a four-section stable version.'
+    json '$value | version_key' -en --arg value "$requested" >/dev/null
 fi
 [ ! -L "$state" ] || fail 'Unsafe update state directory.'
 mkdir -p "$state"
@@ -66,12 +67,38 @@ if [ "$command" = status ]; then
     exit 0
 fi
 
-exec 9>"$lock"
-flock -n 9 || fail 'Another Rock 5B update operation is running.'
+if [ "$command" = check ] || [ "$command" = install ]; then
+    exec 9>"$lock"
+    flock -n 9 || fail 'Another Rock 5B update operation is running.'
+fi
 umask 077
 work=$(mktemp -d "$state/work.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
+
+ready() {
+    [ "$(busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation)" = 's "idle"' ] \
+        || fail 'RAUC is busy; retry after its current operation completes.'
+    rauc status --output-format=json >"$work/slots.json"
+    json 'boot_ready' -e "$work/slots.json" >/dev/null \
+        || fail 'Boot slot is not healthy or an update already awaits reboot.'
+    boot_name=$(jq -er '. as $status | .slots[] | to_entries[] | select(.key == $status.boot_primary)
+        | .value.bootname | select(. == "A" or . == "B")' "$work/slots.json")
+    # U-Boot reports good with attempts left; mark-good restores the full count of 3.
+    attempts=$(fw_printenv -n "BOOT_${boot_name}_LEFT") || fail 'Cannot read U-Boot boot confirmation state.'
+    [ "$attempts" = 3 ] || fail 'Boot slot has not completed mark-good; refusing to overwrite the rollback slot.'
+    if [ -f "$state/pending.json" ]; then
+        jq -e --arg boot "$(cat "$boot_id")" '.boot_id != $boot' "$state/pending.json" >/dev/null \
+            || fail 'An installed update already awaits reboot.'
+    fi
+}
+if [ "$command" = ready ]; then
+    ready
+    exit 0
+fi
+if [ "$command" = install ] || [ "$command" = prepare ]; then
+    ready
+fi
 
 page=1
 : >"$work/releases.jsonl"
@@ -100,7 +127,7 @@ while IFS= read -r release; do
     fi
 done <"$work/candidates.jsonl"
 if [ "$selected" = false ]; then
-    [ "$command" != install ] || fail 'Requested version is unavailable, not newer, or outside the supported upgrade path.'
+    [ "$command" = check ] || fail 'Requested version is unavailable, not newer, or outside the supported upgrade path.'
     printf 'null\n' >"$work/index.json"
 fi
 jq -n --arg current "$current" --arg checked "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -115,26 +142,11 @@ fi
 
 version=$(jq -r '.version' "$work/index.json")
 [ "$version" = "$requested" ] || fail 'Selected version does not match the request.'
-ready() {
-    [ "$(busctl get-property de.pengutronix.rauc / de.pengutronix.rauc.Installer Operation)" = 's "idle"' ] \
-        || fail 'RAUC is busy; retry after its current operation completes.'
-    rauc status --output-format=json >"$work/slots.json"
-    json 'boot_ready' -e "$work/slots.json" >/dev/null \
-        || fail 'Boot slot is not healthy or an update already awaits reboot.'
-    boot_name=$(jq -er '. as $status | .slots[] | to_entries[] | select(.key == $status.boot_primary)
-        | .value.bootname | select(. == "A" or . == "B")' "$work/slots.json")
-    # U-Boot reports good with attempts left; mark-good restores the full count of 3.
-    attempts=$(fw_printenv -n "BOOT_${boot_name}_LEFT") || fail 'Cannot read U-Boot boot confirmation state.'
-    [ "$attempts" = 3 ] || fail 'Boot slot has not completed mark-good; refusing to overwrite the rollback slot.'
-    if [ -f "$state/pending.json" ]; then
-        jq -e --arg boot "$(cat "$boot_id")" '.boot_id != $boot' "$state/pending.json" >/dev/null \
-            || fail 'An installed update already awaits reboot.'
-    fi
-}
-ready
-printf 'Install host OS %s? Shared boot/SPL are not protected by A/B rollback.\nType %s to confirm: ' "$version" "$version"
-IFS= read -r answer || fail 'Installation cancelled.'
-[ "$answer" = "$version" ] || fail 'Installation cancelled.'
+if [ "$command" = install ]; then
+    printf 'Install host OS %s? Shared boot/SPL are not protected by A/B rollback.\nType %s to confirm: ' "$version" "$version"
+    IFS= read -r answer || fail 'Installation cancelled.'
+    [ "$answer" = "$version" ] || fail 'Installation cancelled.'
+fi
 bundle=$(jq -r '.bundle.name' "$work/index.json")
 size=$(jq -r '.bundle.size' "$work/index.json")
 checksum=$(jq -r '.bundle.sha256' "$work/index.json")
@@ -147,6 +159,10 @@ jq -e --arg version "$version" \
     '.compatible == "haos-rock5b" and .version == $version and .format == "verity"' \
     "$work/manifest.json" >/dev/null || fail 'Signed bundle manifest does not match the selected update.'
 ready
+if [ "$command" = prepare ]; then
+    cat "$work/update.raucb"
+    exit 0
+fi
 rauc install "$work/update.raucb"
 jq -n --arg version "$version" --arg boot "$(cat "$boot_id")" \
     '{version: $version, boot_id: $boot}' >"$work/pending.json"

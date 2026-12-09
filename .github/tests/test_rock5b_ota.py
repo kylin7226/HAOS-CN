@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -11,7 +12,7 @@ from test_rock5b import ROOT, run
 OVERLAY = ROOT / "buildroot-external/board/radxa/rock5b/rootfs-overlay"
 TOOL = OVERLAY / "usr/sbin/haos-rock5b-update"
 LIBRARY = OVERLAY / "usr/lib/haos-rock5b-update"
-BUNDLE = b"synthetic signed bundle fixture"
+BUNDLE = b"synthetic signed bundle fixture\x00\xff\n\x80"
 MOCK = '''#!/usr/bin/python3
 import json, os, pathlib, sys
 base = pathlib.Path(os.environ["OTA_FIXTURE"])
@@ -37,6 +38,8 @@ elif name == "curl":
     else:
         source = base / "bundle.raucb"
     pathlib.Path(args[args.index("--output") + 1]).write_bytes(source.read_bytes())
+    if source.name == "bundle.raucb" and (base / "download-pending").exists():
+        (base / "state/pending.json").write_text(json.dumps({"boot_id": "first-boot", "version": "18.5.0.1"}))
 elif name == "busctl":
     print('s "busy"' if (base / "busy").exists() else 's "idle"')
 elif name == "fw_printenv":
@@ -79,14 +82,14 @@ def release(upstream="18.5", revision=1):
     return entry, index
 
 
-class HostOtaTests(unittest.TestCase):
+class HostOtaFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="rock5b-ota-TEST-")
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
         self.bin = self.base / "bin"
         self.bin.mkdir()
-        for name in ("id", "curl", "rauc", "busctl", "fw_printenv"):
+        for name in ("id", "curl", "rauc", "busctl", "fw_printenv", "reboot", "systemctl", "ha"):
             path = self.bin / name
             path.write_text(MOCK)
             path.chmod(0o755)
@@ -95,7 +98,7 @@ class HostOtaTests(unittest.TestCase):
         replacements = {"os_release=/usr/lib/os-release": f"os_release={self.base}/os-release",
                         "library=/usr/lib/haos-rock5b-update": f"library={LIBRARY}",
                         "state=/mnt/data/rock5b-update": f"state={self.base}/state",
-                        "lock=/run/haos-rock5b-update.lock": f"lock={self.base}/lock",
+                        "lock=/run/supervisor/rock5b-update.lock": f"lock={self.base}/lock",
                         "keyring=/etc/rauc/keyring.pem": f"keyring={self.base}/TEST-keyring.pem",
                         "boot_id=/proc/sys/kernel/random/boot_id": f"boot_id={self.base}/boot-id"}
         for old, new in replacements.items():
@@ -131,6 +134,9 @@ class HostOtaTests(unittest.TestCase):
     def invoke(self, *args, answer=""):
         return run("sh", str(self.tool), *args, input=answer, env=self.env)
 
+    def invoke_bytes(self, *args):
+        return subprocess.run(["sh", str(self.tool), *args], input=b"", capture_output=True, env=self.env)
+
     def calls(self):
         path = self.base / "calls.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -138,6 +144,8 @@ class HostOtaTests(unittest.TestCase):
     def status(self):
         return json.loads((self.base / "state/status.json").read_text())
 
+
+class HostOtaTests(HostOtaFixture):
     def test_check_and_status_never_install_or_reboot(self):
         result = self.invoke("check")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -324,6 +332,107 @@ class HostOtaTests(unittest.TestCase):
         self.assertEqual(self.invoke("check").returncode, 0)
         self.assertIsNone(json.loads(self.invoke("status").stdout)["reboot_pending_version"])
         self.assertIsNone(self.status()["candidate"])
+
+    def test_prepare_returns_only_original_binary_without_install_or_prompt(self):
+        result = self.invoke_bytes("prepare", "18.5.0.1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, BUNDLE)
+        self.assertFalse((self.base / "installed").exists())
+        self.assertFalse((self.base / "state/pending.json").exists())
+        self.assertFalse(any(call[0] in ("reboot", "systemctl", "ha") or
+                             (call[0] == "rauc" and "install" in call) for call in self.calls()))
+        calls = self.calls()
+        gates = [i for i, call in enumerate(calls) if call[0] == "busctl"]
+        downloads = [i for i, call in enumerate(calls) if call[0] == "curl"]
+        self.assertEqual(len(gates), 2)
+        self.assertLess(gates[0], downloads[0])
+        self.assertGreater(gates[1], downloads[-1])
+        self.assertEqual(list((self.base / "state").glob("work.*")), [])
+
+    def test_prepare_validation_failures_emit_no_bundle_bytes(self):
+        _, original = release()
+        manifest = {"compatible": "haos-rock5b", "version": "18.5.0.1", "format": "verity"}
+        for case in ("hash", "untrusted", "board", "version", "format", "missing",
+                     "short", "pending", "download-pending", "malformed-pending", "network"):
+            with self.subTest(case=case):
+                self.write("rock5b-18.5-r1.json", original)
+                self.write("page1.json", self.entries)
+                self.write("manifest.json", manifest)
+                (self.base / "bundle.raucb").write_bytes(BUNDLE)
+                for name in ("untrusted", "download-pending", "network-fail", "state/pending.json"):
+                    (self.base / name).unlink(missing_ok=True)
+                if case == "hash":
+                    self.write("rock5b-18.5-r1.json", dict(original, bundle=dict(original["bundle"], sha256="0" * 64)))
+                elif case == "untrusted":
+                    (self.base / "untrusted").touch()
+                elif case in ("board", "version", "format"):
+                    key, value = {"board": ("compatible", "haos-green"), "version": ("version", "18.5.0.2"),
+                                  "format": ("format", "plain")}[case]
+                    self.write("manifest.json", dict(manifest, **{key: value}))
+                elif case == "missing":
+                    self.write("page1.json", [])
+                elif case == "short":
+                    (self.base / "bundle.raucb").write_bytes(BUNDLE[:-1])
+                elif case in ("pending", "malformed-pending"):
+                    (self.base / "state").mkdir(exist_ok=True)
+                    self.write("state/pending.json", {"boot_id": "first-boot", "version": "18.5.0.1"})
+                    if case == "malformed-pending":
+                        (self.base / "state/pending.json").write_text("invalid")
+                else:
+                    (self.base / ("network-fail" if case == "network" else case)).touch()
+                result = self.invoke_bytes("prepare", "18.5.0.1")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertFalse((self.base / "installed").exists())
+                self.assertEqual(list((self.base / "state").glob("work.*")), [])
+
+    def test_prepare_requires_strict_newer_supported_version(self):
+        for version in ("", "18.5", "18.5.0.0", "18.05.0.1", "18.5.0.65536", "65536.5.0.1", "18.5.0.1;id"):
+            with self.subTest(version=version):
+                count = len(self.calls())
+                result = self.invoke_bytes("prepare", version)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertFalse(any(call[0] == "curl" for call in self.calls()[count:]))
+        for current, requested in (("18.5.0.1", "18.5.0.1"), ("18.6", "18.5.0.1"),
+                                   ("18.4", "18.5.0.1"), ("18.5", "19.0.0.1")):
+            with self.subTest(current=current, requested=requested):
+                self.current(current)
+                self.add_release("19.0")
+                result = self.invoke_bytes("prepare", requested)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+
+    def test_ready_only_gates_and_helpers_do_not_relock_runtime_lock(self):
+        import fcntl
+        with (self.base / "lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (self.base / "network-fail").touch()
+            result = self.invoke_bytes("ready")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, b"")
+            self.assertFalse(any(call[0] == "curl" for call in self.calls()))
+            (self.base / "network-fail").unlink()
+            self.assertNotEqual(self.invoke("check").returncode, 0)
+            self.assertNotEqual(self.invoke("install", "18.5.0.1").returncode, 0)
+            result = self.invoke_bytes("prepare", "18.5.0.1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, BUNDLE)
+        count = len(self.calls())
+        for name in ("busy", "env-fail"):
+            (self.base / name).touch()
+            self.assertNotEqual(self.invoke_bytes("ready").returncode, 0)
+            (self.base / name).unlink()
+        self.write("slots.json", dict(self.slots, compatible="haos-green"))
+        self.assertNotEqual(self.invoke_bytes("ready").returncode, 0)
+        self.write("slots.json", self.slots)
+        (self.base / "attempts").write_text("2")
+        self.assertNotEqual(self.invoke_bytes("ready").returncode, 0)
+        (self.base / "attempts").write_text("3")
+        self.write("state/pending.json", {"boot_id": "first-boot", "version": "18.5.0.1"})
+        self.assertNotEqual(self.invoke_bytes("ready").returncode, 0)
+        self.assertFalse(any(call[0] == "curl" for call in self.calls()[count:]))
+        self.assertFalse((self.base / "installed").exists())
 
     def test_runtime_packaging_and_timer_only_check(self):
         config = (ROOT / "buildroot-external/configs/rock5b_defconfig").read_text()
