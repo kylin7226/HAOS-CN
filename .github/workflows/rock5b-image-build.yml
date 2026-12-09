@@ -485,6 +485,17 @@ jobs:
           fi
           exit "${fail}"
 
+      - name: Audit console launcher
+        if: env.STAGE == 'full'
+        run: |
+          set -euo pipefail
+          source=buildroot-external/rootfs-overlay/usr/sbin/haos-cli
+          target=/mnt/output/target/usr/sbin/haos-cli
+          test -x "${source}" || { echo '::error::Console launcher source is not executable'; exit 1; }
+          test -x "${target}" || { echo '::error::Console launcher target is missing or not executable'; exit 1; }
+          cmp -s "${source}" "${target}" || {
+            echo '::error::Console launcher differs from the reviewed source'; exit 1; }
+
       - name: Audit host OTA jq regex dependency
         if: env.STAGE == 'full'
         run: |

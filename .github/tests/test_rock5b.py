@@ -253,6 +253,37 @@ def workflow_script(filename, step_name):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_console_launcher_permissions_and_actual_rootfs_gate(self):
+        launcher = ROOT / "buildroot-external/rootfs-overlay/usr/sbin/haos-cli"
+        self.assertEqual(launcher.stat().st_mode & 0o777, 0o755)
+        script = workflow_script("rock5b-image-build.yml", "Audit console launcher")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source/haos-cli"
+            target = root / "target/usr/sbin/haos-cli"
+            source.parent.mkdir()
+            target.parent.mkdir(parents=True)
+            source.write_bytes(launcher.read_bytes())
+            source.chmod(0o755)
+            script = script.replace("buildroot-external/rootfs-overlay/usr/sbin/haos-cli", str(source))
+            script = script.replace("/mnt/output", str(root))
+            for mode in (None, 0o644, 0o755):
+                with self.subTest(target_mode=mode):
+                    if mode is not None:
+                        target.write_bytes(source.read_bytes())
+                        target.chmod(mode)
+                    result = run("bash", "-c", script)
+                    self.assertEqual(result.returncode, 0 if mode == 0o755 else 1,
+                                     result.stdout + result.stderr)
+            target.write_text("changed launcher\n")
+            result = run("bash", "-c", script)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("differs from the reviewed source", result.stdout)
+            source.chmod(0o644)
+            result = run("bash", "-c", script)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("source is not executable", result.stdout)
+
     def test_host_ota_regex_config_and_actual_elf_dependency_gate(self):
         workflow = (ROOT / ".github/workflows/rock5b-image-build.yml").read_text()
         config = workflow_script("rock5b-image-build.yml", "Audit the resolved Buildroot config")
