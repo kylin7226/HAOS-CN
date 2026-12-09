@@ -842,6 +842,35 @@ class MediaAuditTests(unittest.TestCase):
                         self.assertEqual(source.read_text(), "old\n")
                         source.write_text("fixed\n")
 
+    def test_source_patch_gate_rejects_missing_second_patch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            result = run("git", "init", "-q", str(root))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            script = root / ".github/scripts/audit-rock5b-media.py"
+            builds = {}
+            for name in ("ffmpeg-rockchip", "rockchip-mpp"):
+                patches = root / "buildroot-external/board/radxa/rock5b/patches" / name
+                patches.mkdir(parents=True)
+                builds[name] = root / "output/build" / name
+                builds[name].mkdir(parents=True)
+                for number, filename in ((1, "existing.c"), (2, "decoder.c")):
+                    (patches / f"{number:04d}-test.patch").write_text(
+                        f"diff --git a/{filename} b/{filename}\n"
+                        f"--- a/{filename}\n+++ b/{filename}\n"
+                        "@@ -1 +1 @@\n-old\n+fixed\n")
+                    (builds[name] / filename).write_text("fixed\n")
+            with mock.patch.object(self.audit, "__file__", str(script)):
+                applied = self.audit.check_source_patches(builds)
+                for name, build in builds.items():
+                    self.assertEqual(applied[name], ["0001-test.patch", "0002-test.patch"])
+                    with self.subTest(package=name):
+                        decoder = build / "decoder.c"
+                        decoder.write_text("old\n")
+                        with self.assertRaisesRegex(ValueError, "0002-test.patch"):
+                            self.audit.check_source_patches(builds)
+                        decoder.write_text("fixed\n")
+
     def test_missing_board_source_patches_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / ".github/scripts/audit-rock5b-media.py"

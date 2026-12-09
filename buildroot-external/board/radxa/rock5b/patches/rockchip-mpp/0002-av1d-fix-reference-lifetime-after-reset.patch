@@ -1,0 +1,504 @@
+From: HAOS-CN maintainers <haos-cn@example.invalid>
+Date: Wed, 9 Dec 2026 00:00:00 +0000
+Subject: [PATCH] av1d: invalidate each reference record after unref and reset
+
+Pinned-base: rockchip-linux/mpp 9b56348cc61393c84662e6d6dd78feae67773a36
+Preimage-SHA256: 480b13d5a9786c46075aac675f6696d77113e151388a3fb0a6ebb145ba9c1ab7
+
+A key frame can share one slot with all eight reference records. Unref
+previously invalidated only the last record, leaving released records
+with NULL references and live-looking indices. Reset followed by a new
+intra frame then pinned and queried a slot whose has_frame was cleared.
+
+Invalidate each released record without changing shared-slot ownership.
+Reset syntax validity and partial-header state, retaining owned MppFrames
+and the sequence header needed when extradata is not resent. Reject absent
+required references before output allocation or HAL_INPUT pinning, and do
+not pin old references for KEY/INTRA_ONLY frames. Keep generic slot checks.
+
+The expanded hunks contain the complete tested functions for offline
+ASan/UBSan regression against this fixed preimage; unrelated gaps are not
+compiled. This is not a hardware decode or long-stream validation.
+
+---
+diff --git a/mpp/codec/dec/av1/av1d_parser.c b/mpp/codec/dec/av1/av1d_parser.c
+--- a/mpp/codec/dec/av1/av1d_parser.c
++++ b/mpp/codec/dec/av1/av1d_parser.c
+@@ -498,165 +498,168 @@
+ static MPP_RET av1d_frame_unref(Av1DecCtx *ctx, AV1FrameIInfo *info)
+ {
+     info->spatial_id = info->temporal_id = 0;
+     memset(info->skip_mode_frame_idx, 0,
+            2 * sizeof(uint8_t));
+     memset(&info->film_grain, 0, sizeof(info->film_grain));
+ 
+     info->coded_lossless = 0;
+ 
+     if (!info->ref || info->ref->ref_count <= 0 || info->slot_index >= 0x7f) {
+         mpp_err("ref count alreay is zero");
+         return MPP_ERR_VALUE;
+     }
+     info->ref->ref_count--;
+     av1d_dbg(AV1D_DBG_REF, "ref %p, info->ref->ref_count %d, info->ref->invisible= %d",
+              info->ref, info->ref->ref_count, info->ref->invisible);
+     if (!info->ref->ref_count) {
+         if (info->slot_index < 0x7f) {
+             av1d_dbg(AV1D_DBG_REF, "clr info->slot_index = %d",  info->slot_index);
+             if (!info->ref->is_output) {
+                 MppBuffer framebuf = NULL;
+                 mpp_buf_slot_get_prop(ctx->slots, info->slot_index, SLOT_BUFFER, &framebuf);
+                 av1d_dbg(AV1D_DBG_REF, "free framebuf prt %p", framebuf);
+                 if (framebuf)
+                     mpp_buffer_put(framebuf);
+                 info->ref->invisible = 0;
+             }
+             mpp_buf_slot_clr_flag(ctx->slots, info->slot_index, SLOT_CODEC_USE);
+         }
+-        info->slot_index = 0xff;
+         mpp_free(info->ref);
+-        info->ref = NULL;
+     }
++    /* Invalidate this record even while other records still own the slot. */
++    info->slot_index = 0xff;
+     info->ref = NULL;
+ 
+     return MPP_OK;
+ }
+ 
+ static MPP_RET set_output_frame(Av1DecCtx *ctx)
+ {
+     Av1Codec *s = ctx->priv_data;
+     MppFrame frame = NULL;
+     MPP_RET ret = MPP_OK;
+ 
+     // TODO: all layers
+     if (s->operating_point_idc &&
+         mpp_log2(s->operating_point_idc >> 8) > s->cur_frame.spatial_id)
+         return MPP_OK;
+     mpp_buf_slot_get_prop(ctx->slots, s->cur_frame.slot_index, SLOT_FRAME_PTR, &frame);
+     if (s->hdr_dynamic_meta && s->hdr_dynamic) {
+         mpp_frame_set_hdr_dynamic_meta(frame, s->hdr_dynamic_meta);
+         s->hdr_dynamic = 0;
+         if (s->frame_header->show_existing_frame && ctx->cfg->base.enable_hdr_meta)
+             fill_hdr_meta_to_frame(frame, MPP_VIDEO_CodingAV1);
+     }
+     mpp_frame_set_pts(frame, s->pts);
+     mpp_frame_set_dts(frame, s->dts);
+     mpp_buf_slot_set_flag(ctx->slots, s->cur_frame.slot_index, SLOT_QUEUE_USE);
+     mpp_buf_slot_enqueue(ctx->slots, s->cur_frame.slot_index, QUEUE_DISPLAY);
+     s->cur_frame.ref->is_output = 1;
+ 
+     return ret;
+ }
+ 
+ static MPP_RET av1d_frame_ref(Av1DecCtx *ctx, AV1FrameIInfo *dst, const AV1FrameIInfo *src)
+ {
+     MppFrameImpl *impl_frm = (MppFrameImpl *)dst->f;
++
++    if (!src->ref || src->ref->ref_count <= 0 || src->slot_index < 0 ||
++        src->slot_index >= 0x7f) {
++        mpp_err("Missing AV1 reference frame");
++        return MPP_ERR_VALUE;
++    }
++
+     dst->spatial_id = src->spatial_id;
+     dst->temporal_id = src->temporal_id;
+     dst->order_hint  = src->order_hint;
+ 
+     memcpy(dst->gm_params,
+            src->gm_params,
+            sizeof(src->gm_params));
+     memcpy(dst->skip_mode_frame_idx,
+            src->skip_mode_frame_idx,
+            2 * sizeof(uint8_t));
+     memcpy(&dst->film_grain,
+            &src->film_grain,
+            sizeof(dst->film_grain));
+     dst->coded_lossless = src->coded_lossless;
+-
+-    if (src->slot_index >= 0x7f) {
+-        mpp_err("av1d_ref_frame is vaild");
+-        return MPP_ERR_VALUE;
+-    }
+ 
+     dst->slot_index = src->slot_index;
+     dst->ref = src->ref;
+     dst->ref->ref_count++;
+ 
+     mpp_buf_slot_get_prop(ctx->slots, src->slot_index, SLOT_FRAME, &dst->f);
+     impl_frm->buffer = NULL; //parser no need process hal buf
+ 
+     return MPP_OK;
+ }
+ 
+ static MPP_RET update_reference_list(Av1DecCtx *ctx)
+ {
+     Av1Codec *s = ctx->priv_data;
+     const AV1FrameHeader *f = s->frame_header;
+     MPP_RET ret = MPP_OK;
+     RK_S32 i;
+ 
+     for (i = 0; i < AV1_NUM_REF_FRAMES; i++) {
+         if (f->refresh_frame_flags & (1 << i)) {
+             s->ref_s[i].valid = 1;
+             s->ref_s[i].frame_id = f->current_frame_id;
+             s->ref_s[i].upscaled_width = s->upscaled_width;
+             s->ref_s[i].frame_width = s->frame_width;
+             s->ref_s[i].frame_height = s->frame_height;
+             s->ref_s[i].render_width = s->render_width;
+             s->ref_s[i].render_height = s->render_height;
+             s->ref_s[i].frame_type = f->frame_type;
+             s->ref_s[i].subsampling_x = s->seq_header->color_config.subsampling_x;
+             s->ref_s[i].subsampling_y = s->seq_header->color_config.subsampling_y;
+             s->ref_s[i].bit_depth = s->bit_depth;
+             s->ref_s[i].order_hint = s->order_hint;
+ 
+             memcpy(s->ref_s[i].loop_filter_ref_deltas, f->loop_filter_ref_deltas,
+                    sizeof(f->loop_filter_ref_deltas));
+             memcpy(s->ref_s[i].loop_filter_mode_deltas, f->loop_filter_mode_deltas,
+                    sizeof(f->loop_filter_mode_deltas));
+             memcpy(s->ref_s[i].feature_enabled, f->feature_enabled,
+                    sizeof(f->feature_enabled));
+             memcpy(s->ref_s[i].feature_value, f->feature_value,
+                    sizeof(f->feature_value));
+         }
+     }
+ 
+-    if (!f->show_existing_frame) {
++    if (!f->show_existing_frame && f->frame_type != AV1_FRAME_KEY &&
++        f->frame_type != AV1_FRAME_INTRA_ONLY) {
+         RK_S32 lst2_buf_idx = f->ref_frame_idx[AV1_REF_FRAME_LAST2 - AV1_REF_FRAME_LAST];
+         RK_S32 lst3_buf_idx = f->ref_frame_idx[AV1_REF_FRAME_LAST3 - AV1_REF_FRAME_LAST];
+         RK_S32 gld_buf_idx = f->ref_frame_idx[AV1_REF_FRAME_GOLDEN - AV1_REF_FRAME_LAST];
+         RK_S32 alt_buf_idx = f->ref_frame_idx[AV1_REF_FRAME_ALTREF - AV1_REF_FRAME_LAST];
+         RK_S32 lst_buf_idx = f->ref_frame_idx[AV1_REF_FRAME_LAST - AV1_REF_FRAME_LAST];
+         RK_S32 bwd_buf_idx = f->ref_frame_idx[AV1_REF_FRAME_BWDREF - AV1_REF_FRAME_LAST];
+         RK_S32 alt2_buf_idx = f->ref_frame_idx[AV1_REF_FRAME_ALTREF2 - AV1_REF_FRAME_LAST];
+ 
+         s->cur_frame.ref->lst2_frame_offset = s->ref[lst2_buf_idx].order_hint;
+         s->cur_frame.ref->lst3_frame_offset = s->ref[lst3_buf_idx].order_hint;
+         s->cur_frame.ref->gld_frame_offset  = s->ref[gld_buf_idx].order_hint;
+         s->cur_frame.ref->alt_frame_offset  = s->ref[alt_buf_idx].order_hint;
+         s->cur_frame.ref->lst_frame_offset  = s->ref[lst_buf_idx].order_hint;
+         s->cur_frame.ref->bwd_frame_offset  = s->ref[bwd_buf_idx].order_hint;
+         s->cur_frame.ref->alt2_frame_offset = s->ref[alt2_buf_idx].order_hint;
+     }
+ 
+     for (i = 0; i < AV1_NUM_REF_FRAMES; i++) {
+         av1d_dbg(AV1D_DBG_REF, "header->refresh_frame_flags = %d",
+                  f->refresh_frame_flags);
+         if (f->refresh_frame_flags & (1 << i)) {
+             av1d_dbg(AV1D_DBG_REF, "av1 ref idx %d s->ref[%d].slot_index %d",
+                      i, i, s->ref[i].slot_index);
+             if (s->ref[i].ref)
+                 av1d_frame_unref(ctx, &s->ref[i]);
+ 
+             if ((ret = av1d_frame_ref(ctx, &s->ref[i], &s->cur_frame)) < 0) {
+                 mpp_err_f("Failed to update frame %d in reference list\n", i);
+                 return ret;
+             }
+         }
+     }
+     return MPP_OK;
+ }
+@@ -1153,190 +1156,239 @@
++/* Validate all required references before allocating output or pinning input. */
++static MPP_RET av1d_check_frame_refs(Av1Codec *s)
++{
++    const AV1FrameHeader *f = s->frame_header;
++    RK_U32 i, count;
++
++    if (!f->show_existing_frame && (f->frame_type == AV1_FRAME_KEY ||
++                                   f->frame_type == AV1_FRAME_INTRA_ONLY))
++        return MPP_OK;
++
++    count = f->show_existing_frame ? 1 : AV1_REFS_PER_FRAME;
++    for (i = 0; i < count; i++) {
++        RK_U32 idx = f->show_existing_frame ? f->frame_to_show_map_idx :
++                     f->ref_frame_idx[i];
++        const AV1FrameIInfo *ref;
++
++        if (idx >= AV1_NUM_REF_FRAMES) {
++            mpp_err("Invalid AV1 reference index %u", idx);
++            return MPP_ERR_VALUE;
++        }
++        ref = &s->ref[idx];
++        if (!s->ref_s[idx].valid || !ref->ref || ref->ref->ref_count <= 0 ||
++            ref->slot_index < 0 || ref->slot_index >= 0x7f) {
++            mpp_err("Missing AV1 reference frame %u", idx);
++            return MPP_ERR_VALUE;
++        }
++    }
++
++    return MPP_OK;
++}
++
+ MPP_RET av1d_parser_frame(Av1DecCtx *ctx, HalDecTask *task)
+ {
+     RK_U8 *data = NULL;
+     RK_S32 size = 0;
+     Av1Codec *s = ctx->priv_data;
+     AV1TileGroup *raw_tile_group = NULL;
+     MPP_RET ret = MPP_OK;
+     RK_S32 i;
+ 
+     av1d_dbg_func("enter ctx %p\n", ctx);
+     task->valid = 0;
++    for (i = 0; i < AV1_REFS_PER_FRAME; i++)
++        task->refer[i] = -1;
+ 
+     data = (RK_U8 *)mpp_packet_get_pos(ctx->pkt);
+     size = (RK_S32)mpp_packet_get_length(ctx->pkt);
+ 
+     s->pts = mpp_packet_get_pts(ctx->pkt);
+     s->dts = mpp_packet_get_dts(ctx->pkt);
+ 
+     s->current_obu.data = data;
+     s->current_obu.data_size = size;
+     s->tile_offset = 0;
+     ret = av1d_get_fragment_units(&s->current_obu);
+     if (ret < 0) {
+         return ret;
+     }
+     ret = av1d_read_fragment_uints(s, &s->current_obu);
+     if (ret < 0) {
+         return ret;
+     }
+ 
+     for (i = 0; i < s->current_obu.nb_units; i++) {
+         Av1ObuUnit *unit = &s->current_obu.units[i];
+         AV1OBU *obu = &unit->obu;
+         const AV1OBUHeader *header = &obu->header;
+         if (!unit->data || !unit->data_size)
+             continue;
+         switch (unit->type) {
+         case AV1_OBU_SEQUENCE_HEADER:
+             memcpy(s->seq_ref, &obu->payload.seq_header, sizeof(AV1SeqHeader));
+             s->seq_header = s->seq_ref;
+             ret = av1d_set_context_with_seq(ctx, s->seq_header);
+             if (ret < 0) {
+                 mpp_err_f("Failed to set context.\n");
+                 s->seq_header = NULL;
+                 goto end;
+             }
+ 
+             s->operating_point_idc = s->seq_header->operating_point_idc[s->operating_point];
+ 
+             ret = get_pixel_format(ctx);
+             if (ret < 0) {
+                 mpp_err_f("Failed to get pixel format.\n");
+                 s->seq_header = NULL;
+                 goto end;
+             }
+             break;
+         case AV1_OBU_REDUNDANT_FRAME_HEADER:
+             if (s->frame_header)
+                 break;
+             // fall-through
+         case AV1_OBU_FRAME:
+         case AV1_OBU_FRAME_HEADER:
+             if (!s->seq_header) {
+                 mpp_err_f("Missing Sequence Header.\n");
+                 ret = MPP_ERR_VALUE;
+                 goto end;
+             }
+ 
+             if (unit->type == AV1_OBU_FRAME)
+                 s->frame_header = &obu->payload.frame.header;
+             else
+                 s->frame_header = &obu->payload.frame_header;
++
++            ret = av1d_check_frame_refs(s);
++            if (ret < 0)
++                goto end;
+ 
+             if (s->frame_header->show_existing_frame) {
+                 if (s->cur_frame.ref) {
+                     av1d_frame_unref(ctx, &s->cur_frame);
+                 }
+ 
+                 ret = av1d_frame_ref(ctx, &s->cur_frame,
+                                      &s->ref[s->frame_header->frame_to_show_map_idx]);
+ 
+                 if (ret < 0) {
+                     mpp_err_f("Failed to get reference frame.\n");
+                     goto end;
+                 }
+ 
+                 ret = update_reference_list(ctx);
+                 if (ret < 0) {
+                     mpp_err_f("Failed to update reference list.\n");
+                     goto end;
+                 }
+                 ret = set_output_frame(ctx);
+                 if (ret < 0)
+                     mpp_err_f("Set output frame error.\n");
+ 
+                 s->frame_header = NULL;
+ 
+                 goto end;
+             }
+             ret = set_current_frame(ctx);
+             if (ret < 0) {
+                 mpp_err_f("Get current frame error\n");
+                 goto end;
+             }
+             s->cur_frame.spatial_id  = header->spatial_id;
+             s->cur_frame.temporal_id = header->temporal_id;
+             s->cur_frame.order_hint  = s->frame_header->order_hint;
+ 
+             if (unit->type != AV1_OBU_FRAME)
+                 break;
+             // fall-through
+         case AV1_OBU_TILE_GROUP:
+             if (!s->frame_header) {
+                 mpp_err_f("Missing Frame Header.\n");
+                 ret = MPP_ERR_VALUE;
+                 goto end;
+             }
+ 
+             if (unit->type == AV1_OBU_FRAME)
+                 raw_tile_group = &obu->payload.frame.tile_group;
+             else
+                 raw_tile_group = &obu->payload.tile_group;
+ 
+             ret = get_tiles_info(ctx, raw_tile_group);
+             if (ret < 0)
+                 goto end;
+ 
+             break;
+         case AV1_OBU_TILE_LIST:
+         case AV1_OBU_TEMPORAL_DELIMITER:
+         case AV1_OBU_PADDING:
+         case AV1_OBU_METADATA:
+             break;
+         default:
+             av1d_dbg(AV1D_DBG_HEADER, "Unknown obu type: %d (%d bits).\n",
+                      unit->type, unit->data_size);
+         }
+         // the last tile in the tile group
+         if (raw_tile_group && (s->tile_num == raw_tile_group->tg_end + 1)) {
+             RK_U32 j;
+ 
++            ret = av1d_check_frame_refs(s);
++            if (ret < 0)
++                goto end;
++
+             av1d_parser2_syntax(ctx);
+             task->syntax.data = (void*)&ctx->pic_params;
+             task->syntax.number = 1;
+-            task->valid = 1;
+             task->output = s->cur_frame.slot_index;
+             task->input_packet = ctx->pkt;
+ 
+-            for (j = 0; j < AV1_REFS_PER_FRAME; j++) {
+-                int8_t ref_idx = s->frame_header->ref_frame_idx[j];
+-                if (s->ref[ref_idx].slot_index < 0x7f) {
+-                    mpp_buf_slot_set_flag(ctx->slots, s->ref[ref_idx].slot_index, SLOT_HAL_INPUT);
++            /* Intra frames do not consume the previous reference map. */
++            if (s->frame_header->frame_type != AV1_FRAME_KEY &&
++                s->frame_header->frame_type != AV1_FRAME_INTRA_ONLY) {
++                for (j = 0; j < AV1_REFS_PER_FRAME; j++) {
++                    RK_U32 ref_idx = s->frame_header->ref_frame_idx[j];
+                     MppFrame mframe = NULL;
++
+                     task->refer[j] = s->ref[ref_idx].slot_index;
+                     mpp_buf_slot_get_prop(ctx->slots, task->refer[j], SLOT_FRAME_PTR, &mframe);
+-                    if (mframe)
+-                        task->flags.ref_err |= mpp_frame_get_errinfo(mframe);
+-                } else {
+-                    task->refer[j] = -1;
++                    task->flags.ref_err |= mpp_frame_get_errinfo(mframe);
++                    mpp_buf_slot_set_flag(ctx->slots, task->refer[j], SLOT_HAL_INPUT);
+                 }
+             }
+             ret = update_reference_list(ctx);
+             if (ret < 0) {
+                 mpp_err_f("Failed to update reference list.\n");
+                 goto end;
+             }
+ 
+             if (s->frame_header->show_frame) {
+                 ret = set_output_frame(ctx);
+                 if (ret < 0) {
+                     mpp_err_f("Set output frame error\n");
+                     goto end;
+                 }
+             }
++            task->valid = 1;
+             raw_tile_group = NULL;
+             s->frame_header = NULL;
+         }
+     }
+ 
+     if (s->eos) {
+         task->flags.eos = 1;
+     }
+ end:
+     av1d_fragment_reset(&s->current_obu);
+-    if (ret < 0)
++    if (ret < 0) {
++        for (i = 0; i < AV1_REFS_PER_FRAME; i++) {
++            if (task->refer[i] >= 0) {
++                mpp_buf_slot_clr_flag(ctx->slots, task->refer[i], SLOT_HAL_INPUT);
++                task->refer[i] = -1;
++            }
++        }
++        task->valid = 0;
+         s->frame_header = NULL;
++    }
+ 
+     av1d_dbg_func("leave ctx %p\n", ctx);
+     return ret;
+ }
+@@ -1410,32 +1462,49 @@
+ MPP_RET av1d_paser_reset(Av1DecCtx *ctx)
+ {
+     (void)ctx;
+     MPP_RET ret = MPP_OK;
+     RK_U32 i = 0;
+     Av1Codec *s = ctx->priv_data;
+ 
+     av1d_dbg_func("enter ctx %p\n", ctx);
+     for ( i = 0; i < MPP_ARRAY_ELEMS(s->ref); i++) {
+         AV1FrameIInfo *f = &s->ref[i];
+ 
+         if (f->ref)
+-            av1d_frame_unref(ctx, &s->ref[i]);
++            av1d_frame_unref(ctx, f);
++        f->slot_index = 0xff;
+     }
+ 
+     if (s->cur_frame.ref) {
+         av1d_frame_unref(ctx, &s->cur_frame);
+     }
++    s->cur_frame.slot_index = 0xff;
++    memset(s->ref_s, 0, sizeof(s->ref_s));
++
++    /* Keep the owned MppFrames and sequence header, discard partial frames. */
++    s->frame_header = NULL;
++    s->seen_frame_header = 0;
++    MPP_FREE(s->frame_header_data);
++    s->frame_header_size = 0;
++    av1d_fragment_reset(&s->current_obu);
++    s->tile_num = 0;
++    s->tile_offset = 0;
++    s->refresh_frame_flags = 0;
++    s->cdfs = &s->default_cdfs;
++    s->cdfs_ndvc = &s->default_cdfs_ndvc;
++    s->eos = 0;
+ 
+     ctx->frame_header_cnt = 0;
++    ctx->is_new_frame = 0;
+     ctx->stream_offset = 0;
+     ctx->eos = 0;
+ 
+     av1d_dbg_func("leave ctx %p\n", ctx);
+     return ret;
+ }
+ 
+ RK_S32 av1d_split_frame(Av1DecCtx *ctx,
+                         RK_U8 **out_data, RK_S32 *out_size,
+                         RK_U8 *data, RK_S32 data_size)
+ {
+     RK_S32 err = MPP_NOK;
