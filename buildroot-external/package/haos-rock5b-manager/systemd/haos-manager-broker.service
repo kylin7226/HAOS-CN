@@ -1,0 +1,21 @@
+[Unit]
+Description=Rock 5B private maintenance broker
+After=mnt-data.mount systemd-tmpfiles-setup.service
+RequiresMountsFor=/mnt/data
+ConditionPathExists=/mnt/data/haos-manager/private/admin.json
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/sbin/haos-rock5b-manager broker
+Restart=on-failure
+RestartSec=5
+UMask=0077
+LimitNOFILE=256
+MemoryMax=256M
+TasksMax=128
+KillMode=control-group
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

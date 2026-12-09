@@ -1,0 +1,17 @@
+config BR2_PACKAGE_HAOS_ROCK5B_METRICS
+	bool "haos-rock5b-metrics"
+	depends on BR2_PACKAGE_HAOS_ROCK5B_MANAGER
+	depends on BR2_aarch64
+	depends on BR2_PACKAGE_HOST_GO_TARGET_ARCH_SUPPORTS
+	select BR2_PACKAGE_HOST_GO
+	help
+	  Read-only Rock 5B hardware metrics exporter, based on rkmon v0.4.0.
+	  Builds only cmd/rkmon-export, not the interactive TUI. Requires the
+	  Buildroot host Go 1.27 toolchain (approved baseline: 1.27.3).
+
+	  Shares a snapshot every two seconds over the root-only Unix socket
+	  /run/haos-manager-metrics/metrics.sock. It never enables MPP sampling or
+	  changes hardware configuration. --once emits JSON on stdout;
+	  --root is restricted to local --once fixtures.
+
+	  https://github.com/isac322/rkmon

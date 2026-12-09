@@ -1,0 +1,885 @@
+"""Narrow Docker Unix-engine operations, fail-closed adoption and transactions.
+
+The internal public-CLI/Docker inventory producer supplies managed-inventory.json:
+{complete:true, boot_id:..., generated_at:<epoch>, expires_at:<epoch>, ids:[...]}
+The inventory must cover Core, Supervisor, plugins and all apps. Without a
+fresh inventory, EVERYTHING is unknown/readonly, including adopted records.
+No label is ever evidence that a container is independent.
+"""
+from __future__ import annotations
+
+import asyncio
+import copy
+from datetime import datetime
+import hashlib
+import math
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import time
+from urllib.parse import quote
+
+from .host import Rejected, Store, fields, integer, readonly, text
+
+
+ID_PATTERN = r"[a-f0-9]{64}"
+IMAGE_PATTERN = r"[a-z0-9][a-z0-9./_-]{0,180}@sha256:[a-f0-9]{64}"
+FIXTURE_ID = "a" * 64
+MANAGED_ID = "b" * 64
+FIXTURE_IMAGE = "example.invalid/rock5b/demo@sha256:" + "1" * 64
+FIXTURE_NEW_IMAGE = "example.invalid/rock5b/demo@sha256:" + "2" * 64
+
+
+async def _gather(*awaitables):
+    """Cancel and reap sibling requests on failure as well as caller cancellation."""
+    tasks = [asyncio.create_task(value) for value in awaitables]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+
+class Engine:
+    """Fixed local socket, fixed routes; not a general HTTP/Docker proxy."""
+    SOCKET = Path("/run/docker.sock")
+    LIMIT = 4 * 1024 * 1024
+
+    async def _request(self, method: str, route: str, payload=None):
+        info = self.SOCKET.stat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0:
+            raise Rejected("untrusted Docker socket")
+        body = b"" if payload is None else json.dumps(payload).encode()
+        if len(body) > self.LIMIT:
+            raise Rejected("Docker request too large")
+        writer = None
+        try:
+            async with asyncio.timeout(20):
+                reader, writer = await asyncio.open_unix_connection(str(self.SOCKET), limit=65536)
+                writer.write((f"{method} {route} HTTP/1.1\r\nHost: localhost\r\n"
+                              "Connection: close\r\nContent-Type: application/json\r\n"
+                              f"Content-Length: {len(body)}\r\n\r\n").encode() + body)
+                await writer.drain()
+                header = await reader.readuntil(b"\r\n\r\n")
+                rows = header.decode("ascii").split("\r\n")
+                status = int(rows[0].split()[1])
+                headers = {}
+                for row in rows[1:]:
+                    if row:
+                        key, value = row.split(":", 1)
+                        key = key.lower()
+                        if key in headers:
+                            raise Rejected("ambiguous Docker response")
+                        headers[key] = value.strip()
+                if "content-length" in headers and "transfer-encoding" in headers:
+                    raise Rejected("ambiguous Docker framing")
+                if headers.get("transfer-encoding") == "chunked":
+                    chunks, count = [], 0
+                    while True:
+                        size = int((await reader.readline()).strip(), 16)
+                        if size < 0 or count + size > self.LIMIT:
+                            raise Rejected("Docker response too large")
+                        if not size:
+                            # No extension/trailer fields are accepted by this narrow client.
+                            if await reader.readexactly(2) != b"\r\n":
+                                raise Rejected("unsupported Docker trailers")
+                            break
+                        chunks.append(await reader.readexactly(size))
+                        count += size
+                        if await reader.readexactly(2) != b"\r\n":
+                            raise Rejected("invalid Docker chunk")
+                    result = b"".join(chunks)
+                elif "content-length" in headers:
+                    length = integer(int(headers["content-length"]), 0, self.LIMIT)
+                    result = await reader.readexactly(length)
+                elif status in (204, 304):
+                    result = b""
+                else:
+                    raise Rejected("unsupported Docker response framing")
+                if status not in (200, 201, 204, 304):
+                    raise Rejected("Docker operation failed")
+                return json.loads(result) if result else None
+        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError) as exc:
+            raise Rejected("Docker unavailable or invalid bounded response") from exc
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), 0.5)
+                except (OSError, TimeoutError):
+                    pass
+
+    async def stats(self, identity: str):
+        identity = text(identity, ID_PATTERN, 64)
+        # No streaming connections or browser-provided Engine query parameters.
+        return await self._request("GET", f"/containers/{identity}/stats?stream=false&one-shot=true")
+
+    async def list(self):
+        return await self._request("GET", "/containers/json?all=true")
+
+    async def inspect(self, identity: str):
+        identity = text(identity, ID_PATTERN, 64)
+        return await self._request("GET", f"/containers/{identity}/json?size=true")
+
+    async def image(self, reference: str):
+        reference = text(reference, IMAGE_PATTERN, 256)
+        return await self._request("GET", f"/images/{quote(reference, safe='')}/json")
+
+    async def create(self, name: str, config: dict):
+        name = text(name, r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", 101)
+        return await self._request("POST", f"/containers/create?name={name}", config)
+
+    async def rename(self, identity: str, name: str):
+        text(identity, ID_PATTERN, 64)
+        text(name, r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", 101)
+        return await self._request("POST", f"/containers/{identity}/rename?name={name}")
+
+    async def action(self, identity: str, action: str):
+        text(identity, ID_PATTERN, 64)
+        if action not in {"start", "stop", "restart"}:
+            raise Rejected("unsupported container action")
+        suffix = "?t=10" if action in {"stop", "restart"} else ""
+        return await self._request("POST", f"/containers/{identity}/{action}{suffix}")
+
+    async def remove(self, identity: str):
+        text(identity, ID_PATTERN, 64)
+        # Docker atomically refuses deletion of an active container. Never force,
+        # remove volumes, prune images, or touch active log files.
+        return await self._request("DELETE", f"/containers/{identity}?force=false&v=false")
+
+
+class FixtureEngine:
+    """Deterministic isolated engine; faults/hooks are exclusively test controls."""
+    def __init__(self):
+        self.calls = []
+        self.fail_next: dict[str, int] = {}
+        self.counter = 0
+        self.before_remove = None
+        self.images = {FIXTURE_IMAGE: {"Id": "sha256:" + "1" * 64, "Architecture": "arm64", "Os": "linux", "RepoDigests": [FIXTURE_IMAGE]},
+                       FIXTURE_NEW_IMAGE: {"Id": "sha256:" + "2" * 64, "Architecture": "arm64", "Os": "linux", "RepoDigests": [FIXTURE_NEW_IMAGE]}}
+        self.containers = {FIXTURE_ID: self._container(FIXTURE_ID, "demo", FIXTURE_IMAGE),
+                           MANAGED_ID: self._container(MANAGED_ID, "homeassistant", FIXTURE_IMAGE)}
+        self.containers[MANAGED_ID]["Config"]["Labels"] = {"io.hass.type": "homeassistant"}
+
+    @staticmethod
+    def _container(identity, name, image):
+        return {"Id": identity, "Name": "/" + name, "Created": "2026-01-01T00:00:00Z",
+                "Image": "sha256:" + image.split(":")[-1],
+                "Config": {"Image": image, "User": "1000:1000", "Env": ["DEMO=fixture", "API_TOKEN=never-display"],
+                           "Cmd": ["/app/demo"], "Entrypoint": None, "Labels": {}, "Volumes": {},
+                           "WorkingDir": "/app", "ExposedPorts": {"8080/tcp": {}}},
+                "HostConfig": {"Privileged": False, "NetworkMode": "bridge", "Binds": [],
+                               "RestartPolicy": {"Name": "no", "MaximumRetryCount": 0}, "PortBindings": {},
+                               "CapAdd": [], "SecurityOpt": [], "ReadonlyRootfs": True},
+                "Mounts": [], "NetworkSettings": {"Networks": {"bridge": {}}},
+                "State": {"Running": False, "Paused": False, "Restarting": False, "Status": "exited",
+                          "StartedAt": "2026-01-01T00:00:00Z"}, "RestartCount": 0,
+                "SizeRw": 4096, "SizeRootFs": 16384}
+
+    def _call(self, operation, *args):
+        self.calls.append((operation, *args))
+        if self.fail_next.get(operation, 0):
+            self.fail_next[operation] -= 1
+            raise Rejected("injected fixture engine failure")
+
+    async def list(self):
+        self._call("list")
+        return [{"Id": identity} for identity in sorted(self.containers)]
+
+    async def inspect(self, identity):
+        self._call("inspect", identity)
+        if identity not in self.containers:
+            raise Rejected("container no longer exists")
+        return copy.deepcopy(self.containers[identity])
+
+    async def image(self, reference):
+        self._call("image", reference)
+        if reference not in self.images:
+            raise Rejected("image not locally installed")
+        return copy.deepcopy(self.images[reference])
+
+    async def create(self, name, config):
+        self._call("create", name)
+        if any(c["Name"] == "/" + name for c in self.containers.values()):
+            raise Rejected("container name collision")
+        self.counter += 1
+        identity = hashlib.sha256(f"fixture-container-{self.counter}".encode()).hexdigest()
+        item = self._container(identity, name, config["Image"])
+        item["Config"] = copy.deepcopy({k: v for k, v in config.items() if k not in {"HostConfig", "NetworkingConfig"}})
+        item["HostConfig"] = copy.deepcopy(config["HostConfig"])
+        self.containers[identity] = item
+        return {"Id": identity}
+
+    async def rename(self, identity, name):
+        self._call("rename", identity, name)
+        if any(i != identity and c["Name"] == "/" + name for i, c in self.containers.items()):
+            raise Rejected("container name collision")
+        self.containers[identity]["Name"] = "/" + name
+
+    async def action(self, identity, action):
+        self._call(action, identity)
+        state = self.containers[identity]["State"]
+        state.update(Running=action != "stop", Status="exited" if action == "stop" else "running")
+        if action != "stop":
+            self.counter += 1
+            state["StartedAt"] = f"2026-01-01T00:00:{self.counter:02d}Z"
+
+    async def stats(self, identity):
+        self._call("stats", identity)
+        return {"read": "2026-01-01T00:00:00Z", "cpu_stats": {"cpu_usage": {"total_usage": 0},
+                "system_cpu_usage": 0, "online_cpus": 8}, "memory_stats": {"usage": 0, "limit": 1024**3},
+                "networks": {}, "blkio_stats": {"io_service_bytes_recursive": []}}
+
+    async def remove(self, identity):
+        self._call("remove", identity)
+        if self.before_remove:
+            self.before_remove(self, identity)
+        if self.containers[identity]["State"]["Running"]:
+            raise Rejected("active container cannot be removed")
+        del self.containers[identity]
+
+
+class Containers:
+    TTL = 30
+    MAX_COUNTER = 2**53 - 1
+
+    def __init__(self, store: Store, fixture: bool = False):
+        self.store, self.fixture = store, fixture
+        self.engine = FixtureEngine() if fixture else Engine()
+        self.clock = time.monotonic
+        self.wall_clock = time.time
+        self.plans = {}
+        self.counter = 0
+        self.lock = asyncio.Lock()
+        self.inventory_lock = asyncio.Lock()
+        self.inventory_source = None
+        self.inventory_checked = -math.inf
+        self.sample_lock = asyncio.Lock()
+        self.sample_at = -math.inf
+        self.sample_cache = None
+        self.previous_stats = {}
+        if fixture:
+            self.store.write("managed-inventory.json", {"complete": True, "ids": [MANAGED_ID]})
+            self.store.write("images.json", {"arm64": [FIXTURE_IMAGE, FIXTURE_NEW_IMAGE]})
+
+    # CLI 5.6.0 uses v1 addons (bare `ha addons`, NOT `ha addons list`).
+    # Supervisor 8ee64eb9 defines exactly these plugin container names.
+    PLUGINS = ("cli", "dns", "audio", "multicast", "observer")
+    INVENTORY_TTL = 30
+    SAMPLE_INTERVAL = 2
+    SNAPSHOT_TIMEOUT = 14
+    ENGINE_BATCH_TIMEOUT = 6
+
+    async def _items(self):
+        listing = await self.engine.list()
+        if type(listing) is not list or len(listing) > 256:
+            raise Rejected("container inventory limit exceeded")
+        identities = [text(entry["Id"], ID_PATTERN, 64) for entry in listing]
+        if len(set(identities)) != len(identities):
+            raise Rejected("ambiguous Docker inventory")
+        gate = asyncio.Semaphore(8)
+
+        async def inspect(identity):
+            async with gate:
+                item = await self.engine.inspect(identity)
+                if type(item) is not dict or item.get("Id") != identity:
+                    raise Rejected("Docker identity mismatch")
+                return item
+
+        return await _gather(*(inspect(identity) for identity in sorted(identities)))
+
+    @staticmethod
+    def _slugs(rows):
+        if type(rows) is not list or len(rows) > 128:
+            raise Rejected("installed addon list unavailable")
+        result = {}
+        for row in rows:
+            slug = text(row["slug"], r"[a-z0-9][a-z0-9_-]{0,79}", 80)
+            if slug == "self" or slug in result:
+                raise Rejected("ambiguous addon list")
+            result[slug] = text(row["version"], r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", 128)
+        return result
+
+    @classmethod
+    def _authority(cls, sources):
+        fields(sources, {"supervisor", "core", "addons", *cls.PLUGINS},
+               {"supervisor", "core", "addons", *cls.PLUGINS})
+        supervisor = sources["supervisor"]
+        if supervisor.get("arch") != "aarch64" or type(supervisor.get("healthy")) is not bool:
+            raise Rejected("Supervisor authority unavailable")
+        addons = cls._slugs(sources["addons"].get("addons"))
+        if cls._slugs(supervisor.get("addons")) != addons:
+            raise Rejected("Supervisor/addons inventories disagree")
+        versions = {}
+        for key in ("supervisor", "core", *cls.PLUGINS):
+            try:
+                versions[key] = text(sources[key]["version"], r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", 128)
+            except (Rejected, KeyError, TypeError):
+                raise Rejected(f"public {key} version unavailable") from None
+        core_image = text(sources["core"]["image"], r"[a-z0-9][a-z0-9./_-]{0,180}", 181)
+        return {"versions": versions, "addons": addons, "core_image": core_image}
+
+    @classmethod
+    def _managed_ids(cls, authority, items):
+        names = {}
+        for item in items:
+            name = text(item["Name"], r"/[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", 102)
+            if name in names:
+                raise Rejected("ambiguous Docker container names")
+            names[name] = item
+        expected = [("/hassio_supervisor", authority["versions"]["supervisor"], "ghcr.io/home-assistant/aarch64-hassio-supervisor"),
+                    ("/homeassistant", authority["versions"]["core"], authority["core_image"])]
+        expected += [(f"/hassio_{plugin}", authority["versions"][plugin], None) for plugin in cls.PLUGINS]
+        for slug, version in authority["addons"].items():
+            matches = [name for name in (f"/addon_{slug}", f"/app_{slug}") if name in names]
+            if len(matches) != 1:
+                raise Rejected("installed addon Docker identity unavailable/ambiguous")
+            expected.append((matches[0], version, None))
+        ids = set()
+        for name, version, repository in expected:
+            item = names.get(name)
+            if item is None:
+                raise Rejected("managed Docker identity missing")
+            config = item["Config"]
+            labels = config.get("Labels") or {}
+            # HAOS 18.5 deliberately runs Supervisor via its :latest alias.
+            # Its immutable container image ID and io.hass.version metadata must
+            # still match the public CLI; a mutable tag alone proves nothing.
+            image = config.get("Image", "")
+            tag = image.rsplit(":", 1)[-1]
+            valid_tag = tag == version or (name == "/hassio_supervisor" and tag == "latest")
+            if (labels.get("io.hass.version") != version or labels.get("io.hass.arch") != "aarch64"
+                    or not re.fullmatch(r"sha256:[a-f0-9]{64}", item.get("Image", ""))
+                    or ":" not in image or not valid_tag
+                    or (repository is not None and image.rsplit(":", 1)[0] != repository)):
+                raise Rejected("CLI and managed Docker metadata disagree")
+            state = item["State"]
+            if state.get("Paused") or state.get("Restarting"):
+                raise Rejected("managed Docker identity is transitional")
+            ids.add(item["Id"])
+        # Orphans/builders/reserved labels remain protected even when absent from
+        # the installed app list. Metadata can only DENY, never prove independence.
+        ids.update(item["Id"] for item in items if cls.managed_metadata(item)
+                   and (not item["Name"].startswith("/rock5b-backup-")
+                        or cls.managed_metadata({**item, "Name": "/independent"})))
+        # Manager rollback names deny adoption, but are not HA-owned identities.
+        # Their exact private transaction fingerprints still gate every restore.
+        return sorted(ids)
+
+    async def ensure_inventory(self, force=False):
+        if self.fixture:
+            ids, reason = self._inventory()
+            return {"ok": reason is None, "complete": reason is None, "count": len(ids), "reason": reason}
+        async with self.inventory_lock:
+            ids, reason = self._inventory()
+            if not force and self.clock() - self.inventory_checked < (15 if reason is None else 2):
+                return {"ok": reason is None, "complete": reason is None, "count": len(ids), "reason": reason}
+            self.inventory_checked = self.clock()
+            # Immediately revoke previous authority on refresh, including cancellation.
+            self.store.write("managed-inventory.json", {"complete": False, "ids": []})
+            try:
+                async with asyncio.timeout(12):
+                    if self.inventory_source is None:
+                        raise Rejected("public CLI inventory source unavailable")
+                    before = self._authority(await self.inventory_source())
+                    items = await self._items()
+                    after = self._authority(await self.inventory_source())
+                    current = await self._items()
+                    if (before != after or [self.fingerprint(item) for item in items]
+                            != [self.fingerprint(item) for item in current]):
+                        raise Rejected("managed inventory changed during refresh")
+                    ids = self._managed_ids(after, current)
+                    now = self.wall_clock()
+                    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                    if not boot:
+                        raise Rejected("current boot identity unavailable")
+                    self.store.write("managed-inventory.json", {"complete": True, "boot_id": boot,
+                                     "generated_at": now, "expires_at": now + self.INVENTORY_TTL, "ids": ids})
+                    return {"ok": True, "complete": True, "count": len(ids), "ttl": self.INVENTORY_TTL}
+            except (Rejected, OSError, TimeoutError, KeyError, TypeError, AttributeError) as exc:
+                reason = str(exc) if isinstance(exc, Rejected) else "public CLI/Docker component missing, timed out or malformed"
+                return {"ok": False, "complete": False,
+                        "reason": f"managed inventory incomplete: {reason}; all unproven containers remain unknown"}
+
+    def _token(self, kind: str) -> str:
+        if self.counter >= self.MAX_COUNTER:
+            raise Rejected("operation counter exhausted")
+        self.counter += 1
+        token = f"{kind}-{self.counter:06d}" if self.fixture else secrets.token_urlsafe(24)
+        # Bound memory, discard expired plans and never allow token reuse.
+        self.plans = {key: value for key, value in self.plans.items() if value["expires"] > self.clock()}
+        if len(self.plans) >= 128:
+            raise Rejected("too many pending previews")
+        return token
+
+    def _inventory(self):
+        try:
+            data = self.store.read("managed-inventory.json", {})
+            if type(data) is not dict or data.get("complete") is not True or type(data.get("ids")) is not list:
+                raise Rejected("managed inventory incomplete")
+            ids = {text(value, ID_PATTERN, 64) for value in data["ids"]}
+            if not self.fixture:
+                now = self.wall_clock()
+                boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+                if (data.get("boot_id") != boot or type(data.get("generated_at")) not in (int, float)
+                        or type(data.get("expires_at")) not in (int, float)
+                        or not math.isfinite(data["generated_at"]) or not math.isfinite(data["expires_at"])
+                        or not now - 60 <= data["generated_at"] <= now
+                        or not now < data["expires_at"] <= data["generated_at"] + 60):
+                    raise Rejected("managed inventory stale or from another boot")
+            return ids, None
+        except (OSError, ValueError, TypeError):
+            return set(), "managed inventory unavailable/stale; identity cannot be proven independent"
+
+    @staticmethod
+    def fingerprint(item: dict) -> str:
+        value = {key: item.get(key) for key in ("Id", "Created", "Image", "Config", "HostConfig", "Mounts")}
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    @staticmethod
+    def managed_metadata(item: dict) -> bool:
+        name = item.get("Name", "").lstrip("/").lower()
+        if re.match(r"(?:homeassistant|hassio|addon|app|haos|rock5b-backup)(?:$|[_-])", name):
+            return True
+        labels = item.get("Config", {}).get("Labels") or {}
+        return any(re.match(r"(?:io\.hass|io\.homeassistant|org\.home-assistant|com\.docker\.compose)(?:\.|$)", key.lower())
+                   for key in labels)
+
+    @staticmethod
+    def safety_reason(item: dict):
+        config, host = item.get("Config", {}), item.get("HostConfig", {})
+        user = config.get("User", "")
+        if (not re.fullmatch(r"[0-9]{1,10}(?::[0-9]{1,10})?", user)
+                or any(not 0 < int(part) < 2**31 for part in user.split(":"))):
+            return "only explicit nonzero numeric container users/groups are supported"
+        if host.get("Runtime") not in (None, "", "runc") or host.get("Isolation") not in (None, "", "default"):
+            return "custom container runtime/isolation cannot be verified"
+        if host.get("Privileged") or host.get("CapAdd") or host.get("Devices") or host.get("DeviceRequests") or host.get("DeviceCgroupRules"):
+            return "privileged/capability/device access is prohibited"
+        # Reject all mappings, not just obvious paths: symlink/volume aliases can
+        # otherwise hide root, Docker, boot, HA/OTA data or active logs.
+        if host.get("Binds") or host.get("Mounts") or item.get("Mounts") or config.get("Volumes") or host.get("VolumesFrom"):
+            return "bind/volume/device data mappings are not proven independent; readonly"
+        if host.get("NetworkMode", "bridge") not in {"bridge", "default", "none"}:
+            return "host/container/custom network recreation not supported"
+        if any(host.get(key) not in (None, "", "private") for key in ("PidMode", "IpcMode", "UTSMode", "UsernsMode", "CgroupnsMode")):
+            return "shared namespaces are prohibited"
+        if host.get("SecurityOpt") or host.get("Sysctls") or host.get("CgroupParent") or host.get("AutoRemove") or host.get("ContainerIDFile"):
+            return "security overrides/auto-remove/external control paths unsupported"
+        if host.get("RestartPolicy", {}).get("Name", "no") != "no":
+            return "automatic restart policy cannot be safely retained as a rollback container"
+        networks = item.get("NetworkSettings", {}).get("Networks", {})
+        if set(networks) - {"bridge", "none"}:
+            return "custom network configuration cannot be reproduced safely"
+        if any(endpoint.get(key) for endpoint in networks.values()
+               for key in ("IPAMConfig", "Aliases", "Links", "DriverOpts")):
+            return "custom network endpoints cannot be reproduced safely"
+        return None
+
+    def _classification(self, item: dict):
+        ids, unavailable = self._inventory()
+        if item["Id"] in ids or self.managed_metadata(item):
+            return "managed", "HA-managed/reserved metadata; use HA CLI, never Docker reconstruction"
+        if unavailable:
+            return "unknown", unavailable
+        unsafe = self.safety_reason(item)
+        if unsafe:
+            return "independent", unsafe
+        records = self.store.read("adoptions.json", {})
+        record = records.get(item["Id"])
+        if record and record.get("fingerprint") == self.fingerprint(item) and record.get("name") == item["Name"]:
+            return "adopted", None
+        return "independent", "explicit adoption required; changed metadata invalidates previous adoption"
+
+    def _view(self, item):
+        kind, reason = self._classification(item)
+        actions = ["inspect"]
+        if kind == "adopted" and not reason:
+            actions += ["stop", "restart"] if item["State"]["Running"] else ["start"]
+            protected = [t for t in self._transactions().values()
+                         if item["Id"] in {t["old_id"], t.get("new_id")} and t["status"] != "restored"]
+            actions += ["rollback"] if protected else ["preview", "rebuild"]
+        elif kind == "independent" and not self.safety_reason(item):
+            actions.append("adopt")
+        # Environment VALUES, label values, command arguments and raw inspect
+        # are never returned to the browser, including after config backups.
+        return {"id": item["Id"], "name": item.get("Name", "").lstrip("/"),
+                "status": item.get("State", {}).get("Status", "unknown"),
+                "health": item.get("State", {}).get("Health", {}).get("Status", "not_configured"),
+                "restart_count": item.get("RestartCount"),
+                "image": item.get("Config", {}).get("Image"), "classification": kind,
+                "readonly": reason is not None, "reason": reason or "explicitly adopted independent container",
+                "category": "independent" if kind == "adopted" else "managed" if kind == "managed" else "unknown",
+                "actions": actions,
+                "env": [{"name": text(value.split("=", 1)[0], r"[A-Za-z_][A-Za-z0-9_]*", 128), "value": "***"}
+                        for value in item.get("Config", {}).get("Env", [])],
+                "rollback": "container/image only; no data rollback guarantee"}
+
+    @staticmethod
+    def _counter(value):
+        if type(value) is not int or not 0 <= value < 2**64:
+            raise Rejected("invalid Engine resource counter")
+        return value
+
+    @classmethod
+    def _stats_values(cls, stats):
+        cpu = stats["cpu_stats"]
+        memory = stats["memory_stats"]
+        networks = stats.get("networks")
+        block = stats["blkio_stats"].get("io_service_bytes_recursive")
+        # Missing cgroup metrics are unknown, not synthetic zero measurements.
+        totals = {"cpu": cls._counter(cpu["cpu_usage"]["total_usage"]),
+                  "system": cls._counter(cpu["system_cpu_usage"]),
+                  "cpus": integer(cpu["online_cpus"], 1, 1024),
+                  "memory_bytes": cls._counter(memory["usage"]),
+                  "memory_limit_bytes": cls._counter(memory["limit"]),
+                  "net_rx_bytes": None, "net_tx_bytes": None, "block_read_bytes": None, "block_write_bytes": None}
+        if type(networks) is dict:
+            totals.update(net_rx_bytes=0, net_tx_bytes=0)
+            for interface in networks.values():
+                totals["net_rx_bytes"] += cls._counter(interface["rx_bytes"])
+                totals["net_tx_bytes"] += cls._counter(interface["tx_bytes"])
+        if type(block) is list:
+            totals.update(block_read_bytes=0, block_write_bytes=0)
+            for entry in block:
+                if entry.get("op", "").lower() in {"read", "write"}:
+                    totals[f"block_{entry['op'].lower()}_bytes"] += cls._counter(entry["value"])
+        totals["read"] = datetime.fromisoformat(stats["read"].replace("Z", "+00:00")).timestamp()
+        return totals
+
+    async def _resources(self, item):
+        identity = item["Id"]
+        state = item["State"]
+        health = state.get("Health", {}).get("Status", "not_configured")
+        if health not in {"healthy", "unhealthy", "starting", "not_configured"}:
+            health = "unknown"
+        base = {"health": health, "restarts": item.get("RestartCount"), "source": "docker-engine", "sample_time": None,
+                "cpu_percent": None, "memory_bytes": None, "memory_limit_bytes": None,
+                "net_rx_bytes": None, "net_tx_bytes": None, "block_read_bytes": None, "block_write_bytes": None,
+                "net_rx_bytes_per_second": None, "net_tx_bytes_per_second": None,
+                "block_read_bytes_per_second": None, "block_write_bytes_per_second": None}
+        if not state.get("Running"):
+            self.previous_stats.pop(identity, None)
+            return {**base, "status": "stopped", "reason": "container stopped; no live Engine stats"}
+        try:
+            async with asyncio.timeout(3):
+                current = self._stats_values(await self.engine.stats(identity))
+                current["monotonic"] = self.clock()
+            previous = self.previous_stats.get(identity)
+            self.previous_stats[identity] = (item.get("Image"), state.get("StartedAt"), current)
+            result = {**base, **{key: current[key] for key in base if key in current},
+                      "sample_time": current["read"],
+                      "status": "warming", "reason": "CPU/rates require two shared Engine samples"}
+            if previous and previous[:2] == (item.get("Image"), state.get("StartedAt")):
+                old = previous[2]
+                elapsed = current["monotonic"] - old["monotonic"]
+                delta_system = current["system"] - old["system"]
+                delta_cpu = current["cpu"] - old["cpu"]
+                if 0 < elapsed <= 30 and delta_system > 0 and delta_cpu >= 0:
+                    result.update(cpu_percent=delta_cpu / delta_system * current["cpus"] * 100,
+                                  status="ok", reason="two shared Engine samples; CPU may exceed 100%")
+                    for key in ("net_rx_bytes", "net_tx_bytes", "block_read_bytes", "block_write_bytes"):
+                        if current[key] is not None and old[key] is not None and current[key] >= old[key]:
+                            result[key + "_per_second"] = (current[key] - old[key]) / elapsed
+            return result
+        except (Rejected, TimeoutError, OSError, KeyError, ValueError, TypeError, AttributeError):
+            self.previous_stats.pop(identity, None)
+            return {**base, "status": "unknown", "reason": "bounded Engine stats unavailable or malformed"}
+
+    async def snapshot(self):
+        async with self.sample_lock:
+            if self.sample_cache is not None and self.clock() - self.sample_at < self.SAMPLE_INTERVAL:
+                return copy.deepcopy(self.sample_cache)
+            try:
+                async with asyncio.timeout(self.SNAPSHOT_TIMEOUT):
+                    await self.ensure_inventory()
+                    async with asyncio.timeout(self.ENGINE_BATCH_TIMEOUT):
+                        items = await self._items()
+                        gate = asyncio.Semaphore(8)
+
+                        async def sample(item):
+                            async with gate:
+                                return {**self._view(item), "resources": await self._resources(item)}
+
+                        result = await _gather(*(sample(item) for item in items))
+                    self.previous_stats = {key: value for key, value in self.previous_stats.items()
+                                           if key in {item["Id"] for item in items}}
+            except (Rejected, OSError, TimeoutError, KeyError, TypeError, AttributeError):
+                self.previous_stats.clear()
+                result = [{"id": "docker", "readonly": True, "status": "unavailable",
+                           "reason": "Docker unavailable or snapshot deadline exceeded"}]
+            self.sample_at = self.clock()
+            self.sample_cache = copy.deepcopy(result)
+            return result
+
+    async def inspect(self, identity: str):
+        await self.ensure_inventory()
+        view = self._view(await self.engine.inspect(text(identity, ID_PATTERN, 64)))
+        return {"ok": True, **view, "container": copy.deepcopy(view)}
+
+    async def _adopted(self, identity):
+        await self.ensure_inventory()
+        item = await self.engine.inspect(text(identity, ID_PATTERN, 64))
+        kind, reason = self._classification(item)
+        if kind != "adopted" or reason:
+            raise Rejected(reason or "container not adopted")
+        if item["State"].get("Paused") or item["State"].get("Restarting"):
+            raise Rejected("container has transitional state")
+        return item
+
+    async def adopt(self, identity: str, confirm: bool):
+        if confirm is not True:
+            raise Rejected("explicit adoption confirmation required")
+        async with self.lock:
+            await self.ensure_inventory()
+            self.sample_cache = None
+            item = await self.engine.inspect(text(identity, ID_PATTERN, 64))
+            ids, unavailable = self._inventory()
+            if unavailable:
+                return readonly(unavailable)
+            if identity in ids or self.managed_metadata(item):
+                return readonly("managed containers cannot be adopted; labels cannot spoof independence")
+            reason = self.safety_reason(item)
+            if reason:
+                return readonly(reason)
+            records = self.store.read("adoptions.json", {})
+            records[identity] = {"fingerprint": self.fingerprint(item), "name": item["Name"]}
+            self.store.write("adoptions.json", records)
+            return {"ok": True, "container": self._view(item)}
+
+    async def action(self, identity: str, action: str):
+        if action not in {"start", "stop", "restart"}:
+            raise Rejected("unsupported container action")
+        async with self.lock:
+            item = await self._adopted(identity)
+            if action == "restart" and not item["State"]["Running"]:
+                raise Rejected("restart requires a running container")
+            self.sample_cache = None
+            try:
+                await self.engine.action(identity, action)
+                actual = await self._adopted(identity)
+            except (Rejected, OSError, TimeoutError):
+                return {"status": "unknown", "reason": "Engine action/readback unavailable; inspect before retrying"}
+            state = actual["State"]
+            if (state.get("Running") != (action != "stop") or state.get("Paused") or state.get("Restarting")
+                    or (action == "restart" and (not state.get("StartedAt") or not item["State"].get("StartedAt")
+                        or state["StartedAt"] == item["State"]["StartedAt"]))):
+                return {"status": "unknown", "reason": "container action completion not proven by Engine state/start-time readback"}
+            return {"ok": True, "container": self._view(actual)}
+
+    async def _image(self, reference):
+        text(reference, IMAGE_PATTERN, 256)
+        approved = self.store.read("images.json", {}).get("arm64", [])
+        if reference not in approved:
+            raise Rejected("image digest not approved by local ARM64 policy")
+        image = await self.engine.image(reference)
+        if (image.get("Architecture") != "arm64" or image.get("Os") != "linux"
+                or reference not in image.get("RepoDigests", [])):
+            raise Rejected("local image is not the approved Linux ARM64 digest")
+        return image
+
+    async def preview(self, identity: str, image: str):
+        async with self.lock:
+            old = await self._adopted(identity)
+            if any(identity in {t["old_id"], t.get("new_id")} and t["status"] != "restored"
+                   for t in self._transactions().values()):
+                raise Rejected("container already protected by a pending rollback transaction")
+            await self._image(image)  # Never implicitly pull or trust a mutable tag.
+            token = self._token("rebuild")
+            self.plans[token] = {"kind": "rebuild", "id": identity, "image": image,
+                                 "fingerprint": self.fingerprint(old), "running": old["State"]["Running"],
+                                 "expires": self.clock() + self.TTL}
+            return {"ok": True, "supported": True, "can_rebuild": True, "token": token, "ttl": self.TTL, "id": identity, "image": image,
+                    "rollback": "retained old container/image; no data rollback guarantee"}
+
+    def _consume(self, token, kind):
+        text(token, r"[A-Za-z0-9_-]{1,100}", 100)
+        plan = self.plans.pop(token, None)
+        if not plan or plan["kind"] != kind or plan["expires"] <= self.clock():
+            raise Rejected("preview expired, consumed or invalid")
+        return plan
+
+    def _transactions(self):
+        return self.store.read("rebuilds.json", {})
+
+    def _save_transaction(self, key, transaction):
+        records = self._transactions()
+        records[key] = transaction
+        self.store.write("rebuilds.json", records)
+
+    async def _restore(self, transaction):
+        # No new arbitrary create is used for rollback: keep the exact old object,
+        # image, writable layer and complete config. Recheck its fingerprint.
+        await self.ensure_inventory()
+        self.sample_cache = None
+        old = await self.engine.inspect(transaction["old_id"])
+        if self.fingerprint(old) != transaction["fingerprint"]:
+            raise Rejected("retained rollback container changed")
+        ids, unavailable = self._inventory()
+        if unavailable or old["Id"] in ids:
+            raise Rejected("managed inventory cannot prove safe rollback")
+        if (old["Name"] not in {"/" + transaction["name"], "/" + transaction["backup_name"]}
+                or self.safety_reason(old)):
+            raise Rejected("retained container identity/configuration changed")
+        if transaction.get("new_id"):
+            new = await self.engine.inspect(transaction["new_id"])
+            if new["Name"] != "/" + transaction["name"] or self.fingerprint(new) != transaction.get("new_fingerprint"):
+                raise Rejected("replacement changed; manual recovery required")
+            if self.managed_metadata(new) or new["Id"] in ids or self.safety_reason(new):
+                raise Rejected("replacement is not proven independent")
+            if new["State"]["Running"]:
+                await self.engine.action(new["Id"], "stop")
+            await self.engine.remove(new["Id"])
+        if old["Name"] != "/" + transaction["name"]:
+            await self.engine.rename(old["Id"], transaction["name"])
+        if old["State"]["Running"] != transaction["running"]:
+            await self.engine.action(old["Id"], "start" if transaction["running"] else "stop")
+        actual = await self.engine.inspect(old["Id"])
+        if (actual["Name"] != "/" + transaction["name"] or actual["State"]["Running"] != transaction["running"]
+                or self.fingerprint(actual) != transaction["fingerprint"]):
+            raise Rejected("rollback readback failed")
+        records = self.store.read("adoptions.json", {})
+        records.pop(transaction.get("new_id"), None)
+        records[old["Id"]] = {"name": actual["Name"], "fingerprint": self.fingerprint(actual)}
+        self.store.write("adoptions.json", records)
+
+    async def rebuild(self, token: str):
+        async with self.lock:
+            plan = self._consume(token, "rebuild")
+            old = await self._adopted(plan["id"])
+            if self.fingerprint(old) != plan["fingerprint"] or old["State"]["Running"] != plan["running"]:
+                raise Rejected("container changed after preview")
+            image_info = await self._image(plan["image"])
+            if self.clock() >= plan["expires"]:
+                raise Rejected("rebuild preview expired during preflight")
+            name = text(old["Name"].lstrip("/"), r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", 101)
+            backup_name = f"rock5b-backup-{old['Id'][:12]}-{hashlib.sha256(token.encode()).hexdigest()[:16]}"
+            transaction = {"old_id": old["Id"], "name": name, "backup_name": backup_name, "fingerprint": self.fingerprint(old),
+                           "running": old["State"]["Running"], "backup": copy.deepcopy(old), "status": "prepared"}
+            self._save_transaction(token, transaction)  # Complete unmasked inspect, private 0600 state only.
+            try:
+                if transaction["running"]:
+                    await self.engine.action(old["Id"], "stop")
+                await self.engine.rename(old["Id"], backup_name)
+                transaction["status"] = "old-retained"
+                self._save_transaction(token, transaction)
+                # Clone complete supported configuration; never accept browser-supplied
+                # Docker fields. Unsupported namespace/mount/restart policy is readonly.
+                config = copy.deepcopy(old["Config"])
+                config["Image"] = plan["image"]
+                config["HostConfig"] = copy.deepcopy(old["HostConfig"])
+                created = await self.engine.create(name, config)
+                transaction["new_id"] = text(created["Id"], ID_PATTERN, 64)
+                new = await self.engine.inspect(transaction["new_id"])
+                transaction["new_fingerprint"] = self.fingerprint(new)
+                transaction["status"] = "replacement-created"
+                self._save_transaction(token, transaction)
+                if transaction["running"]:
+                    await self.engine.action(new["Id"], "start")
+                actual = await self.engine.inspect(new["Id"])
+                if (actual["State"]["Running"] != transaction["running"]
+                        or actual["Name"] != "/" + name or actual["Image"] != image_info.get("Id")
+                        or actual["Config"].get("Image") != plan["image"]
+                        or self.safety_reason(actual) or self.managed_metadata(actual)):
+                    raise Rejected("replacement image/configuration/state readback failed")
+                records = self.store.read("adoptions.json", {})
+                records.pop(old["Id"], None)
+                records[new["Id"]] = {"fingerprint": self.fingerprint(actual), "name": actual["Name"]}
+                self.store.write("adoptions.json", records)
+                transaction["status"] = "complete"
+                self._save_transaction(token, transaction)
+                return {"ok": True, "id": new["Id"], "rollback_token": token,
+                        "data_rollback": False, "old_image_retained": True}
+            except BaseException as exc:
+                try:
+                    await asyncio.shield(self._restore(transaction))
+                    transaction["status"] = "restored"
+                    restored = True
+                except (OSError, Rejected):
+                    transaction["status"] = "recovery-required"
+                    restored = False
+                self._save_transaction(token, transaction)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                return {"ok": False, "restored": restored, "rollback_token": token,
+                        "reason": "rebuild failed; old container restored" if restored else "rebuild failed; manual recovery required",
+                        "data_rollback": False}
+
+    async def rollback(self, token: str):
+        text(token, r"[A-Za-z0-9_-]{1,100}", 100)
+        async with self.lock:
+            transaction = self._transactions().get(token)
+            if not transaction or transaction["status"] not in {"complete", "recovery-required", "replacement-created", "old-retained", "prepared"}:
+                raise Rejected("no pending rollback transaction")
+            await self._restore(transaction)
+            transaction["status"] = "restored"
+            self._save_transaction(token, transaction)
+            return {"ok": True, "id": transaction["old_id"], "data_rollback": False}
+
+    async def disk_preview(self, identities: list[str]):
+        if type(identities) is not list or not 1 <= len(identities) <= 32 or len(set(identities)) != len(identities):
+            raise Rejected("cleanup requires unique explicit full container IDs")
+        async with self.lock:
+            items, total = [], 0
+            for identity in identities:
+                item = await self._adopted(identity)
+                if item["State"]["Running"] or item["State"]["Status"] not in {"exited", "created"}:
+                    raise Rejected("cleanup only permits adopted stopped containers")
+                # Retained rollback objects and replacements are excluded until
+                # their transactions are restored or explicitly retired outside this API.
+                if any(identity in {t["old_id"], t.get("new_id")} and t["status"] != "restored"
+                       for t in self._transactions().values()):
+                    raise Rejected("container protected by rollback transaction")
+                items.append({"id": identity, "fingerprint": self.fingerprint(item)})
+                total += max(0, int(item.get("SizeRw", 0)))
+            token = self._token("cleanup")
+            self.plans[token] = {"kind": "cleanup", "items": items, "expires": self.clock() + self.TTL}
+            return {"ok": True, "token": token, "ttl": self.TTL, "ids": identities,
+                    "estimated_bytes": total, "scope": "stopped adopted containers only; no volumes/images/prune/log deletion"}
+
+    async def disk_clean(self, token: str):
+        async with self.lock:
+            plan = self._consume(token, "cleanup")
+            removed = []
+            try:
+                for entry in plan["items"]:
+                    if self.clock() >= plan["expires"]:
+                        raise Rejected("cleanup preview expired")
+                    item = await self._adopted(entry["id"])
+                    if (self.fingerprint(item) != entry["fingerprint"] or item["State"]["Running"]
+                            or item["State"]["Status"] not in {"exited", "created"}):
+                        raise Rejected("cleanup target changed since preview")
+                    if any(entry["id"] in {t["old_id"], t.get("new_id")} and t["status"] != "restored"
+                           for t in self._transactions().values()):
+                        raise Rejected("cleanup target acquired rollback protection")
+                    if self.clock() >= plan["expires"]:
+                        raise Rejected("cleanup preview expired during target recheck")
+                    await self.engine.remove(entry["id"])  # No force: engine enforces final race boundary.
+                    removed.append(entry["id"])
+                    records = self.store.read("adoptions.json", {})
+                    records.pop(entry["id"], None)
+                    self.store.write("adoptions.json", records)
+            except (Rejected, OSError):
+                return {"ok": False, "removed": removed, "reason": "cleanup stopped: target changed, expired or engine refused deletion"}
+            return {"ok": True, "removed": removed}
+
+    def disks(self):
+        if self.fixture:
+            return [{"id": "data", "mount": "/mnt/data", "total_bytes": 64 * 1024**3,
+                     "free_bytes": 40 * 1024**3, "readonly": True,
+                     "reason": "only explicit adopted stopped-container cleanup is available"}]
+        result = []
+        for name, path in (("data", "/mnt/data"), ("boot", "/mnt/boot"), ("overlay", "/mnt/overlay")):
+            try:
+                info = os.statvfs(path)
+                result.append({"id": name, "mount": path, "total_bytes": info.f_blocks * info.f_frsize,
+                               "free_bytes": info.f_bavail * info.f_frsize, "readonly": True,
+                               "reason": "filesystem/volume/log/prune cleanup prohibited"})
+            except OSError:
+                result.append({"id": name, "readonly": True, "reason": "mount unavailable"})
+        return result

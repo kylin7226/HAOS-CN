@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+import argparse
+from email.parser import BytesParser
+import hashlib
+import json
+from pathlib import Path
+import re
+import stat
+import struct
+
+ROOT = Path(__file__).resolve().parents[2]
+REQUIRED_MODULES = {
+    "__init__.py", "__main__.py", "auth.py", "broker.py", "cli.py",
+    "containers.py", "demo.py", "hardware.py", "host.py", "metrics.py",
+    "operations.py", "protocol.py", "ssh.py", "ssh_keys.py", "tasks.py", "terminal.py", "webapi.py",
+}
+REQUIRED_UNITS = {
+    "haos-manager.service", "haos-manager.socket", "haos-manager-broker.service",
+    "haos-manager-metrics.service", "haos-manager-restore.service",
+}
+PYTHON_VERSIONS = {
+    "aiohttp": "3.14.5", "aiohappyeyeballs": "2.6.1", "aiosignal": "1.4.0",
+    "attrs": "25.3.0", "frozenlist": "1.8.0", "idna": "3.10",
+    "multidict": "6.7.0", "propcache": "0.4.1", "typing_extensions": "4.12.2",
+    "yarl": "1.25.1",
+}
+PYTHON_EXTENSION_SUFFIX = ".cpython-312-aarch64-linux-gnu.so"
+NATIVE_MODULES = {
+    "aiohttp": {"aiohttp/_http_parser", "aiohttp/_http_writer", "aiohttp/_websocket/mask", "aiohttp/_websocket/reader_c"},
+    "frozenlist": {"frozenlist/_frozenlist"}, "multidict": {"multidict/_multidict"},
+    "propcache": {"propcache/_helpers_c"}, "yarl": {"yarl/_quoting_c"},
+}
+VENDOR_ASSETS = {
+    "@xterm/xterm": ("6.0.0", "xterm", {"xterm.js", "xterm.mjs", "xterm.js.map", "xterm.mjs.map", "xterm.css"}),
+    "@xterm/addon-fit": ("0.11.0", "addon-fit", {"addon-fit.js", "addon-fit.mjs", "addon-fit.js.map", "addon-fit.mjs.map"}),
+}
+
+
+def checked_path(root, relative):
+    relative = Path(relative)
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"不安全的管理器路径: {relative}")
+    for ancestor in (root, *root.parents):
+        if ancestor.is_symlink():
+            raise ValueError(f"管理器路径不得为符号链接: {ancestor}")
+    path = root
+    for part in relative.parts:
+        path = path / part
+        if path.is_symlink():
+            raise ValueError(f"管理器路径不得为符号链接: {path}")
+    return path
+
+
+def file_bytes(root, relative, executable=False):
+    path = checked_path(root, relative)
+    try:
+        mode = path.stat().st_mode
+        if not stat.S_ISREG(mode) or executable and not mode & 0o111:
+            raise ValueError(f"管理器文件类型或执行权限无效: {path}")
+        return path.read_bytes()
+    except OSError as error:
+        raise ValueError(f"管理器文件缺失或不可读: {path}") from error
+
+
+def matching_file(source_root, target, relative, destination=None, executable=False):
+    source = file_bytes(source_root, relative, executable)
+    if source != file_bytes(target, destination or relative, executable):
+        raise ValueError(f"管理器文件不匹配: {relative}")
+
+
+def aarch64_elf(data, name, extension=False):
+    if (len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01"
+            or struct.unpack_from("<H", data, 18)[0] != 183
+            or struct.unpack_from("<H", data, 16)[0] not in ((3,) if extension else (2, 3))
+            or struct.unpack_from("<I", data, 20)[0] != 1
+            or struct.unpack_from("<H", data, 52)[0] != 64):
+        raise ValueError(f"必须为 AArch64 ELF: {name}")
+    offset = struct.unpack_from("<Q", data, 32)[0]
+    size, count = struct.unpack_from("<HH", data, 54)
+    if (not count or count == 0xffff or size != 56 or offset < 64
+            or offset > len(data) or count > (len(data) - offset) // size):
+        raise ValueError(f"ELF program header 越界或截断: {name}")
+    types = []
+    for index in range(count):
+        kind, _, start, _, _, length, memory, _ = struct.unpack_from("<IIQQQQQQ", data, offset + index * size)
+        if start > len(data) or length > len(data) - start or kind == 1 and memory < length:
+            raise ValueError(f"ELF segment 越界或截断: {name}")
+        types.append(kind)
+    return types
+
+
+def normalize(name):
+    return re.sub(r"[-_.]+", "_", name).lower()
+
+
+def audit_python(target, lock):
+    packages = lock.get("packages", [])
+    expected = {item["name"]: item["version"] for item in packages}
+    if (len(packages) != 10 or expected != PYTHON_VERSIONS
+            or lock.get("install_directory") != "/usr/lib/haos-manager-python"
+            or lock.get("environment", {}).get("python_full_version") != "3.12.15"
+            or lock.get("environment", {}).get("platform_machine") != "aarch64"):
+        raise ValueError("私有 Python 固定依赖锁不完整")
+    private = checked_path(target, "usr/lib/haos-manager-python")
+    if not private.is_dir():
+        raise ValueError("私有 Python 目录缺失")
+    for path in private.rglob("*"):
+        checked_path(private, path.relative_to(private))
+    installed = {}
+    for directory in private.glob("*.dist-info"):
+        metadata = BytesParser().parsebytes(file_bytes(private, directory.relative_to(private) / "METADATA"))
+        names, versions = metadata.get_all("Name", []), metadata.get_all("Version", [])
+        if len(names) != 1 or len(versions) != 1:
+            raise ValueError("私有 Python 元信息无效")
+        name, version = normalize(names[0]), versions[0]
+        if name in installed or directory.name != f"{name}-{version}.dist-info":
+            raise ValueError("私有 Python 元信息重复或路径版本不符")
+        installed[name] = version
+    if installed != expected:
+        raise ValueError("私有 Python 运行包缺失或版本不符")
+    for item in packages:
+        name = item["name"]
+        modules = item.get("native_modules", [])
+        if len(modules) != len(set(modules)) or set(modules) != NATIVE_MODULES.get(name, set()):
+            raise ValueError(f"私有 Python 原生扩展清单不完整: {name}")
+        entries = ["typing_extensions.py"] if name == "typing_extensions" else [f"{name}/__init__.py"]
+        if name == "attrs":
+            entries.append("attr/__init__.py")
+        for entry in entries:
+            if not file_bytes(private, entry):
+                raise ValueError(f"私有 Python 运行模块为空: {entry}")
+        for module in modules:
+            path = Path(module)
+            candidates = list((private / path.parent).glob(path.name + ".*.so"))
+            if len(candidates) != 1 or candidates[0].name != path.name + PYTHON_EXTENSION_SUFFIX:
+                raise ValueError(f"缺少唯一 cpython-312 原生扩展: {module}")
+            aarch64_elf(file_bytes(private, candidates[0].relative_to(private)), module, extension=True)
+    for path in private.rglob("*.so"):
+        if not path.name.endswith(PYTHON_EXTENSION_SUFFIX):
+            raise ValueError(f"私有 Python 扩展 ABI 无效: {path.name}")
+        aarch64_elf(file_bytes(private, path.relative_to(private)), path.name, extension=True)
+    global_names = set(expected) | {"attr"}
+    for relative in ("usr/lib", "usr/local/lib"):
+        library = checked_path(target, relative)
+        for directory in library.glob("python*"):
+            checked_path(library, directory.name)
+            for scheme in ("site-packages", "dist-packages"):
+                site = checked_path(directory, scheme)
+                if not site.exists():
+                    continue
+                for path in site.iterdir():
+                    if any(re.match(re.escape(name) + r"(?:$|_)", normalize(path.name)) for name in global_names):
+                        raise ValueError(f"管理器依赖污染了全局 Python: {path.name}")
+
+
+def audit_vendor(target, lock):
+    packages = lock.get("packages", [])
+    if (len(packages) != len(VENDOR_ASSETS) or {item["name"] for item in packages} != set(VENDOR_ASSETS)
+            or lock.get("install_directory") != "/usr/share/haos-manager/vendor"):
+        raise ValueError("本地终端资源锁不完整")
+    for item in packages:
+        version, prefix, assets = VENDOR_ASSETS[item["name"]]
+        hashes = item.get("asset_sha256", {})
+        licenses = item.get("license_files", {})
+        if (item["version"] != version or len(item.get("assets", [])) != len(assets)
+                or set(item.get("assets", [])) != assets or set(hashes) != assets or set(licenses) != {"LICENSE"}):
+            raise ValueError("本地终端资源摘要清单不完整")
+        files = {**hashes, f"licenses/{prefix}-LICENSE": licenses["LICENSE"]}
+        for name, expected in files.items():
+            data = file_bytes(target, Path("usr/share/haos-manager/vendor") / name)
+            if not data or not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected) or hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError(f"本地终端资源摘要不符: {name}")
+
+
+MANAGER_RESIDUE = (
+    "usr/lib/haos-manager",
+    "usr/lib/haos-manager-python",
+    "usr/share/haos-manager",
+    "usr/sbin/haos-rock5b-manager",
+    "usr/lib/tmpfiles.d/haos-manager.conf",
+    "usr/bin/rkmon-export",
+    "mnt/data/haos-manager",
+)
+
+
+def audit_disabled(target):
+    # Option deselected: the rootfs must be byte-for-byte free of the add-on,
+    # including its private dependencies, exporter, user and enabled units.
+    for relative in MANAGER_RESIDUE:
+        path = checked_path(target, relative)
+        if path.exists():
+            raise ValueError(f"管理器选项关闭时不得残留: {relative}")
+    units = target / "usr/lib/systemd/system"
+    if units.is_dir():
+        for path in units.rglob("haos-manager*"):
+            raise ValueError(f"管理器选项关闭时不得残留: {path.relative_to(target)}")
+    for name in ("etc/passwd", "etc/shadow"):
+        path = target / name
+        if path.exists() and any(line.startswith("haos-manager:") for line in path.read_text().splitlines()):
+            raise ValueError("管理器选项关闭时不得保留专用用户")
+    return {"manager": "disabled", "residue": "none"}
+
+
+def audit(target):
+    target = Path(target).absolute()
+    package = ROOT / "buildroot-external/package/haos-rock5b-manager"
+    overlay = ROOT / "buildroot-external/board/radxa/rock5b/rootfs-overlay"
+    # The manager is an opt-in add-on: the unconditional board overlay must
+    # never carry its units, launcher or tmpfiles, or a deselected build
+    # would still enable broken services at boot.
+    for path in overlay.rglob("*haos-manager*"):
+        raise ValueError(f"板级 overlay 不得携带管理器外挂文件: {path}")
+    if (overlay / "usr/sbin/haos-rock5b-manager").exists():
+        raise ValueError("板级 overlay 不得携带管理器初始化命令")
+    if not checked_path(target, "usr/lib/haos-manager/haos_manager").is_dir():
+        return audit_disabled(target)
+    sources = checked_path(package, "src/haos_manager")
+    modules = {source.name for source in sources.glob("*.py")}
+    if not REQUIRED_MODULES <= modules:
+        raise ValueError("管理器源模块必要清单不完整")
+    for name in sorted(modules):
+        matching_file(package, target, f"src/haos_manager/{name}", f"usr/lib/haos-manager/haos_manager/{name}")
+    matching_file(package, target, "sbin/haos-rock5b-manager", "usr/sbin/haos-rock5b-manager", executable=True)
+    matching_file(package, target, "tmpfiles.d/haos-manager.conf", "usr/lib/tmpfiles.d/haos-manager.conf")
+    for name in ("index.html", "app.js", "style.css"):
+        matching_file(package, target, f"assets/{name}", f"usr/share/haos-manager/{name}")
+    scripts = file_bytes(package, "assets/app.js").decode()
+    html = file_bytes(package, "assets/index.html").decode()
+    if re.search(r"(?:src|href)=[\"']https?://", html) or "eval(" in scripts:
+        raise ValueError("管理网页存在外部脚本或动态执行")
+    units = checked_path(package, "systemd")
+    names = {source.name for source in units.glob("haos-manager*") if source.is_file()}
+    if not REQUIRED_UNITS <= names:
+        raise ValueError("管理器服务必要清单不完整")
+    for name in sorted(names):
+        matching_file(package, target, f"systemd/{name}", f"usr/lib/systemd/system/{name}")
+    for name in ("broker", "metrics", "restore"):
+        parent = checked_path(target, "usr/lib/systemd/system/multi-user.target.wants")
+        path = parent / f"haos-manager-{name}.service"
+        if not path.is_symlink() or path.readlink() != Path(f"../haos-manager-{name}.service"):
+            raise ValueError("管理器服务启用链接无效")
+    socket_link = checked_path(target, "usr/lib/systemd/system/sockets.target.wants") / "haos-manager.socket"
+    if not socket_link.is_symlink() or socket_link.readlink() != Path("../haos-manager.socket"):
+        raise ValueError("管理器监听启用链接无效")
+    users = file_bytes(target, "etc/passwd").decode().splitlines()
+    entries = [line.split(":") for line in users if line.startswith("haos-manager:")]
+    if len(entries) != 1 or len(entries[0]) != 7 or not entries[0][2].isdigit() or int(entries[0][2]) == 0 or entries[0][-1] not in ("/sbin/nologin", "/usr/sbin/nologin"):
+        raise ValueError("管理网页专用非 root 用户无效")
+    shadow = file_bytes(target, "etc/shadow").decode().splitlines()
+    locked = [line.split(":")[1] for line in shadow if line.startswith("haos-manager:")]
+    if len(locked) != 1 or not locked[0].startswith(("*", "!")):
+        raise ValueError("管理网页系统用户未锁定")
+    for name in ("mnt/data/haos-manager/private/admin.json", "mnt/data/haos-manager/web/tls.key"):
+        if checked_path(target, name).exists():
+            raise ValueError("镜像不得携带管理器默认凭据")
+    data = file_bytes(target, "usr/bin/rkmon-export", executable=True)
+    if 3 in aarch64_elf(data, "rkmon-export"):
+        raise ValueError("指标 exporter 不得依赖动态解释器")
+    locks = {}
+    dependencies = ROOT / "buildroot-external/package/haos-manager-deps"
+    for name in ("python.lock.json", "build.lock.json", "assets.lock.json"):
+        matching_file(dependencies, target, name, f"usr/share/haos-manager/dependencies/{name}")
+        locks[name] = json.loads(file_bytes(dependencies, name))
+    audit_python(target, locks["python.lock.json"])
+    audit_vendor(target, locks["assets.lock.json"])
+    return {"manager": "0.1.0", "aiohttp": "3.14.5", "exporter_sha256": hashlib.sha256(data).hexdigest(), "arm64_runtime_import": "requires native board verification", "hardware": "not board verified"}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("target", type=Path)
+    args = parser.parse_args()
+    print(json.dumps(audit(args.target), ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

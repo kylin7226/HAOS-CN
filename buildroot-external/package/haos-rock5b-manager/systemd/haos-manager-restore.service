@@ -1,0 +1,17 @@
+[Unit]
+Description=Restore Rock 5B manager fixed runtime listener template
+DefaultDependencies=no
+After=mnt-data.mount local-fs.target
+Before=sockets.target haos-manager.socket shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/mnt/data
+ConditionPathExists=/mnt/data/haos-manager/web/config.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/haos-rock5b-manager restore
+RemainAfterExit=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

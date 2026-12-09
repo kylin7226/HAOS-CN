@@ -1,0 +1,247 @@
+import asyncio
+import hmac
+import ipaddress
+import json
+import os
+from pathlib import Path
+import socket
+import time
+
+from .auth import Sessions
+from .broker import OPERATIONS
+from .protocol import connect, read_message, rpc, send_message
+
+COOKIE = "haos_manager_session"
+
+
+class AuthenticationRequired(ValueError):
+    pass
+
+
+class WebAPI:
+    def __init__(self, config, broker_path="/run/haos-manager/broker.sock"):
+        self.config = config
+        self.broker_path = broker_path
+        self.sessions = Sessions()
+        self.terminal_grants = {}
+        self.sockets = {}
+        self.assets = Path("/usr/share/haos-manager")
+
+    async def call(self, operation, params=None):
+        return await rpc(self.broker_path, operation, params)
+
+    def check_request(self, request):
+        if not request.secure or request.host != self.config["authority"]:
+            raise ValueError("HTTPS 或 Host 不匹配")
+        address = ipaddress.ip_address(request.remote)
+        if not any(address in ipaddress.ip_network(net) for net in self.config["networks"]):
+            raise ValueError("来源不在授权局域网接口")
+        origin = request.headers.get("Origin")
+        if origin is not None and origin != self.config["origin"]:
+            raise ValueError("Origin 不匹配")
+        if request.method != "GET" and origin != self.config["origin"]:
+            raise ValueError("缺少同源授权")
+
+    def session(self, request, csrf=False):
+        token = request.cookies.get(COOKIE)
+        entry = self.sessions.get(token)
+        if not entry:
+            raise AuthenticationRequired("会话无效，请重新登录")
+        if csrf and not hmac.compare_digest(request.headers.get("X-CSRF-Token", ""), entry["csrf"]):
+            raise ValueError("CSRF 校验失败")
+        return token, entry
+
+    async def body(self, request):
+        if request.content_type != "application/json":
+            raise ValueError("请求必须为 JSON")
+        value = await request.json()
+        if not isinstance(value, dict):
+            raise ValueError("请求参数必须为对象")
+        return value
+
+    async def bootstrap(self, request):
+        from aiohttp import web
+        result = await self.call("bootstrap")
+        entry = self.sessions.get(request.cookies.get(COOKIE))
+        return web.json_response({**result, "demo": False, "authenticated": bool(entry), **({"csrf": entry["csrf"]} if entry else {})})
+
+    async def login(self, request):
+        from aiohttp import web
+        data = await self.body(request)
+        await self.call("auth.login", data)
+        old = request.cookies.get(COOKIE)
+        await self.revoke(old)
+        token, entry = self.sessions.create()
+        response = web.json_response({"csrf": entry["csrf"]})
+        response.set_cookie(COOKIE, token, secure=True, httponly=True, samesite="Strict", path="/", max_age=self.sessions.absolute)
+        return response
+
+    async def revoke(self, token):
+        self.sessions.revoke(token)
+        for ticket, grant in list(self.terminal_grants.items()):
+            if grant["session"] == token:
+                del self.terminal_grants[ticket]
+        for ws in list(self.sockets.get(token, ())):
+            await ws.close(code=1008, message=b"session revoked")
+
+    async def logout(self, request):
+        from aiohttp import web
+        token, _ = self.session(request, csrf=True)
+        await self.revoke(token)
+        response = web.json_response({"success": True})
+        response.del_cookie(COOKIE, path="/")
+        return response
+
+    async def state(self, request):
+        from aiohttp import web
+        self.session(request)
+        return web.json_response(await self.call("snapshot"))
+
+    async def metrics(self, request):
+        from aiohttp import web
+        self.session(request)
+        return web.json_response(await self.call("metrics"))
+
+    async def action(self, request):
+        from aiohttp import web
+        self.session(request, csrf=True)
+        data = await self.body(request)
+        operation, params = data.get("operation"), data.get("params", {})
+        if operation not in OPERATIONS or operation == "snapshot" or not isinstance(params, dict):
+            raise ValueError("动作不受支持")
+        return web.json_response({"result": await self.call(operation, params)})
+
+    async def terminal_grant(self, request):
+        from aiohttp import web
+        token, _ = self.session(request, csrf=True)
+        data = await self.body(request)
+        self.terminal_grants = {key: value for key, value in self.terminal_grants.items() if value["expires"] > time.monotonic() and self.sessions.get(value["session"], touch=False)}
+        if len(self.terminal_grants) >= 8:
+            raise ValueError("终端授权数量超限")
+        result = await self.call("terminal.grant", data)
+        ticket = self.sessions.grant(token, data.get("target"))
+        self.terminal_grants[ticket] = {"session": token, "broker": result["ticket"], "expires": time.monotonic() + 30}
+        return web.json_response({"ticket": ticket})
+
+    async def terminal(self, request):
+        from aiohttp import web, WSMsgType
+        if request.headers.get("Origin") != self.config["origin"] or request.query_string:
+            raise ValueError("终端必须精确同源，授权不能放入 URL")
+        token, _ = self.session(request)
+        if sum(len(items) for items in self.sockets.values()) >= 2:
+            raise ValueError("终端会话数量已达上限")
+        ws = web.WebSocketResponse(max_msg_size=16384, heartbeat=15, compress=False)
+        self.sockets.setdefault(token, set()).add(ws)
+        writer = None
+        try:
+            await ws.prepare(request)
+            first = await asyncio.wait_for(ws.receive(), 5)
+            if first.type != WSMsgType.TEXT:
+                raise ValueError("缺少终端授权")
+            data = json.loads(first.data)
+            if not isinstance(data, dict) or not isinstance(data.get("ticket"), str):
+                raise ValueError("终端授权格式无效")
+            ticket = data.get("ticket")
+            self.sessions.consume(ticket, token)
+            grant = self.terminal_grants.pop(ticket)
+            reader, writer = await connect(self.broker_path)
+            await send_message(writer, {"operation": "terminal.open", "params": {"ticket": grant["broker"]}})
+
+            async def upstream():
+                window, frames, amount = time.monotonic(), 0, 0
+                async for message in ws:
+                    if not self.sessions.get(token, touch=False):
+                        raise ValueError("会话已过期")
+                    if message.type != WSMsgType.TEXT:
+                        raise ValueError("终端只接受文本协议帧")
+                    now = time.monotonic()
+                    if now - window >= 1:
+                        window, frames, amount = now, 0, 0
+                    frames += 1
+                    amount += len(message.data.encode())
+                    if frames > 100 or amount > 32768:
+                        raise ValueError("终端帧速率超限")
+                    self.sessions.get(token)
+                    data = json.loads(message.data)
+                    if not isinstance(data, dict):
+                        raise ValueError("终端帧无效")
+                    await send_message(writer, data)
+
+            async def downstream():
+                while True:
+                    data = await read_message(reader, timeout=900)
+                    await asyncio.wait_for(ws.send_json(data), 10)
+                    if data.get("type") == "closed" or "error" in data:
+                        return
+
+            async def expiry():
+                while self.sessions.get(token, touch=False):
+                    await asyncio.sleep(2)
+
+            tasks = [asyncio.create_task(item()) for item in (upstream, downstream, expiry)]
+            try:
+                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        except (ValueError, KeyError, OSError, TimeoutError, TypeError):
+            await ws.close(code=1008, message=b"terminal authorization or transport failure")
+        finally:
+            self.sockets[token].discard(ws)
+            if not self.sockets[token]:
+                del self.sockets[token]
+            if writer:
+                writer.close()
+                await writer.wait_closed()
+            await ws.close()
+        return ws
+
+    def application(self):
+        from aiohttp import web
+
+        @web.middleware
+        async def boundary(request, handler):
+            try:
+                self.check_request(request)
+                response = await handler(request)
+            except AuthenticationRequired:
+                response = web.json_response({"error": "会话无效，请重新登录"}, status=401)
+            except (ValueError, OSError, TimeoutError, KeyError, TypeError):
+                response = web.json_response({"error": "请求被拒绝、会话失效或维护服务不可用"}, status=403)
+            response.headers.update({"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store", "Strict-Transport-Security": "max-age=31536000"})
+            return response
+
+        app = web.Application(middlewares=[boundary], client_max_size=65536)
+        app.router.add_get("/api/bootstrap", self.bootstrap)
+        app.router.add_post("/api/login", self.login)
+        app.router.add_post("/api/logout", self.logout)
+        app.router.add_get("/api/state", self.state)
+        app.router.add_get("/api/metrics", self.metrics)
+        app.router.add_post("/api/action", self.action)
+        app.router.add_post("/api/terminal/grant", self.terminal_grant)
+        app.router.add_get("/api/terminal", self.terminal)
+        app.router.add_get("/", lambda request: web.FileResponse(self.assets / "index.html"))
+        for name in ("app.js", "style.css"):
+            app.router.add_get("/" + name, lambda request, filename=name: web.FileResponse(self.assets / filename))
+        app.router.add_static("/vendor", self.assets / "vendor", follow_symlinks=False)
+        return app
+
+
+def serve(config):
+    from aiohttp import web
+    import ssl
+    if os.geteuid() == 0:
+        raise ValueError("网页服务不得以 root 运行")
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        raise ValueError("需要 systemd 提供已绑定局域网接口的监听 socket")
+    listener = socket.socket(fileno=3)
+    device = listener.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 256).rstrip(b"\0").decode()
+    if device != config["interface"] or listener.getsockname()[:2] != (config["address"], config["port"]):
+        raise ValueError("监听接口或地址与初始化配置不符")
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.minimum_version = ssl.TLSVersion.TLSv1_2
+    tls.load_cert_chain("/mnt/data/haos-manager/web/tls.crt", "/mnt/data/haos-manager/web/tls.key")
+    web.run_app(WebAPI(config).application(), sock=listener, ssl_context=tls, access_log=None, print=None)

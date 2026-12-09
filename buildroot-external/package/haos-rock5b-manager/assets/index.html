@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <title>Rock 5B · 宿主管理</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+  <section id="gate" class="gate" aria-labelledby="gate-title">
+    <div class="gate-panel">
+      <div class="brand-mark" aria-hidden="true">R5</div>
+      <p class="eyebrow">HAOS / HOST CONSOLE</p>
+      <h1 id="gate-title">Rock 5B 宿主管理</h1>
+      <p class="muted">独立于 Home Assistant 的维护入口</p>
+      <p id="gate-status" role="status">正在检查初始化与会话…</p>
+      <div id="init-guide" hidden>
+        <h2>请先在本地初始化</h2>
+        <p>管理员尚未创建。请通过本地或串口控制台，使用管理器提供的初始化工具创建独立账号并配置 TLS。</p>
+        <p>没有默认密码。请带外核对证书指纹；不要将密码、私钥或 HA token 粘贴到日志中。</p>
+      </div>
+      <form id="login-form" hidden>
+        <label for="username">独立管理员账号</label>
+        <input id="username" name="username" autocomplete="username" required maxlength="128">
+        <label for="password">密码</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
+        <button class="primary" type="submit">登录控制台</button>
+        <p id="login-notice" class="muted small">凭据仅在你提交时发送。不使用 HA 账号，不自动填写敏感输入。</p>
+      </form>
+      <button id="bootstrap-retry" type="button" hidden>重新检查</button>
+    </div>
+  </section>
+  <div id="console" class="console" hidden>
+    <aside id="sidebar" class="sidebar" aria-label="主导航">
+      <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true">R5</span><span>Rock 5B<small>宿主工程控制台</small></span></a>
+      <p class="nav-caption">工作区</p>
+      <nav id="navigation" aria-label="管理页面">
+        <a href="#overview" data-page="overview"><span aria-hidden="true">◈</span>总览</a>
+        <a href="#system" data-page="system"><span aria-hidden="true">▤</span>系统配置</a>
+        <a href="#access" data-page="access"><span aria-hidden="true">⌘</span>SSH 与 TTY</a>
+        <a href="#hardware" data-page="hardware"><span aria-hidden="true">▦</span>硬件</a>
+        <a href="#containers" data-page="containers"><span aria-hidden="true">▣</span>容器</a>
+        <a href="#disks" data-page="disks"><span aria-hidden="true">▱</span>磁盘</a>
+        <a href="#logs" data-page="logs"><span aria-hidden="true">≡</span>日志与诊断</a>
+        <a href="#terminal" data-page="terminal"><span aria-hidden="true">›_</span>终端</a>
+        <a href="#settings" data-page="settings"><span aria-hidden="true">⊞</span>管理设置</a>
+      </nav>
+      <div class="sidebar-foot"><span class="status-dot" aria-hidden="true"></span>宿主直连<p>监控只读 · 维护需明确授权</p><button id="nav-close" type="button" class="mobile-only">收起导航</button></div>
+    </aside>
+    <div class="workspace">
+      <header class="topbar">
+        <button id="nav-toggle" class="mobile-only" type="button" aria-controls="sidebar" aria-expanded="false">导航</button>
+        <div class="host-title"><strong id="hostname">Rock 5B</strong><span class="muted small"> / 宿主</span></div>
+        <div id="global-status" class="global-status" aria-label="组件可达性"></div>
+        <div class="top-actions"><button id="task-toggle" type="button" aria-controls="task-dialog">任务 <span id="task-count">0</span></button><button id="logout" type="button">退出</button></div>
+      </header>
+      <div id="demo-banner" class="banner demo" hidden>隔离演示 · 不操作宿主 <span>数据与故障由演示后端提供，不代表板端实测。</span></div>
+      <div id="connection-banner" class="banner warning" role="status" hidden></div>
+      <div id="session-terminal" class="banner danger" hidden></div>
+      <main id="main" tabindex="-1">
+        <div class="page-heading"><div><p class="eyebrow" id="page-kicker">HOST / OVERVIEW</p><h1 id="page-title">总览</h1><p id="page-description" class="muted"></p></div><div class="page-actions"><span id="freshness" class="small muted">等待有效采样</span><button id="refresh" type="button">刷新快照</button></div></div>
+        <div id="page-content" aria-busy="true"></div>
+      </main>
+      <footer>ROCK 5B <span>独立宿主管理 · 不替代应用备份与串口救援</span><span id="state-time">尚未获取状态</span></footer>
+    </div>
+  </div>
+  <div id="announcement" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+    <form id="confirm-form">
+      <p class="eyebrow">EXPLICIT CONFIRMATION</p><h2 id="confirm-title">确认维护操作</h2>
+      <p id="confirm-message"></p><pre id="confirm-details" class="result-code"></pre>
+      <label class="check-row"><input id="confirm-check" type="checkbox" required>我已核对目标、影响与备份，确认执行此操作</label>
+      <div class="dialog-actions"><button id="confirm-cancel" type="button">取消</button><button id="confirm-submit" class="danger-button" type="submit">确认执行</button></div>
+    </form>
+  </dialog>
+  <dialog id="task-dialog" aria-labelledby="tasks-title">
+    <div class="section-heading"><h2 id="tasks-title">本次会话任务与结果</h2><button id="tasks-close" type="button">关闭</button></div>
+    <p class="muted small">HTTP 成功仅代表响应已收到。未返回明确执行结论的任务标为“结果待确认”；断线不代表取消，勿自动重试。</p>
+    <div id="tasks-list"></div>
+  </dialog>
+  <noscript>此控制台需要 JavaScript。请启用后刷新；未启用时不会执行维护操作。</noscript>
+</body>
+</html>

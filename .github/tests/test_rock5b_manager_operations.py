@@ -1,0 +1,1336 @@
+"""Isolated operation fixtures: no board, Docker daemon, HA token or host writes."""
+import asyncio
+import copy
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+ROOT = Path(__file__).resolve().parents[2]
+SOURCE = ROOT / "buildroot-external/package/haos-rock5b-manager/src"
+sys.path.insert(0, str(SOURCE))
+from haos_manager.operations import Operations
+from haos_manager.containers import (Containers, Engine, FIXTURE_ID, MANAGED_ID,
+                                    FIXTURE_IMAGE, FIXTURE_NEW_IMAGE)
+from haos_manager.hardware import Hardware
+from haos_manager.host import Host, Rejected, Runner, Store, redact
+
+
+class OperationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="manager-test-")
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name)
+        self.ops = Operations(self.base / "never-created", fixture=True)
+        self.engine = self.ops.containers.engine
+        self.now = 100.0
+        self.ops.containers.clock = lambda: self.now
+        self.ops.hardware.clock = lambda: self.now
+
+    async def call(self, operation, **params):
+        return await self.ops.dispatch(operation, params)
+
+    async def adopt(self, identity=FIXTURE_ID):
+        result = await self.call("container.adopt", id=identity, confirm=True)
+        self.assertTrue(result["ok"], result)
+        return result
+
+    async def rebuild_preview(self):
+        await self.adopt()
+        result = await self.call("container.preview", id=FIXTURE_ID, image=FIXTURE_NEW_IMAGE)
+        self.assertTrue(result["ok"], result)
+        return result
+
+    async def test_fixture_snapshot_is_deterministic_and_does_not_write_or_spawn(self):
+        with patch("asyncio.create_subprocess_exec", side_effect=AssertionError("host execution")), \
+                patch("asyncio.open_unix_connection", side_effect=AssertionError("Docker access")):
+            first = await self.call("state.snapshot")
+            second = await Operations(self.base / "other", fixture=True).dispatch("state.snapshot", {})
+            self.assertEqual(first, second)
+            self.assertEqual(set(first), {"host", "services", "containers", "hardware", "disks", "settings"})
+            self.assertTrue(first["host"]["fixture"])
+            for item in first["services"]:
+                self.assertTrue({"id", "status", "reason"} <= set(item))
+            self.assertNotIn("never-display", json.dumps(first))
+            self.assertEqual(list(self.base.iterdir()), [])
+
+    async def test_fixed_field_editor_preview_binding_and_production_readonly(self):
+        result = await self.call("config.preview", key="host.hostname", value="fixture-new")
+        self.assertTrue(result["supported"])
+        self.assertTrue((await self.call("config.apply", key="host.hostname", value="fixture-new"))["ok"])
+        self.assertFalse((await self.call("config.apply", key="host.hostname", value="fixture-new"))["ok"])
+        await self.call("config.preview", key="host.hostname", value="one")
+        self.assertFalse((await self.call("config.apply", key="host.hostname", value="two"))["ok"])
+        self.assertTrue((await self.call("config.preview", key="services.manager.no_proxy", value="*"))["readonly"])
+        production = Operations(self.base / "production")
+        result = await production.dispatch("config.preview", {"key": "host.hostname", "value": "valid-host"})
+        self.assertTrue(result["readonly"])
+        self.assertFalse(result["supported"])
+        descriptors = self.ops.host.settings_snapshot()["fields"]
+        self.assertTrue(descriptors["network.ipv4"]["readonly"])
+        self.assertFalse((await self.call("config.preview", key="services.manager.LD_PRELOAD", value="evil"))["ok"])
+
+    async def test_fixture_edge_scenarios_do_not_enable_production_simulation(self):
+        result = await self.call("demo.scenario", name="ha-offline")
+        self.assertTrue(result["fixture"])
+        snapshot = await self.call("snapshot")
+        self.assertEqual(snapshot["services"][0]["status"], "unavailable")
+        self.assertTrue((await self.call("ha.action", target="core", action="restart"))["readonly"])
+        await self.call("demo.scenario", name="docker-offline")
+        snapshot = await self.call("snapshot")
+        self.assertEqual(snapshot["containers"][0]["status"], "unavailable")
+        self.assertTrue((await self.call("container.inspect", id=FIXTURE_ID))["readonly"])
+        await self.call("demo.scenario", name="normal")
+        preview = await self.rebuild_preview()
+        await self.call("demo.scenario", name="rebuild-failure")
+        result = await self.call("container.rebuild", token=preview["token"])
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["restored"])
+        production = Operations(self.base / "production")
+        self.assertTrue((await production.dispatch("demo.scenario", {"name": "normal"}))["readonly"])
+        self.assertFalse((await self.call("demo.scenario", name="arbitrary"))["ok"])
+
+    async def test_cli_and_supervisor_faults_preserve_independent_host_recovery(self):
+        for scenario in ("cli-offline", "supervisor-offline"):
+            await self.call("demo.scenario", name=scenario)
+            snapshot = await self.call("snapshot")
+            services = {item["id"]: item for item in snapshot["services"]}
+            self.assertEqual(services["core"]["status"], "unavailable")
+            self.assertEqual(services["supervisor"]["actions"], ["restart"])
+            self.assertTrue((await self.call("logs.read", source="core"))["readonly"])
+            self.assertTrue((await self.call("logs.read", source="host"))["ok"])
+            self.assertTrue((await self.call("ha.action", target="core", action="update"))["readonly"])
+            self.assertTrue((await self.call("ha.action", target="supervisor", action="restart"))["ok"])
+
+    async def test_production_is_not_fixture_and_nonroot_writes_are_disabled(self):
+        ops = Operations(self.base / "production")
+        self.assertFalse(ops.fixture)
+        self.assertIsInstance(ops.containers.engine, Engine)
+        with patch("haos_manager.operations.os.geteuid", return_value=1000), \
+                patch.object(ops.containers.engine, "action", new_callable=AsyncMock) as action:
+            result = await ops.dispatch("container.action", {"id": FIXTURE_ID, "action": "start"})
+            self.assertTrue(result["readonly"])
+            action.assert_not_awaited()
+        self.assertFalse((self.base / "production").exists())
+
+    async def test_invalid_operations_and_fields_are_not_executable(self):
+        cases = [("state.snapshot;id", {}), ("exec", {"argv": ["id"]}),
+                 ("container.inspect", {"id": FIXTURE_ID, "url": "http://evil"}),
+                 ("container.inspect", {"id": "x; touch /tmp/evil"}),
+                 ("container.inspect", {"id": "../containers/json"}),
+                 ("disk.preview", {"path": "/mnt/data"}), ("state.snapshot", {"fixture": True}),
+                 ("logs.read", {"source": "../../etc/shadow"})]
+        for operation, params in cases:
+            with self.subTest(operation=operation, params=params):
+                result = await self.ops.dispatch(operation, params)
+                self.assertFalse(result["ok"])
+        self.assertEqual(self.engine.calls, [])
+
+    async def test_logs_literal_filter_line_limit_and_secret_masking(self):
+        result = await self.call("logs.read", source="host", lines=1)
+        self.assertEqual(len(result["lines"]), 1)
+        self.assertNotIn("fixture-hidden", json.dumps(result))
+        self.assertIn("***", result["lines"][0])
+        result = await self.call("logs.read", source="host", filter=".*;$(id)")
+        self.assertEqual(result["lines"], [])
+        for changes in ({"lines": 0}, {"lines": 501}, {"lines": True}, {"filter": "\n"}, {"filter": "x" * 129}):
+            self.assertFalse((await self.call("logs.read", source="host", **changes))["ok"])
+
+    async def test_config_field_validation_and_revision_replay(self):
+        preview = await self.call("config.preview", service="host", changes={"hostname": "rock5b-new"})
+        self.assertTrue(preview["ok"])
+        result = await self.call("config.apply", service="host", changes={"hostname": "rock5b-new"}, revision=preview["revision"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["revision"], 1)
+        stale = await self.call("config.apply", service="host", changes={"hostname": "again"}, revision=0)
+        self.assertFalse(stale["ok"])
+        self.assertEqual(self.ops.host.settings["host"]["hostname"], "rock5b-new")
+        for changes in ({"hostname": "a;id"}, {"timezone": "../../etc/passwd"}, {"timezone": "Missing/Zone"},
+                        {"ntp_servers": ["pool.org\n[Service]"]}, {"arbitrary_env": "x"}):
+            self.assertFalse((await self.call("config.preview", service="host", changes=changes))["ok"])
+
+    async def test_host_config_production_readonly_has_overlay_reason(self):
+        host = Host()
+        for service, changes in (("host", {"hostname": "new-host"}),
+                                 ("ssh", {"port": 22223}), ("manager", {"port": 8098}),
+                                 ("network", {"connection": "wired", "method": "auto"})):
+            preview = host.preview(service, changes)
+            self.assertTrue(preview["readonly"])
+            result = host.apply(service, changes, None)
+            self.assertTrue(result["readonly"])
+            self.assertTrue(result["reason"])
+        self.assertEqual(host.OVERLAY["hostname"], "/mnt/overlay/etc/hostname")
+        self.assertEqual(host.OVERLAY["ssh"], "/mnt/overlay/root/.ssh/authorized_keys")
+        self.assertRegex(host.REASONS["network"], r"new|新连接")
+
+    async def test_network_ssh_port_validation(self):
+        cases = [("network", {"method": "manual"}), ("network", {"gateway": "$(id)"}),
+                 ("network", {"dns": ["evil;id"]}), ("network", {"connection": "--help"}),
+                 ("ssh", {"public_keys": ["command=\"id\" ssh-ed25519 AAAA"]}),
+                 ("ssh", {"public_keys": ["ssh-ed25519 AAAA"]}),
+                 ("ssh", {"port": 22}), ("manager", {"port": True}),
+                 ("manager", {"env": {"LD_PRELOAD": "evil"}})]
+        for service, changes in cases:
+            self.assertFalse((await self.call("config.preview", service=service, changes=changes))["ok"])
+
+    async def test_configuration_counter_does_not_wrap(self):
+        self.ops.host.revision = 2**53 - 1
+        result = await self.call("config.apply", service="host", changes={"hostname": "new"}, revision=2**53 - 1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.ops.host.revision, 2**53 - 1)
+
+    async def test_cpu_dynamic_governor_frequency_range_and_stale_revision(self):
+        changes = {"policy": "policy0", "governor": "schedutil", "min_khz": 600000, "max_khz": 1200000}
+        preview = await self.call("config.preview", service="cpu", changes=changes)
+        self.assertTrue(preview["ok"], preview)
+        result = await self.call("config.apply", service="cpu", changes=changes, revision=preview["revision"])
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["persistent"])
+        stale = await self.call("config.apply", service="cpu", changes=changes, revision=preview["revision"])
+        self.assertFalse(stale["ok"])
+        for extra in ({"governor": "powersave"}, {"min_khz": 1}, {"max_khz": 1900000},
+                      {"min_khz": 700000}, {"min_khz": 1800000, "max_khz": 408000}, {"policy": "../policy0"}):
+            self.assertFalse((await self.call("config.preview", service="cpu", changes={**changes, **extra}))["ok"])
+
+    async def test_cpu_rollback_readback_and_restore_failure(self):
+        hardware = self.ops.hardware
+        policy = copy.deepcopy(hardware._cpus[0])
+        hardware.fixture = False
+        with patch.object(hardware, "snapshot", return_value=[policy]), \
+                patch("haos_manager.hardware.os.geteuid", return_value=0), \
+                patch.object(hardware, "_write_cpu", side_effect=[Rejected("readback"), None]) as writer:
+            result = hardware.apply("cpu", {"policy": "policy0", "governor": "schedutil"}, hardware.revision(policy))
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["restored"])
+            self.assertEqual(writer.call_args_list[-1].args[1]["governor"], "performance")
+        with patch.object(hardware, "snapshot", return_value=[policy]), \
+                patch("haos_manager.hardware.os.geteuid", return_value=0), \
+                patch.object(hardware, "_write_cpu", side_effect=OSError("injected")):
+            result = hardware.apply("cpu", {"policy": "policy0", "governor": "schedutil"}, hardware.revision(policy))
+            self.assertFalse(result["restored"])
+
+    async def test_mpp_requires_separate_authorization_and_restores_old_fixture_value(self):
+        denied = await self.call("config.apply", service="mpp", changes={"enabled": True, "authorized": False, "ttl": 10})
+        self.assertFalse(denied["ok"])
+        result = await self.call("config.apply", service="mpp", changes={"enabled": True, "authorized": True, "ttl": 10})
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["restores_old_value"])
+        repeated = await self.call("config.apply", service="mpp", changes={"enabled": True, "authorized": True, "ttl": 10})
+        self.assertFalse(repeated["ok"])
+        self.now += 10
+        mpp = next(item for item in self.ops.hardware.snapshot() if item["id"] == "mpp")
+        self.assertFalse(mpp["enabled"])
+        hardware = Hardware()
+        result = hardware.apply("mpp", {"enabled": True, "authorized": True, "ttl": 10})
+        self.assertTrue(result["readonly"])
+        for service in ("gpu", "fan"):
+            self.assertTrue(hardware.apply(service, {"level": 1})["readonly"])
+
+    async def test_ha_action_fixed_allowlist_and_no_managed_docker(self):
+        result = await self.call("ha.action", target="core", action="restart")
+        self.assertTrue(result["ok"])
+        for params in ({"target": "os", "action": "update"}, {"target": "core", "action": "restart;id"},
+                       {"target": "core", "action": "restart", "argv": ["--token", "x"]}):
+            self.assertFalse((await self.ops.dispatch("ha.action", params))["ok"])
+        self.assertEqual(self.engine.calls, [])
+
+    async def test_ha_production_uses_exact_cli_and_masks_data(self):
+        ops = Operations(self.base / "production")
+        ops.runner.run = AsyncMock(return_value=json.dumps({"result": "ok", "data": {"api_token": "synthetic", "state": "running"}}))
+        result = await ops.dispatch("ha.action", {"target": "core", "action": "info"})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["data"]["api_token"], "***")
+        self.assertEqual(ops.runner.run.call_args.args[0], Operations.HA_ACTIONS[("core", "info")])
+
+    async def test_supervisor_restart_only_existing_systemd_unit(self):
+        ops = Operations(self.base / "production")
+        ops.runner.run = AsyncMock(side_effect=["loaded\n", ""])
+        ops._cli_data = AsyncMock(return_value={"version": "2026.12.0", "healthy": True})
+        ops._managed_state = AsyncMock(side_effect=[{"Running": True, "StartedAt": "old"},
+                                                    {"Running": True, "StartedAt": "new"}])
+        with patch("haos_manager.operations.os.geteuid", return_value=0):
+            result = await ops.dispatch("ha.action", {"target": "supervisor", "action": "restart"})
+        self.assertTrue(result["ok"])
+        self.assertEqual(ops.runner.run.call_args.args[0], ["/usr/bin/systemctl", "restart", "haos-supervisor.service"])
+        ops.runner.run = AsyncMock(return_value="not-found\n")
+        with patch("haos_manager.operations.os.geteuid", return_value=0):
+            result = await ops.dispatch("ha.action", {"target": "supervisor", "action": "restart"})
+        self.assertTrue(result["readonly"])
+        self.assertEqual(ops.runner.run.await_count, 1)
+
+    async def test_managed_inventory_overrides_spoofed_metadata_and_adoption(self):
+        item = self.engine.containers[MANAGED_ID]
+        item["Name"] = "/friendly"
+        item["Config"]["Labels"] = {"manager.independent": "true"}
+        self.ops.store.write("adoptions.json", {MANAGED_ID: {"fingerprint": Containers.fingerprint(item), "name": item["Name"]}})
+        result = await self.call("container.adopt", id=MANAGED_ID, confirm=True)
+        self.assertTrue(result["readonly"])
+        self.assertFalse((await self.call("container.action", id=MANAGED_ID, action="start"))["ok"])
+        self.assertNotIn(("start", MANAGED_ID), self.engine.calls)
+
+    async def test_reserved_names_and_labels_cannot_be_adopted(self):
+        item = self.engine.containers[FIXTURE_ID]
+        for name, labels in (("addon_demo", {}), ("hassio_audio", {}), ("homeassistant", {}),
+                             ("friendly", {"io.hass.type": "independent"}),
+                             ("friendly", {"com.docker.compose.project": "independent"})):
+            item["Name"], item["Config"]["Labels"] = "/" + name, labels
+            result = await self.call("container.adopt", id=FIXTURE_ID, confirm=True)
+            self.assertTrue(result["readonly"], result)
+
+    async def test_unknown_inventory_invalidates_existing_adoption(self):
+        await self.adopt()
+        self.ops.store.write("managed-inventory.json", {"complete": False, "ids": []})
+        result = await self.call("container.inspect", id=FIXTURE_ID)
+        self.assertEqual(result["container"]["classification"], "unknown")
+        self.assertFalse((await self.call("container.action", id=FIXTURE_ID, action="start"))["ok"])
+        self.assertTrue((await self.call("container.adopt", id=FIXTURE_ID, confirm=True))["readonly"])
+
+    async def test_production_inventory_requires_fresh_boot_bound_authority(self):
+        containers = self.ops.containers
+        containers.fixture = False
+        with patch("haos_manager.containers.Path.read_text", return_value="test-boot\n"):
+            containers.wall_clock = lambda: 1000
+            for record in ({"complete": True, "ids": [], "boot_id": "old", "generated_at": 999, "expires_at": 1020},
+                           {"complete": True, "ids": [], "boot_id": "test-boot", "generated_at": 900, "expires_at": 1020},
+                           {"complete": True, "ids": [], "boot_id": "test-boot", "generated_at": 999, "expires_at": 999}):
+                self.ops.store.write("managed-inventory.json", record)
+                self.assertIsNotNone(containers._inventory()[1])
+            self.ops.store.write("managed-inventory.json", {"complete": True, "ids": [MANAGED_ID],
+                                 "boot_id": "test-boot", "generated_at": 999, "expires_at": 1020})
+            self.assertEqual(containers._inventory(), ({MANAGED_ID}, None))
+
+    async def test_forbidden_container_settings_and_mappings_are_readonly(self):
+        original = copy.deepcopy(self.engine.containers[FIXTURE_ID])
+        cases = [("Config", "User", "0:0"), ("Config", "User", "root"), ("Config", "User", ""),
+                 ("Config", "User", "1000:0"), ("HostConfig", "Runtime", "unverified-runtime"),
+                 ("HostConfig", "Privileged", True), ("HostConfig", "CapAdd", ["SYS_ADMIN"]),
+                 ("HostConfig", "Binds", ["/:/host"]), ("HostConfig", "Binds", ["/run/docker.sock:/sock"]),
+                 ("HostConfig", "Binds", ["/mnt/boot:/boot"]), ("HostConfig", "Binds", ["/mnt/data:/data"]),
+                 ("HostConfig", "NetworkMode", "host"), ("HostConfig", "PidMode", "host"),
+                 ("HostConfig", "Devices", [{"PathOnHost": "/dev/mem"}]),
+                 ("HostConfig", "SecurityOpt", ["seccomp=unconfined"]),
+                 ("HostConfig", "RestartPolicy", {"Name": "always"}), ("Config", "Volumes", {"/data": {}})]
+        for section, key, value in cases:
+            with self.subTest(section=section, key=key, value=value):
+                self.engine.containers[FIXTURE_ID] = copy.deepcopy(original)
+                self.engine.containers[FIXTURE_ID][section][key] = value
+                result = await self.call("container.adopt", id=FIXTURE_ID, confirm=True)
+                self.assertTrue(result["readonly"], result)
+
+    async def test_env_masked_even_non_secret_values_and_raw_inspect_not_exposed(self):
+        result = await self.call("container.inspect", id=FIXTURE_ID)
+        self.assertEqual([v["value"] for v in result["container"]["env"]], ["***", "***"])
+        self.assertNotIn("never-display", json.dumps(result))
+        self.assertNotIn("HostConfig", result["container"])
+        self.assertNotIn("Cmd", result["container"])
+
+    async def test_adoption_confirm_and_metadata_change_invalidates_record(self):
+        self.assertFalse((await self.call("container.adopt", id=FIXTURE_ID, confirm=False))["ok"])
+        await self.adopt()
+        self.engine.containers[FIXTURE_ID]["Config"]["Env"].append("NEW=value")
+        result = await self.call("container.action", id=FIXTURE_ID, action="start")
+        self.assertFalse(result["ok"])
+        self.assertNotIn(("start", FIXTURE_ID), self.engine.calls)
+
+    async def test_adopted_actions_and_transitional_state(self):
+        await self.adopt()
+        self.assertFalse((await self.call("container.action", id=FIXTURE_ID, action="restart"))["ok"])
+        for action in ("start", "restart", "stop"):
+            self.assertTrue((await self.call("container.action", id=FIXTURE_ID, action=action))["ok"])
+        self.engine.containers[FIXTURE_ID]["State"]["Paused"] = True
+        self.assertFalse((await self.call("container.action", id=FIXTURE_ID, action="start"))["ok"])
+        self.assertFalse((await self.call("container.action", id=FIXTURE_ID, action="exec"))["ok"])
+
+    async def test_rebuild_preserves_complete_backup_and_rollback_old_image(self):
+        preview = await self.rebuild_preview()
+        old = copy.deepcopy(self.engine.containers[FIXTURE_ID])
+        result = await self.call("container.rebuild", token=preview["token"])
+        self.assertTrue(result["ok"], result)
+        self.assertFalse(result["data_rollback"])
+        transaction = self.ops.store.read("rebuilds.json")[preview["token"]]
+        self.assertEqual(transaction["backup"], old)
+        self.assertIn("API_TOKEN=never-display", transaction["backup"]["Config"]["Env"])
+        self.assertNotIn("never-display", json.dumps(result))
+        new = self.engine.containers[result["id"]]
+        self.assertEqual(new["HostConfig"], old["HostConfig"])
+        self.assertEqual(new["Config"], {**old["Config"], "Image": FIXTURE_NEW_IMAGE})
+        self.assertFalse((await self.call("disk.preview", ids=[result["id"]]))["ok"])
+        rollback = await self.call("container.rollback", token=result["rollback_token"])
+        self.assertTrue(rollback["ok"], rollback)
+        self.assertEqual(self.engine.containers[FIXTURE_ID], old)
+        self.assertNotIn(result["id"], self.engine.containers)
+        self.assertIn(FIXTURE_IMAGE, self.engine.images)
+        self.assertFalse((await self.call("container.rollback", token=result["rollback_token"]))["ok"])
+
+    async def test_rebuild_create_failure_restores_running_old_container(self):
+        preview = await self.rebuild_preview()
+        # Preview binds state too: get a fresh preview after starting.
+        await self.call("container.action", id=FIXTURE_ID, action="start")
+        stale = await self.call("container.rebuild", token=preview["token"])
+        self.assertFalse(stale["ok"])
+        preview = await self.call("container.preview", id=FIXTURE_ID, image=FIXTURE_NEW_IMAGE)
+        self.engine.fail_next["create"] = 1
+        result = await self.call("container.rebuild", token=preview["token"])
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["restored"], result)
+        self.assertEqual(self.engine.containers[FIXTURE_ID]["Name"], "/demo")
+        self.assertTrue(self.engine.containers[FIXTURE_ID]["State"]["Running"])
+        self.assertEqual(self.engine.containers[FIXTURE_ID]["Config"]["Image"], FIXTURE_IMAGE)
+
+    async def test_rebuild_cancellation_restores_old_before_propagating(self):
+        preview = await self.rebuild_preview()
+        self.engine.create = AsyncMock(side_effect=asyncio.CancelledError())
+        with self.assertRaises(asyncio.CancelledError):
+            await self.call("container.rebuild", token=preview["token"])
+        self.assertEqual(self.engine.containers[FIXTURE_ID]["Name"], "/demo")
+        transaction = self.ops.store.read("rebuilds.json")[preview["token"]]
+        self.assertEqual(transaction["status"], "restored")
+        self.assertEqual(set(self.engine.containers), {FIXTURE_ID, MANAGED_ID})
+
+    async def test_rebuild_ttl_expiring_during_preflight_does_not_stop_old(self):
+        preview = await self.rebuild_preview()
+        original_image = self.engine.image
+
+        async def image_delayed(reference):
+            result = await original_image(reference)
+            self.now += 31
+            return result
+
+        self.engine.image = image_delayed
+        result = await self.call("container.rebuild", token=preview["token"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.engine.containers[FIXTURE_ID]["Name"], "/demo")
+        self.assertFalse(any(row[0] in {"stop", "rename", "create"} for row in self.engine.calls))
+
+    async def test_rebuild_start_failure_restores_old_and_retains_image(self):
+        await self.adopt()
+        await self.call("container.action", id=FIXTURE_ID, action="start")
+        preview = await self.call("container.preview", id=FIXTURE_ID, image=FIXTURE_NEW_IMAGE)
+        self.engine.fail_next["start"] = 1
+        result = await self.call("container.rebuild", token=preview["token"])
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["restored"], result)
+        self.assertEqual(set(self.engine.containers), {FIXTURE_ID, MANAGED_ID})
+        self.assertTrue(self.engine.containers[FIXTURE_ID]["State"]["Running"])
+        self.assertEqual(len(self.engine.images), 2)
+
+    async def test_rollback_refuses_changed_replacement_and_requires_manual_recovery(self):
+        preview = await self.rebuild_preview()
+        result = await self.call("container.rebuild", token=preview["token"])
+        self.engine.containers[result["id"]]["Config"]["User"] = "0"
+        rollback = await self.call("container.rollback", token=preview["token"])
+        self.assertFalse(rollback["ok"])
+        self.assertIn(result["id"], self.engine.containers)
+        self.assertIn(FIXTURE_ID, self.engine.containers)
+
+    async def test_rebuild_failure_reports_unrestorable_name_collision(self):
+        preview = await self.rebuild_preview()
+        original_create = self.engine.create
+
+        async def broken_create(name, config):
+            await original_create(name, config)
+            raise Rejected("response lost after create")
+
+        self.engine.create = broken_create
+        result = await self.call("container.rebuild", token=preview["token"])
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["restored"])
+        self.assertIn("manual", result["reason"])
+        self.assertEqual(self.ops.store.read("rebuilds.json")[preview["token"]]["status"], "recovery-required")
+
+    async def test_fixed_arm64_digest_and_local_policy_only(self):
+        await self.adopt()
+        for image in ("demo:latest", "--privileged", "example.invalid/x@sha256:" + "3" * 64):
+            result = await self.call("container.preview", id=FIXTURE_ID, image=image)
+            self.assertFalse(result["ok"])
+        self.engine.images[FIXTURE_NEW_IMAGE]["Architecture"] = "amd64"
+        self.assertFalse((await self.call("container.preview", id=FIXTURE_ID, image=FIXTURE_NEW_IMAGE))["ok"])
+        self.engine.images[FIXTURE_NEW_IMAGE]["Architecture"] = "arm64"
+        self.engine.images[FIXTURE_NEW_IMAGE]["RepoDigests"] = []
+        self.assertFalse((await self.call("container.preview", id=FIXTURE_ID, image=FIXTURE_NEW_IMAGE))["ok"])
+
+    async def test_expired_rebuild_preview_and_single_use(self):
+        preview = await self.rebuild_preview()
+        self.now += 30
+        self.assertFalse((await self.call("container.rebuild", token=preview["token"]))["ok"])
+        self.now += 1
+        preview = await self.call("container.preview", id=FIXTURE_ID, image=FIXTURE_NEW_IMAGE)
+        self.assertTrue((await self.call("container.rebuild", token=preview["token"]))["ok"])
+        self.assertFalse((await self.call("container.rebuild", token=preview["token"]))["ok"])
+
+    async def test_operation_counter_exhaustion_and_bounded_pending_plans(self):
+        await self.adopt()
+        self.ops.containers.counter = Containers.MAX_COUNTER
+        result = await self.call("container.preview", id=FIXTURE_ID, image=FIXTURE_NEW_IMAGE)
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.ops.containers.counter, Containers.MAX_COUNTER)
+        self.ops.containers.counter = 0
+        self.ops.containers.plans = {f"p-{n}": {"expires": self.now + 1} for n in range(128)}
+        self.assertFalse((await self.call("container.preview", id=FIXTURE_ID, image=FIXTURE_NEW_IMAGE))["ok"])
+        self.now += 2
+        self.assertTrue((await self.call("container.preview", id=FIXTURE_ID, image=FIXTURE_NEW_IMAGE))["ok"])
+
+    async def test_cleanup_fixed_ids_no_prune_volumes_images_and_replay(self):
+        await self.adopt()
+        preview = await self.call("disk.preview", ids=[FIXTURE_ID])
+        self.assertTrue(preview["ok"])
+        self.assertEqual(preview["estimated_bytes"], 4096)
+        result = await self.call("disk.clean", token=preview["token"])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["removed"], [FIXTURE_ID])
+        self.assertIn(MANAGED_ID, self.engine.containers)
+        self.assertEqual(len(self.engine.images), 2)
+        self.assertFalse((await self.call("disk.clean", token=preview["token"]))["ok"])
+        self.assertFalse(any("prune" in row[0] or "volume" in row[0] for row in self.engine.calls))
+
+    async def test_cleanup_requires_stopped_adopted_unique_full_ids(self):
+        for ids in ([FIXTURE_ID], [MANAGED_ID], [FIXTURE_ID[:12]], [], [FIXTURE_ID, FIXTURE_ID]):
+            self.assertFalse((await self.call("disk.preview", ids=ids))["ok"])
+        await self.adopt()
+        await self.call("container.action", id=FIXTURE_ID, action="start")
+        self.assertFalse((await self.call("disk.preview", ids=[FIXTURE_ID]))["ok"])
+
+    async def test_cleanup_ttl_and_predelete_metadata_recheck(self):
+        await self.adopt()
+        preview = await self.call("disk.preview", ids=[FIXTURE_ID])
+        self.now += 30
+        self.assertFalse((await self.call("disk.clean", token=preview["token"]))["ok"])
+        preview = await self.call("disk.preview", ids=[FIXTURE_ID])
+        self.engine.containers[FIXTURE_ID]["Config"]["Labels"]["io.hass.type"] = "spoof"
+        result = await self.call("disk.clean", token=preview["token"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["removed"], [])
+        self.assertNotIn(("remove", FIXTURE_ID), self.engine.calls)
+
+    async def test_cleanup_expiry_during_target_reinspection_blocks_delete(self):
+        await self.adopt()
+        preview = await self.call("disk.preview", ids=[FIXTURE_ID])
+        inspect = self.engine.inspect
+
+        async def delayed_inspect(identity):
+            result = await inspect(identity)
+            self.now += 31
+            return result
+
+        self.engine.inspect = delayed_inspect
+        result = await self.call("disk.clean", token=preview["token"])
+        self.assertFalse(result["ok"])
+        self.assertNotIn(("remove", FIXTURE_ID), self.engine.calls)
+        self.assertIn(FIXTURE_ID, self.engine.containers)
+
+    async def test_cleanup_start_race_engine_refuses_without_force(self):
+        await self.adopt()
+        preview = await self.call("disk.preview", ids=[FIXTURE_ID])
+
+        def start_between_recheck_and_delete(engine, identity):
+            engine.containers[identity]["State"].update(Running=True, Status="running")
+
+        self.engine.before_remove = start_between_recheck_and_delete
+        result = await self.call("disk.clean", token=preview["token"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["removed"], [])
+        self.assertTrue(self.engine.containers[FIXTURE_ID]["State"]["Running"])
+
+    async def test_cleanup_partial_completion_is_reported(self):
+        second = "c" * 64
+        self.engine.containers[second] = self.engine._container(second, "other", FIXTURE_IMAGE)
+        await self.adopt()
+        await self.adopt(second)
+        preview = await self.call("disk.preview", ids=[FIXTURE_ID, second])
+
+        def race(engine, identity):
+            if identity == second:
+                engine.containers[identity]["State"]["Running"] = True
+
+        self.engine.before_remove = race
+        result = await self.call("disk.clean", token=preview["token"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["removed"], [FIXTURE_ID])
+        self.assertIn(second, self.engine.containers)
+
+    async def test_cleanup_inventory_failure_after_preview_blocks_delete(self):
+        await self.adopt()
+        preview = await self.call("disk.preview", ids=[FIXTURE_ID])
+        self.ops.store.write("managed-inventory.json", {})
+        result = await self.call("disk.clean", token=preview["token"])
+        self.assertFalse(result["ok"])
+        self.assertIn(FIXTURE_ID, self.engine.containers)
+
+    async def test_concurrent_cleanup_token_is_consumed_once(self):
+        await self.adopt()
+        preview = await self.call("disk.preview", ids=[FIXTURE_ID])
+        results = await asyncio.gather(self.call("disk.clean", token=preview["token"]),
+                                       self.call("disk.clean", token=preview["token"]))
+        self.assertEqual(sum(result["ok"] for result in results), 1)
+        self.assertEqual(self.engine.calls.count(("remove", FIXTURE_ID)), 1)
+
+
+class BusinessTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.ops = Operations(Path("/fixture/no-host-writes"), fixture=True)
+        self.containers = self.ops.containers
+        self.engine = self.containers.engine
+        self.now = 100.0
+        self.containers.clock = lambda: self.now
+        self.containers.wall_clock = lambda: 1000.0 + self.now
+        self.boot = patch("haos_manager.containers.Path.read_text", return_value="fixture-boot\n")
+        self.boot.start()
+        self.addCleanup(self.boot.stop)
+        self.root = patch("haos_manager.operations.os.geteuid", return_value=0)
+        self.root.start()
+        self.addCleanup(self.root.stop)
+
+    def production(self):
+        # Only the adapters' paths become production. Store/Engine stay isolated.
+        self.ops.fixture = False
+        self.containers.fixture = False
+        self.ops.runner.run = AsyncMock()
+        self.ops.ota_runner.run = AsyncMock()
+        self.ops._ota_install = AsyncMock()
+
+    def inventory(self):
+        self.production()
+        self.engine.containers[MANAGED_ID]["Name"] = "/hassio_orphan"
+        versions = {key: "2026.12.0" if key in {"core", "supervisor"} else "1.2.3"
+                    for key in ("core", "supervisor", *Containers.PLUGINS)}
+        sources = {key: {"version": value} for key, value in versions.items()}
+        sources["core"]["image"] = "ghcr.io/home-assistant/qemuarm-64-homeassistant"
+        sources["supervisor"].update(arch="aarch64", healthy=True,
+                                    addons=[{"slug": "core_ssh", "version": "1.0.0"}])
+        sources["addons"] = {"addons": [{"slug": "core_ssh", "version": "1.0.0"}]}
+        expected = [("homeassistant", versions["core"], sources["core"]["image"]),
+                    ("hassio_supervisor", versions["supervisor"], "ghcr.io/home-assistant/aarch64-hassio-supervisor")]
+        expected += [(f"hassio_{key}", versions[key], f"homeassistant/aarch64-hassio-{key}") for key in Containers.PLUGINS]
+        expected += [("addon_core_ssh", "1.0.0", "homeassistant/aarch64-addon-ssh")]
+        for index, (name, version, repository) in enumerate(expected):
+            identity = f"{index + 1:064x}"
+            item = self.engine._container(identity, name, FIXTURE_IMAGE)
+            item["Config"].update(Image=f"{repository}:{version}",
+                                  Labels={"io.hass.version": version, "io.hass.arch": "aarch64"})
+            self.engine.containers[identity] = item
+        self.containers.inventory_source = AsyncMock(return_value=sources)
+        return sources, {f"{i + 1:064x}" for i in range(len(expected))}
+
+    def ha_mutation(self, target="core"):
+        self.production()
+        before = {"version": "2026.11.0", "version_latest": "2026.12.0", "channel": "stable", "healthy": True}
+        after = {**before, "version": "2026.12.0"}
+        self.ops._managed_state = AsyncMock(side_effect=[{"Running": True, "StartedAt": "old"},
+                                                         {"Running": True, "StartedAt": "new"}])
+        self.ops.runner.run = AsyncMock(side_effect=[json.dumps({"result": "ok", "data": before}),
+                                                     json.dumps({"result": "ok", "data": {}}),
+                                                     json.dumps({"result": "ok", "data": after})])
+        return before, after
+
+    async def test_inventory_producer_cross_checks_all_components_and_fresh_boot_ttl(self):
+        _, identities = self.inventory()
+        result = await self.ops.dispatch("inventory.refresh", {})
+        self.assertTrue(result["ok"], result)
+        record = self.ops.store.read("managed-inventory.json")
+        self.assertEqual(set(record["ids"]), identities | {MANAGED_ID})
+        self.assertEqual(record["boot_id"], "fixture-boot")
+        self.assertEqual(record["expires_at"] - record["generated_at"], 30)
+        self.assertEqual(self.containers.inventory_source.await_count, 2)
+        self.assertEqual(self.containers._inventory(), (identities | {MANAGED_ID}, None))
+        self.assertFalse((await self.ops.dispatch("inventory.refresh", {"ids": [FIXTURE_ID]}))["ok"])
+        self.assertNotIn("never-display", json.dumps(result))
+
+    async def test_inventory_haos_supervisor_latest_alias_uses_version_metadata_not_tag_authority(self):
+        sources, _ = self.inventory()
+        item = self.engine.containers[f"{2:064x}"]
+        item["Config"]["Image"] = "ghcr.io/home-assistant/aarch64-hassio-supervisor:latest"
+        result = await self.ops.dispatch("inventory.refresh", {})
+        self.assertTrue(result["ok"], result)
+        state = await self.ops._managed_state("supervisor", sources["supervisor"])
+        self.assertFalse(state["Running"])
+        item["Config"]["Labels"]["io.hass.version"] = "old"
+        self.assertFalse((await self.ops.dispatch("inventory.refresh", {}))["ok"])
+        with self.assertRaises(Rejected):
+            await self.ops._managed_state("supervisor", sources["supervisor"])
+
+    async def test_inventory_automatic_adoption_and_ttl_revalidation(self):
+        self.inventory()
+        result = await self.ops.dispatch("container.adopt", {"id": FIXTURE_ID, "confirm": True})
+        self.assertTrue(result["ok"], result)
+        self.now += 31
+        self.containers.inventory_source.side_effect = Rejected("public CLI unavailable")
+        result = await self.ops.dispatch("disk.preview", {"ids": [FIXTURE_ID]})
+        self.assertFalse(result["ok"])
+        self.assertFalse(self.ops.store.read("managed-inventory.json")["complete"])
+        self.assertNotIn(("remove", FIXTURE_ID), self.engine.calls)
+
+    async def test_inventory_partial_plugin_missing_disagreement_never_complete(self):
+        for defect in ("plugin", "addon-list", "image", "label", "missing-container", "duplicate-addon"):
+            with self.subTest(defect=defect):
+                self.setUp_inventory_only()
+                sources, _ = self.inventory()
+                if defect == "plugin":
+                    sources["dns"].pop("version")
+                elif defect == "addon-list":
+                    sources["addons"]["addons"] = []
+                elif defect == "image":
+                    self.engine.containers[f"{1:064x}"]["Config"]["Image"] = "wrong:2026.12.0"
+                elif defect == "label":
+                    self.engine.containers[f"{2:064x}"]["Config"]["Labels"] = {}
+                elif defect == "missing-container":
+                    del self.engine.containers[f"{3:064x}"]
+                else:
+                    sources["addons"]["addons"] *= 2
+                result = await self.ops.dispatch("inventory.refresh", {})
+                self.assertFalse(result["ok"], result)
+                self.assertFalse(self.ops.store.read("managed-inventory.json")["complete"])
+                view = await self.ops.dispatch("container.inspect", {"id": FIXTURE_ID})
+                self.assertEqual(view["classification"], "unknown")
+
+    def setUp_inventory_only(self):
+        self.ops = Operations(Path("/fixture/no-host-writes"), fixture=True)
+        self.containers, self.engine = self.ops.containers, self.ops.containers.engine
+        self.containers.clock = lambda: self.now
+        self.containers.wall_clock = lambda: 1000 + self.now
+
+    async def test_inventory_legacy_and_new_app_names_orphans_remain_protected(self):
+        _, identities = self.inventory()
+        addon = self.engine.containers[f"{8:064x}"]
+        addon["Name"] = "/app_core_ssh"
+        orphan = self.engine._container("d" * 64, "app_removed", FIXTURE_IMAGE)
+        self.engine.containers[orphan["Id"]] = orphan
+        result = await self.ops.dispatch("inventory.refresh", {})
+        self.assertTrue(result["ok"], result)
+        self.assertIn(orphan["Id"], self.containers._inventory()[0])
+        duplicate = copy.deepcopy(addon)
+        duplicate.update(Id="e" * 64, Name="/addon_core_ssh")
+        self.engine.containers[duplicate["Id"]] = duplicate
+        self.assertFalse((await self.ops.dispatch("inventory.refresh", {}))["ok"])
+
+    async def test_inventory_changed_during_scan_and_cancel_revoke_old_authority(self):
+        sources, _ = self.inventory()
+        changed = copy.deepcopy(sources)
+        changed["core"]["version"] = "2026.12.1"
+        self.containers.inventory_source.side_effect = [sources, changed]
+        self.assertFalse((await self.ops.dispatch("inventory.refresh", {}))["ok"])
+        self.containers.inventory_source.side_effect = asyncio.CancelledError()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.ops.dispatch("inventory.refresh", {})
+        self.assertFalse(self.ops.store.read("managed-inventory.json")["complete"])
+
+    async def test_inventory_source_exact_public_cli_no_invented_subcommands(self):
+        self.production()
+        self.ops.runner.run.return_value = '{"result":"ok","data":{}}'
+        await self.ops._inventory_sources()
+        commands = [call.args[0] for call in self.ops.runner.run.await_args_list]
+        self.assertIn(["/usr/bin/ha", "addons", "--no-progress", "--raw-json"], commands)
+        for plugin in Containers.PLUGINS:
+            self.assertIn(["/usr/bin/ha", plugin, "info", "--no-progress", "--raw-json"], commands)
+        self.assertFalse(any("list" in argv or "--api-token" in argv or "plugins" in argv for argv in commands))
+        self.assertEqual(len(commands), 8)
+
+    @staticmethod
+    def stats(sample):
+        return {"read": f"2026-01-01T00:00:{sample * 2:02d}Z",
+                "cpu_stats": {"cpu_usage": {"total_usage": sample * 200}, "system_cpu_usage": sample * 1000, "online_cpus": 8},
+                "memory_stats": {"usage": 1024, "limit": 8192},
+                "networks": {"eth0": {"rx_bytes": sample * 100, "tx_bytes": sample * 50}},
+                "blkio_stats": {"io_service_bytes_recursive": [{"op": "Read", "value": sample * 80},
+                                                               {"op": "Write", "value": sample * 40}]}}
+
+    async def test_resources_two_shared_samples_every_two_seconds_all_counters(self):
+        item = self.engine.containers[FIXTURE_ID]
+        item["State"].update(Running=True, Status="running", Health={"Status": "healthy"})
+        item["RestartCount"] = 3
+        self.engine.stats = AsyncMock(side_effect=[self.stats(1), self.stats(2)])
+        first = await self.containers.snapshot()
+        resource = next(row for row in first if row["id"] == FIXTURE_ID)["resources"]
+        self.assertIsNone(resource["cpu_percent"])
+        self.assertEqual(resource["status"], "warming")
+        same = await asyncio.gather(*(self.containers.snapshot() for _ in range(12)))
+        self.assertEqual(self.engine.stats.await_count, 1)
+        same[0][0]["resources"]["memory_bytes"] = "mutated"
+        self.assertNotEqual((await self.containers.snapshot())[0]["resources"]["memory_bytes"], "mutated")
+        self.now += 2
+        second = next(row for row in await self.containers.snapshot() if row["id"] == FIXTURE_ID)["resources"]
+        self.assertEqual(second["cpu_percent"], 160.0)
+        self.assertEqual(second["memory_bytes"], 1024)
+        self.assertEqual(second["memory_limit_bytes"], 8192)
+        self.assertEqual(second["net_rx_bytes_per_second"], 50)
+        self.assertEqual(second["net_tx_bytes_per_second"], 25)
+        self.assertEqual(second["block_read_bytes_per_second"], 40)
+        self.assertEqual(second["block_write_bytes_per_second"], 20)
+        self.assertEqual(second["health"], "healthy")
+        self.assertEqual(second["restarts"], 3)
+        self.assertEqual(self.engine.stats.await_count, 2)
+
+    async def test_resource_rates_use_monotonic_time_across_wall_clock_changes(self):
+        item = self.engine.containers[FIXTURE_ID]
+        item["State"].update(Running=True, Status="running")
+        first, second = self.stats(1), self.stats(2)
+        second["read"] = "2025-01-01T00:00:00Z"
+        self.engine.stats = AsyncMock(side_effect=[first, second])
+        await self.containers.snapshot()
+        self.now += 2
+        resources = next(row for row in await self.containers.snapshot() if row["id"] == FIXTURE_ID)["resources"]
+        self.assertEqual(resources["net_rx_bytes_per_second"], 50)
+        self.assertEqual(resources["cpu_percent"], 160)
+        self.assertEqual(resources["sample_time"], 1735689600)
+
+    async def test_resources_reset_restart_fault_and_missing_cgroups_are_not_fake_zero(self):
+        item = self.engine.containers[FIXTURE_ID]
+        item["State"].update(Running=True)
+        self.engine.stats = AsyncMock(side_effect=[self.stats(2), self.stats(1), Rejected("fault"), self.stats(3)])
+        await self.containers.snapshot()
+        self.now += 2
+        rows = await self.containers.snapshot()
+        self.assertIsNone(rows[0]["resources"]["cpu_percent"])
+        self.now += 2
+        rows = await self.containers.snapshot()
+        self.assertEqual(rows[0]["resources"]["status"], "unknown")
+        self.assertIsNone(rows[0]["resources"]["memory_bytes"])
+        self.now += 2
+        item["State"]["StartedAt"] = "new"
+        rows = await self.containers.snapshot()
+        self.assertIsNone(rows[0]["resources"]["cpu_percent"])
+        sparse = self.stats(1)
+        del sparse["networks"]
+        sparse["blkio_stats"]["io_service_bytes_recursive"] = None
+        values = Containers._stats_values(sparse)
+        self.assertIsNone(values["net_rx_bytes"])
+        self.assertIsNone(values["block_read_bytes"])
+
+    async def test_snapshot_docker_hang_does_not_hide_host_and_cancels_requests(self):
+        self.production()
+        self.containers.ensure_inventory = AsyncMock()
+        self.ops._services = AsyncMock(return_value=[])
+        cancelled = asyncio.Event()
+
+        async def hanging_list():
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        self.engine.list = hanging_list
+        self.containers.ENGINE_BATCH_TIMEOUT = 0.02
+        result = await asyncio.wait_for(self.ops.dispatch("snapshot", {}), 1)
+        self.assertIn("host", result)
+        self.assertEqual(result["containers"][0]["status"], "unavailable")
+        self.assertTrue(cancelled.is_set())
+        self.assertLess(self.containers.SNAPSHOT_TIMEOUT, 30)
+
+    async def test_engine_stats_fixed_nonstreaming_route(self):
+        engine = Engine()
+        engine._request = AsyncMock(return_value=self.stats(1))
+        await engine.stats(FIXTURE_ID)
+        engine._request.assert_awaited_once_with("GET", f"/containers/{FIXTURE_ID}/stats?stream=false&one-shot=true")
+        with self.assertRaises(Rejected):
+            await engine.stats("self?stream=true")
+
+    async def test_container_restart_ack_without_changed_start_time_is_unknown(self):
+        await self.ops.dispatch("container.adopt", {"id": FIXTURE_ID, "confirm": True})
+        await self.ops.dispatch("container.action", {"id": FIXTURE_ID, "action": "start"})
+        self.engine.action = AsyncMock()  # acknowledgement without a real restart
+        result = await self.ops.dispatch("container.action", {"id": FIXTURE_ID, "action": "restart"})
+        self.assertEqual(result["status"], "unknown")
+        self.assertNotEqual(result.get("ok"), True)
+        self.assertIn("readback", result["reason"])
+
+    async def test_core_version_exact_option_runtime_help_and_actual_version_followup(self):
+        self.ha_mutation()
+        self.ops._supports = AsyncMock(return_value=True)
+        result = await self.ops.dispatch("ha.action", {"target": "core", "action": "update", "version": "2026.12.0"})
+        self.assertTrue(result["ok"], result)
+        self.ops._supports.assert_awaited_once_with("core", "update", "version")
+        self.assertEqual(self.ops.runner.run.await_args_list[1].args[0],
+                         ["/usr/bin/ha", "core", "update", "--no-progress", "--raw-json", "--version", "2026.12.0"])
+        self.assertEqual(self.engine.calls, [])
+        self.ha_mutation()
+        self.ops._supports.return_value = False
+        result = await self.ops.dispatch("ha.action", {"target": "core", "action": "update", "version": "2026.12.0"})
+        self.assertTrue(result["readonly"])
+        self.ops.runner.run.assert_not_awaited()
+
+    async def test_core_help_detection_exact_not_substring_and_cached(self):
+        self.production()
+        self.ops.runner.run.return_value = 'Flags:\n  --version string   Version to update to\n'
+        self.assertTrue(await self.ops._supports("core", "update", "version"))
+        self.assertTrue(await self.ops._supports("core", "update", "version"))
+        self.ops.runner.run.assert_awaited_once_with(["/usr/bin/ha", "core", "update", "--help"], timeout=3)
+        self.ops._cli_capabilities.clear()
+        self.ops.runner.run.return_value = 'example --version string; --version-other string\n'
+        self.assertFalse(await self.ops._supports("core", "update", "version"))
+
+    async def test_ha_exact_per_action_schema_rejects_pins_extra_options_and_bad_slugs(self):
+        self.production()
+        cases = [{"target": "supervisor", "action": "update", "version": "2026.12.0"},
+                 {"target": "core", "action": "restart", "version": "2026.12.0"},
+                 {"target": "core", "action": "update", "version": "2026.12.0;id"},
+                 {"target": "core", "action": "update", "version": "--help"},
+                 {"target": "core", "action": "info", "options": {}},
+                 {"target": "addon", "action": "update", "slug": "core_ssh", "version": "1.2.3"},
+                 {"target": "addon", "action": "restart", "slug": "self"},
+                 {"target": "addon", "action": "update", "slug": "--help"},
+                 {"target": "addon", "action": "restart"},
+                 {"target": "core", "action": "options", "options": {"watchdog": "yes"}},
+                 {"target": "core", "action": "options", "options": {"image": "evil"}}]
+        for params in cases:
+            with self.subTest(params=params):
+                result = await self.ops.dispatch("ha.action", params)
+                self.assertFalse(result["ok"], result)
+        self.ops.runner.run.assert_not_awaited()
+
+    async def test_supervisor_stable_update_fixed_no_pin_and_nonstable_denied(self):
+        self.ha_mutation("supervisor")
+        result = await self.ops.dispatch("ha.action", {"target": "supervisor", "action": "update"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.ops.runner.run.await_args_list[1].args[0], Operations.HA_ACTIONS[("supervisor", "update")])
+        before, _ = self.ha_mutation("supervisor")
+        before["channel"] = "beta"
+        self.ops.runner.run = AsyncMock(return_value=json.dumps({"result": "ok", "data": before}))
+        result = await self.ops.dispatch("ha.action", {"target": "supervisor", "action": "update"})
+        self.assertTrue(result["readonly"])
+        self.assertEqual(self.ops.runner.run.await_count, 1)
+
+    async def test_ha_update_or_restart_no_fake_success_followup_and_queued(self):
+        for action, fault in (("update", "old-version"), ("restart", "old-start"), ("update", "queued"), ("restart", "timeout")):
+            with self.subTest(action=action, fault=fault):
+                before, after = self.ha_mutation()
+                if fault == "old-version":
+                    self.ops.runner.run = AsyncMock(side_effect=[json.dumps({"result": "ok", "data": before}),
+                                                                 '{"result":"ok","data":{}}',
+                                                                 json.dumps({"result": "ok", "data": before})])
+                elif fault == "old-start":
+                    self.ops._managed_state = AsyncMock(return_value={"Running": True, "StartedAt": "old"})
+                elif fault == "queued":
+                    self.ops.runner.run = AsyncMock(side_effect=[json.dumps({"result": "ok", "data": before}),
+                                                                 '{"result":"ok","data":{"request_queued":true}}'])
+                else:
+                    self.ops.runner.run = AsyncMock(side_effect=[json.dumps({"result": "ok", "data": before}), TimeoutError()])
+                result = await self.ops.dispatch("ha.action", {"target": "core", "action": action})
+                self.assertEqual(result["status"], "unknown", result)
+                self.assertNotEqual(result.get("ok"), True)
+                self.assertTrue(result["reason"])
+
+    async def test_supervisor_existing_unit_recovery_when_ha_docker_offline_is_unknown(self):
+        self.production()
+        self.ops.runner.run = AsyncMock(side_effect=["loaded\n", ""])
+        self.ops._cli_data = AsyncMock(side_effect=Rejected("HA offline"))
+        result = await self.ops.dispatch("ha.action", {"target": "supervisor", "action": "restart"})
+        self.assertEqual(result["status"], "unknown", result)
+        self.assertNotEqual(result.get("ok"), True)
+        self.ops.runner.run.assert_any_await(["/usr/bin/systemctl", "restart", "haos-supervisor.service"], timeout=60)
+        self.assertEqual(self.engine.calls, [])
+
+    async def test_supervisor_restart_unhealthy_followup_not_success(self):
+        self.production()
+        self.ops.runner.run = AsyncMock(side_effect=["loaded\n", ""])
+        self.ops._cli_data = AsyncMock(return_value={"version": "2026.12.0", "healthy": False})
+        self.ops._managed_state = AsyncMock(side_effect=[{"Running": True, "StartedAt": "old"},
+                                                         {"Running": True, "StartedAt": "new"}])
+        result = await self.ops.dispatch("ha.action", {"target": "supervisor", "action": "restart"})
+        self.assertEqual(result["status"], "unknown")
+        self.ops.runner.run.assert_any_await(["/usr/bin/systemctl", "restart", "haos-supervisor.service"], timeout=60)
+
+    async def test_addon_public_status_logs_update_and_options_blocked_without_api_bypass(self):
+        self.ha_mutation()
+        result = await self.ops.dispatch("ha.action", {"target": "addon", "action": "update", "slug": "core_ssh"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.ops.runner.run.await_args_list[1].args[0],
+                         ["/usr/bin/ha", "addons", "update", "core_ssh", "--no-progress", "--raw-json"])
+        self.ops.runner.run = AsyncMock(return_value='{"result":"ok","data":{"version":"2026.12.0","options":{"other":"synthetic-private"}}}')
+        self.ops._managed_state = AsyncMock(return_value={"Running": True, "Status": "running"})
+        result = await self.ops.dispatch("ha.action", {"target": "addon", "action": "status", "slug": "core_ssh"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["data"]["options"], "***")
+        self.assertNotIn("synthetic-private", json.dumps(result))
+        self.ops.runner.run = AsyncMock(return_value='line1\ntoken=synthetic\nline3\n')
+        result = await self.ops.dispatch("ha.action", {"target": "addons", "action": "logs", "slug": "core_ssh", "lines": 2})
+        self.assertEqual(result["lines"], ["token=***", "line3"])
+        self.assertEqual(self.ops.runner.run.call_args.args[0],
+                         ["/usr/bin/ha", "addons", "logs", "core_ssh", "--no-progress", "--lines=2"])
+        self.ops.runner.run.reset_mock()
+        result = await self.ops.dispatch("ha.action", {"target": "addon", "action": "options", "slug": "core_ssh", "options": {}})
+        self.assertTrue(result["readonly"])
+        self.assertIn("no addons options", result["reason"])
+        self.ops.runner.run.assert_not_awaited()
+
+    async def test_core_fixed_boolean_options_followup_matches_exact_schema(self):
+        self.ha_mutation()
+        self.ops._cli_data = AsyncMock(side_effect=[{"version": "2026.12.0"}, {},
+                                                   {"version": "2026.12.0", "watchdog": True, "boot": False}])
+        result = await self.ops.dispatch("ha.action", {"target": "core", "action": "options", "options": {"boot": False, "watchdog": True}})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.ops._cli_data.await_args_list[1].args[0],
+                         ["/usr/bin/ha", "core", "options", "--no-progress", "--raw-json", "--boot=false", "--watchdog=true"])
+
+    async def test_ha_rejected_json_propagates_failure_and_no_engine_mutation(self):
+        self.production()
+        self.ops.runner.run.return_value = '{"result":"error","message":"synthetic-secret"}'
+        result = await self.ops.dispatch("ha.action", {"target": "core", "action": "check"})
+        self.assertFalse(result["ok"])
+        self.assertNotIn("synthetic-secret", json.dumps(result))
+        self.assertEqual(self.engine.calls, [])
+
+    @staticmethod
+    def ota_status(pending=None, current="18.5.0.1"):
+        return {"current_version": current, "checked_at": "2026-12-09T00:00:00Z", "candidate": None,
+                "status": "no_eligible_update", "reboot_pending_version": pending}
+
+    async def test_ota_status_check_fixed_contract_and_legacy_dev_current(self):
+        self.production()
+        self.ops.ota_runner.run.return_value = json.dumps(self.ota_status(current="18.5.dev48000000000"))
+        for operation, subcommand in (("ota.status", "status"), ("ota.check", "check")):
+            result = await self.ops.dispatch(operation, {})
+            self.assertTrue(result["ok"], result)
+            self.assertFalse(result["automatic_reboot"])
+            self.assertEqual(self.ops.ota_runner.run.call_args.args[0], [Operations.OTA_BINARY, subcommand])
+        self.ops.runner.run.assert_not_awaited()
+        self.ops._ota_install.assert_not_awaited()
+
+    async def test_ota_install_explicit_confirmation_pending_readback_sharedlock_no_reboot(self):
+        self.production()
+        self.ops.ota_runner.run.return_value = json.dumps(self.ota_status(pending="18.5.0.2"))
+        result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "installed_pending_reboot")
+        self.assertEqual(result["shared_lock"], "/run/supervisor/rock5b-update.lock")
+        self.assertFalse(result["automatic_reboot"])
+        self.ops._ota_install.assert_awaited_once_with("18.5.0.2")
+        self.ops.ota_runner.run.assert_awaited_once_with([Operations.OTA_BINARY, "status"], timeout=5)
+        self.ops.runner.run.assert_not_awaited()
+        self.assertEqual(self.engine.calls, [])
+
+    async def test_ota_invalid_schema_version_confirmation_and_nonroot_never_spawns(self):
+        self.production()
+        cases = [{"version": "18.5.0.2", "confirm": False}, {"version": "18.5.0.2", "confirm": "yes"},
+                 {"version": "18.5.0.2;id", "confirm": True}, {"version": "18.5.0.0", "confirm": True},
+                 {"version": "18.5.0.65536", "confirm": True}, {"version": "18.5", "confirm": True},
+                 {"version": "18.5.0.2", "confirm": True, "reboot": True}]
+        for params in cases:
+            self.assertFalse((await self.ops.dispatch("ota.install", params))["ok"])
+        with patch("haos_manager.operations.os.geteuid", return_value=1000):
+            result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
+            self.assertTrue(result["readonly"])
+        self.ops._ota_install.assert_not_awaited()
+        self.ops.ota_runner.run.assert_not_awaited()
+
+    async def test_ota_install_mismatched_missing_pending_or_timeout_never_success(self):
+        self.production()
+        for pending in (None, "18.5.0.3"):
+            self.ops.ota_runner.run.return_value = json.dumps(self.ota_status(pending=pending))
+            result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
+            self.assertEqual(result["status"], "unknown", result)
+            self.assertNotEqual(result.get("ok"), True)
+        self.ops._ota_install.side_effect = TimeoutError()
+        result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
+        self.assertEqual(result["status"], "unknown")
+        self.ops._ota_install.side_effect = None
+        self.ops.ota_runner.run.side_effect = Rejected("unavailable")
+        result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
+        self.assertEqual(result["status"], "unknown")
+
+    async def test_ota_fixed_install_stdin_and_secret_free_environment(self):
+        # Disposable process double: no real executable, Docker, host or RAUC.
+        self.ops.fixture = False
+        output, error = asyncio.StreamReader(), asyncio.StreamReader()
+        output.feed_data(b"installed; explicit reboot required\n")
+        output.feed_eof()
+        error.feed_eof()
+        stdin = types.SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock())
+        proc = types.SimpleNamespace(stdin=stdin, stdout=output, stderr=error,
+                                     wait=AsyncMock(return_value=0), returncode=0, pid=123456)
+        with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock, return_value=proc) as spawn, \
+                patch.dict(os.environ, {"SUPERVISOR_TOKEN": "synthetic-do-not-inherit", "HTTP_PROXY": "http://invalid"}):
+            await self.ops._ota_install("18.5.0.2")
+        self.assertEqual(spawn.call_args.args, (Operations.OTA_BINARY, "install", "18.5.0.2"))
+        stdin.write.assert_called_once_with(b"18.5.0.2\n")
+        stdin.close.assert_called_once()
+        self.assertNotIn("SUPERVISOR_TOKEN", spawn.call_args.kwargs["env"])
+        self.assertNotIn("HTTP_PROXY", spawn.call_args.kwargs["env"])
+        self.assertNotIn("prepare", spawn.call_args.args)
+
+    async def test_ota_install_cancellation_terminates_process_group(self):
+        output, error = asyncio.StreamReader(), asyncio.StreamReader()
+        stdin = types.SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock())
+        entered = asyncio.Event()
+        proc = types.SimpleNamespace(stdin=stdin, stdout=output, stderr=error, returncode=None, pid=123456)
+
+        async def wait():
+            entered.set()
+            if proc.returncode is None:
+                await asyncio.Future()
+            return proc.returncode
+        proc.wait = wait
+        def kill(pid, sig):
+            self.assertEqual(pid, proc.pid)
+            proc.returncode = -9
+        with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock, return_value=proc), \
+                patch("haos_manager.operations.os.killpg", side_effect=kill) as killed:
+            task = asyncio.create_task(self.ops._ota_install("18.5.0.2"))
+            await entered.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        killed.assert_called_once()
+        self.assertEqual(proc.returncode, -9)
+
+    async def test_tasks_returned_false_failure_unknown_not_success(self):
+        from haos_manager.tasks import Tasks
+        for result, expected in (({"ok": False, "reason": "CLI refused"}, "failure"),
+                                 ({"status": "unknown", "reason": "queued"}, "unknown"),
+                                 ({"ok": True}, "success")):
+            task = Tasks.__new__(Tasks)
+            task.entries = {"fixture": {"status": "submitted", "operation": "ha.action"}}
+            task.lock, task.save, task.audit = asyncio.Lock(), Mock(), Mock()
+            await task.run("fixture", AsyncMock(return_value=result))
+            self.assertEqual(task.entries["fixture"]["status"], expected)
+            task.audit.assert_called_once_with("ha.action", expected == "success")
+
+    async def test_inventory_manager_backups_not_misidentified_as_ha_owned(self):
+        self.inventory()
+        self.engine.containers[FIXTURE_ID]["Name"] = "/rock5b-backup-fixture"
+        result = await self.ops.dispatch("inventory.refresh", {})
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn(FIXTURE_ID, self.containers._inventory()[0])
+        self.assertTrue(self.containers.managed_metadata(self.engine.containers[FIXTURE_ID]))
+        self.engine.containers[FIXTURE_ID]["Config"]["Labels"]["io.hass.type"] = "addon"
+        self.assertTrue((await self.ops.dispatch("inventory.refresh", {}))["ok"])
+        self.assertIn(FIXTURE_ID, self.containers._inventory()[0])
+
+    async def test_ota_check_invalid_output_and_failed_helper_are_failures(self):
+        self.production()
+        for output in ('', '{}', '{"status":"update_available"}', 'not JSON'):
+            self.ops.ota_runner.run.return_value = output
+            result = await self.ops.dispatch("ota.check", {})
+            self.assertFalse(result["ok"])
+        self.ops._ota_install.side_effect = Rejected("helper failure")
+        result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
+        self.assertFalse(result["ok"])
+
+
+class PrimitiveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_log_redaction_quoted_json_auth_and_url_credentials(self):
+        value = '\"token\": \"synthetic spaced token\", password=\'synthetic spaced password\' Authorization: Basic syntheticencoded https://demo:syntheticpass@example.invalid/'
+        result = redact(value)
+        for item in ("synthetic spaced token", "synthetic spaced password", "syntheticencoded", "syntheticpass"):
+            self.assertNotIn(item, result)
+        self.assertIn("***", result)
+        self.assertEqual(redact({"env": {"OTHER": "synthetic"}}), {"env": "***"})
+
+    async def test_runner_fixed_executable_argv_and_fixture_rejection(self):
+        runner = Runner()
+        with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as spawn:
+            for argv in (["/bin/sh", "-c", "id"], ["/usr/bin/ha", "x" * 257], ["/usr/bin/ha", "\x00"],
+                         ["/usr/bin/ha"] * 25):
+                with self.assertRaises(Rejected):
+                    await runner.run(argv)
+            with self.assertRaises(Rejected):
+                await Runner(True).run(["/usr/bin/ha", "info"])
+            spawn.assert_not_awaited()
+
+    async def test_runner_real_isolated_child_output_cap_timeout_and_no_secret_env(self):
+        runner = Runner()
+        runner.BINARIES = {sys.executable}  # isolated Python child, never a host control command
+        with patch.dict(os.environ, {"SYNTHETIC_TEST_SECRET": "must-not-inherit", "HTTP_PROXY": "http://invalid"}):
+            output = await runner.run([sys.executable, "-c", "import os; print(os.getenv('SYNTHETIC_TEST_SECRET')); print(os.getenv('HTTP_PROXY'))"])
+        self.assertEqual(output, "None\nNone\n")
+        runner.LIMIT = 4096
+        with self.assertRaises(Rejected):
+            await runner.run([sys.executable, "-c", "print('x'*100000)"])
+        with self.assertRaises(TimeoutError):
+            await runner.run([sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.05)
+        with self.assertRaises(Rejected) as context:
+            await runner.run([sys.executable, "-c", "import sys; sys.stderr.write('synthetic-password'); sys.exit(1)"])
+        self.assertNotIn("synthetic-password", str(context.exception))
+
+    async def test_runner_cancellation_terminates_isolated_child(self):
+        runner = Runner()
+        runner.BINARIES = {sys.executable}
+        spawned = asyncio.Event()
+        original = asyncio.create_subprocess_exec
+        processes = []
+
+        async def spawn(*args, **kwargs):
+            proc = await original(*args, **kwargs)
+            processes.append(proc)
+            spawned.set()
+            return proc
+
+        with patch("asyncio.create_subprocess_exec", side_effect=spawn):
+            task = asyncio.create_task(runner.run([sys.executable, "-c", "import time; time.sleep(10)"]))
+            await spawned.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertIsNotNone(processes[0].returncode)
+
+    async def test_engine_fixed_routes_no_proxy_or_force(self):
+        engine = Engine()
+        engine._request = AsyncMock()
+        await engine.remove(FIXTURE_ID)
+        engine._request.assert_awaited_once_with("DELETE", f"/containers/{FIXTURE_ID}?force=false&v=false")
+        engine._request.reset_mock()
+        await engine.action(FIXTURE_ID, "stop")
+        engine._request.assert_awaited_once_with("POST", f"/containers/{FIXTURE_ID}/stop?t=10")
+        engine._request.reset_mock()
+        with self.assertRaises(Rejected):
+            await engine.action(FIXTURE_ID, "exec")
+        with self.assertRaises(Rejected):
+            await engine.inspect("../../images/json")
+        engine._request.assert_not_awaited()
+
+    async def test_engine_isolated_unix_response_framing_and_limits(self):
+        with tempfile.TemporaryDirectory(prefix="engine-test-") as directory:
+            address = Path(directory) / "test.sock"
+            response = [b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{"Id":"ok"}']
+            requests = []
+
+            async def handler(reader, writer):
+                requests.append(await reader.readuntil(b"\r\n\r\n"))
+                writer.write(response[0])
+                await writer.drain()
+                writer.close()
+                await writer.wait_closed()
+
+            server = await asyncio.start_unix_server(handler, path=address)
+            engine = Engine()
+            # Model root-owned metadata ONLY for this disposable test socket.
+            class TestSocket:
+                def stat(self):
+                    return types.SimpleNamespace(st_mode=stat.S_IFSOCK | 0o600, st_uid=0)
+                def __str__(self):
+                    return str(address)
+            engine.SOCKET = TestSocket()
+            try:
+                self.assertEqual(await engine.list(), {"Id": "ok"})
+                self.assertIn(b"GET /containers/json?all=true HTTP/1.1", requests[0])
+                response[0] = b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{"Id":"ok"}\r\n0\r\n\r\n'
+                self.assertEqual(await engine.list(), {"Id": "ok"})
+                for bad in (b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n",
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
+                            b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n"):
+                    response[0] = bad
+                    with self.assertRaises(Rejected):
+                        await engine.list()
+            finally:
+                server.close()
+                await server.wait_closed()
+
+    async def test_state_fixture_never_touches_directory_and_checks_copy_isolation(self):
+        store = Store(Path("/not-a-real-host-path"), fixture=True)
+        value = {"env": ["synthetic"]}
+        store.write("adoptions.json", value)
+        value["env"].append("changed")
+        self.assertEqual(store.read("adoptions.json"), {"env": ["synthetic"]})
+        result = store.read("adoptions.json")
+        result["env"].clear()
+        self.assertEqual(store.read("adoptions.json"), {"env": ["synthetic"]})
+        with self.assertRaises(Rejected):
+            store.write("../evil.json", {})
+
+    async def test_state_root_ownership_and_symlink_boundaries(self):
+        with self.assertRaises(Rejected):
+            Store(Path("relative"))._check()
+        with tempfile.TemporaryDirectory(prefix="store-test-") as directory:
+            path = Path(directory)
+            with self.assertRaises(Rejected):
+                Store(path)._check()  # writable /tmp ancestry is never accepted in production
+            (path / "dummy").write_text("isolated")
+            (path / "adoptions.json").symlink_to(path / "dummy")
+            store = Store(path)
+            with patch.object(store, "_check"):
+                with self.assertRaises(OSError):
+                    store.read("adoptions.json")
+                store.write("rebuilds.json", {"backup": {"Env": ["synthetic"]}})
+            self.assertEqual(stat.S_IMODE((path / "rebuilds.json").stat().st_mode), 0o600)
+            self.assertEqual(json.loads((path / "rebuilds.json").read_text()), {"backup": {"Env": ["synthetic"]}})
+            self.assertEqual(list(path.glob(".pending-*")), [])
+
+
+class HardwareDisplayTests(unittest.TestCase):
+    def test_gpu_npu_display_contract(self):
+        script = r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const S = {authenticated: true, metricError: '', metricsBusy: false, hardwareTab: 'GPU'};
+const context = {S, MAX_TEXT: 262144, METRIC_TTL: 6000,
+  document: {hidden: false}, updateGlobal() {}, updateMetricNodes() {}};
+vm.createContext(context);
+vm.runInContext(source.match(/  const TEMPERATURE = .*;/)[0], context);
+for (const [start, end] of [['  function text(', '  function statusBadge('],
+  ['  function fresh()', '  function serviceMatch('],
+  ['  function historyPoints(', '  function trend('],
+  ['  function hardwareMatches(', '  function renderHardwareReadings(']]) {
+  vm.runInContext(source.slice(source.indexOf(start), source.indexOf(end)), context);
+}
+const now = Date.now() / 1000;
+const metric = (id, value, unit, status = 'ok', reason = '') =>
+  ({id, device: id, value, unit, status, reason, source: 'fixture'});
+const gpu = metric('gpu.fb000000.gpu.frequency', 600000000, 'Hz');
+const missing = metric('gpu.fb000000.gpu.load', null, '%', 'unavailable', 'source_missing');
+const npu = [0, 12, 100].map((value, id) => metric(`npu.core${id}`, value, '%'));
+const temperatures = [46.3, 48.5, 50.1, 52].map((value, id) => metric(`thermal.thermal_zone${id}`, value, '°C'));
+const info = {thermal_types: {thermal_zone0: 'bigcore0-thermal', thermal_zone1: 'gpu-thermal',
+  thermal_zone2: 'npu-thermal', thermal_zone3: 'soc-thermal'}};
+S.metrics = {version: 1, sample_time: now, metrics: [gpu, missing, ...npu, ...temperatures], info, history: []};
+assert.equal(context.fresh(), true);
+assert.equal(context.metricReason(gpu), '');
+assert.equal(context.metricReason(missing), 'source_missing');
+assert.equal(context.metricReading(gpu).value, 600);
+assert.equal(context.metricReading(gpu).unit, 'MHz');
+assert.equal(context.metricReading(metric('npu.frequency', 800000, 'kHz')).value, 800);
+assert.equal(context.findMetric(vm.runInContext('TEMPERATURE', context), {kind: 'gpu'}).value, 48.5);
+assert.equal(context.metricKind(temperatures[0]), 'cpu');
+assert.equal(context.metricKind(temperatures[3]), '');
+assert.equal(context.deviceKind('notcpu-thermal'), '');
+assert.equal(context.deviceKind('notnpu-thermal'), '');
+assert.equal(context.deviceKind('bigcore1-thermal'), 'cpu');
+assert.equal(context.hardwareMatches(temperatures[1]), true);
+assert.equal(context.hardwareMatches(temperatures[2]), false);
+assert.equal(context.npuSummary().value, 100);
+assert.equal(context.npuSummary().core, '2');
+assert.match(context.npuSummary().reason, /三核有效/);
+S.metrics.metrics = S.metrics.metrics.filter(m => m.id !== 'npu.core1');
+assert.equal(context.npuSummary().value, 100);
+assert.match(context.npuSummary().reason, /数据不完整/);
+assert.equal(context.metricReason(npu[0]), '');
+assert.equal(context.metricReading(npu[0]).value, 0);
+const compact = m => ({id: m.id, value: m.value, unit: m.unit, status: m.status});
+S.metrics.history = [{sample_time: now - 4, metrics: [compact(gpu)]},
+  {sample_time: now - 2, metrics: []}, {sample_time: now, metrics: [compact(gpu)]}];
+const points = context.historyPoints(/^gpu\..*\.frequency$/);
+assert.equal(points.length, 3);
+assert.equal(points[0].value, 600);
+assert.equal(points[0].unit, 'MHz');
+assert.equal(points[1].value, null);
+assert.equal(context.metricPattern('npu.a+[b]').test('npu.a+[b]'), true);
+assert.equal(context.metricPattern('npu.a+[b]').test('npu.aaab'), false);
+S.metrics = {...S.metrics, metrics: [], status: 'unavailable', reason: '采集服务不可达'};
+assert.equal(context.fresh(), false);
+assert.equal(context.metricReason(null), '采集服务不可达');
+assert.equal(context.npuSummary().value, null);
+assert.equal(context.historyPoints(/^gpu\..*\.frequency$/).length, 3);
+S.metrics = {version: 1, sample_time: now - 20, metrics: [gpu], history: []};
+assert.equal(context.fresh(), false);
+assert.match(context.metricReason(gpu), /过期/);
+context.updateMetricNodes = () => {};
+vm.runInContext(source.slice(source.indexOf('  async function fetchMetrics()'),
+  source.indexOf('  function fresh()')), context);
+context.api = async () => ({version: 1, sample_time: now,
+  metrics: [...Array.from({length: 600}, (_, id) => metric(`cpu.${id}`, 1, '%')), gpu], history: []});
+context.fetchMetrics().then(() => {
+  assert.equal(S.metrics.metrics.length, 601);
+  assert.equal(context.findMetric(/^gpu\..*\.frequency$/).value, 600000000);
+}).catch(error => {console.error(error); process.exitCode = 1;});
+"""
+        result = subprocess.run(["node", "-e", script, str(ROOT / "buildroot-external/package/haos-rock5b-manager/assets/app.js")], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

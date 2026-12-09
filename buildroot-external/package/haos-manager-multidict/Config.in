@@ -1,0 +1,4 @@
+config BR2_PACKAGE_HAOS_MANAGER_MULTIDICT
+	bool
+	depends on BR2_aarch64
+	depends on BR2_PACKAGE_PYTHON3

@@ -1,0 +1,1879 @@
+Subject: [PATCH] add a bounded read-only HAOS JSON metrics exporter
+
+Based on rkmon v0.4.0, c131d5526dc2f55218656bc6bad8715be3e4bb62.
+Reuse the original collect parsers inside the original Go module, without
+calling the TUI Collector.Snapshot or changing MPP load_interval. Keep
+sparse NPU CoreIDs and RGA scheduler identities; discover other devices.
+Make the legacy TUI host caches lazy to avoid host reads on parser import.
+
+Provide one bounded shared snapshot every two seconds on a root/0600 Unix
+socket, authenticated with SO_PEERCRED, and a fixture-only --once --root
+mode. Socket requests accept only newline JSON {"operation":"snapshot"}.
+
+Add source-backed host and CPU policy/topology info with value/unit/source/
+status/reason wrappers; missing info values are JSON null. Numeric metrics
+retain the original seven-key contract and sample_time is Unix seconds.
+Memory/CMA sizes are bytes (proc kB means KiB); disk IOPS use completed I/Os,
+not sectors; network totals include the proc RX drop aggregation. Validate
+fields before calling upstream parsers so missing/bad input is never zero.
+Only os-release identity keys are exported; no process cmdline, environment,
+fdinfo or MPP session inputs, no DDR power emulation or additional drivers.
+
+Field layouts checked against cached rkmon v0.4.0 parse.go/types.go and:
+  https://docs.kernel.org/admin-guide/iostats.html
+  https://raw.githubusercontent.com/torvalds/linux/v6.18/net/core/net-procfs.c
+  https://docs.kernel.org/admin-guide/pm/cpufreq.html
+  https://docs.kernel.org/admin-guide/cputopology.html
+  https://www.freedesktop.org/software/systemd/man/latest/os-release.html
+
+Fixture validation in an isolated, patched, normally vendored source tree:
+  GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 go test -mod=vendor \
+    ./internal/collect ./cmd/rkmon-export -run 'Test(Safe|Export)' -count=1
+  GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+    go build -mod=vendor ./cmd/rkmon-export
+Go 1.27 is required by the unchanged upstream go.mod. These Go tests and
+builds were not run locally because no Go toolchain was present and tool
+installation was not authorized. The Buildroot vendor hash is pending.
+
+Upstream-Status: Inappropriate [HAOS-specific exporter and JSON contract]
+---
+ internal/collect/collector.go              |   15 +-
+ internal/collect/safe_export_linux.go      |  613 ++++++++++++++++++++++++++++
+ internal/collect/safe_devices_linux.go     |  236 +++++++++++
+ internal/collect/safe_export_linux_test.go |  565 ++++++++++++++++++++++++++
+ cmd/rkmon-export/main_linux.go             |  184 ++++++++
+ cmd/rkmon-export/main_linux_test.go        |  169 ++++++++
+ 6 files changed, 1775 insertions(+), 7 deletions(-)
+
+diff --git a/internal/collect/collector.go b/internal/collect/collector.go
+--- a/internal/collect/collector.go
++++ b/internal/collect/collector.go
+@@ -161,13 +161,14 @@
+ 
+ // --- host -------------------------------------------------------------------
+ 
+-var cachedHostname = func() string {
++// Lazy caches keep importing the parsers free of host filesystem reads.
++var cachedHostname = sync.OnceValue(func() string {
+ 	h, _ := os.Hostname()
+ 	return h
+-}()
++})
+ 
+ func (c *Collector) readHost(snap *Snapshot) {
+-	hostname := cachedHostname
++	hostname := cachedHostname()
+ 	kernel := unameRelease()
+ 
+ 	uptimeRaw, _ := c.readFileBuf("/proc/uptime")
+@@ -186,14 +187,14 @@
+ 	}
+ }
+ 
+-var cachedKernel = func() string {
++var cachedKernel = sync.OnceValue(func() string {
+ 	if s, err := readFile("/proc/sys/kernel/osrelease"); err == nil {
+ 		return strings.TrimSpace(s)
+ 	}
+ 	return ""
+-}()
+-
+-func unameRelease() string { return cachedKernel }
++})
++
++func unameRelease() string { return cachedKernel() }
+ 
+ // --- CPU --------------------------------------------------------------------
+ 
+diff --git a/internal/collect/safe_export_linux.go b/internal/collect/safe_export_linux.go
+new file mode 100644
+--- /dev/null
++++ b/internal/collect/safe_export_linux.go
+@@ -0,0 +1,613 @@
++//go:build linux
++
++package collect
++
++import (
++	"errors"
++	"io"
++	"math"
++	"os"
++	"path"
++	"sort"
++	"strconv"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++	"unicode"
++	"unicode/utf8"
++)
++
++const (
++	ExportVersion = 1
++	ExportInterval = 2 * time.Second
++	ExportMaxJSON = 1 << 20
++	exportFileLimit = 64 << 10
++	exportReadBudget = 4 << 20
++	exportEntryLimit = 256
++	exportMetricLimit = 4096
++	exportOpenLimit = 2048
++)
++
++// Metric deliberately distinguishes missing telemetry from measured zero.
++type Metric struct {
++	ID string `json:"id"`
++	Device string `json:"device"`
++	Value *float64 `json:"value"`
++	Unit string `json:"unit"`
++	Source string `json:"source"`
++	Status string `json:"status"`
++	Reason string `json:"reason"`
++}
++
++type ExportSnapshot struct {
++	Version int `json:"version"`
++	SampleTime int64 `json:"sample_time"`
++	Metrics []Metric `json:"metrics"`
++	Info map[string]any `json:"info"`
++}
++
++type exportBaseline struct {
++	values []uint64
++	identity string
++	at time.Time
++}
++
++// Reopening confined files avoids stale devices without invoking write-capable helpers.
++type SafeCollector struct {
++	mu sync.Mutex
++	root *os.Root
++	now func() time.Time
++	prev map[string]exportBaseline
++	next map[string]exportBaseline
++	last map[string]Metric
++	out map[string]Metric
++	budget int
++	opens int
++}
++
++func NewSafeCollector(root string) (*SafeCollector, error) {
++	r, err := os.OpenRoot(root)
++	if err != nil { return nil, err }
++	return &SafeCollector{root: r, now: time.Now, prev: map[string]exportBaseline{}, last: map[string]Metric{}}, nil
++}
++
++func (c *SafeCollector) Close() error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.root.Close()
++}
++
++var errExportLimit = errors.New("collection_limit")
++var errExportData = errors.New("invalid_data")
++var errExportField = errors.New("field_missing")
++var errExportTopology = errors.New("unknown_topology")
++
++func (c *SafeCollector) read(p string) (string, error) {
++	if c.opens >= exportOpenLimit || c.budget <= 0 { return "", errExportLimit }
++	c.opens++
++	f, err := c.root.OpenFile(strings.TrimPrefix(p, "/"), os.O_RDONLY | syscall.O_NONBLOCK, 0)
++	if err != nil { return "", err }
++	defer f.Close()
++	st, err := f.Stat()
++	if err != nil { return "", err }
++	if !st.Mode().IsRegular() { return "", errExportData }
++	limit := min(exportFileLimit, c.budget)
++	b, err := io.ReadAll(io.LimitReader(f, int64(limit + 1)))
++	c.budget -= len(b)
++	if err != nil { return "", err }
++	if len(b) > limit { return "", errExportLimit }
++	return string(b), nil
++}
++
++func safeName(s string) bool {
++	if len(s) == 0 || len(s) > 128 || s == "." || s == ".." { return false }
++	for _, r := range s {
++		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("._-:", r)) { return false }
++	}
++	return true
++}
++
++func (c *SafeCollector) names(p string) ([]string, error) {
++	if c.opens >= exportOpenLimit || c.budget <= 0 { return nil, errExportLimit }
++	c.opens++
++	f, err := c.root.OpenFile(strings.TrimPrefix(p, "/"), os.O_RDONLY | syscall.O_NONBLOCK, 0)
++	if err != nil { return nil, err }
++	defer f.Close()
++	st, err := f.Stat()
++	if err != nil { return nil, err }
++	if !st.IsDir() { return nil, errExportData }
++	entries, err := f.ReadDir(exportEntryLimit + 1)
++	if err != nil && !errors.Is(err, io.EOF) { return nil, err }
++	if len(entries) > exportEntryLimit { return nil, errExportLimit }
++	names := make([]string, 0, len(entries))
++	for _, e := range entries {
++		if safeName(e.Name()) { names = append(names, e.Name()) }
++	}
++	sort.Strings(names)
++	return names, nil
++}
++
++func exportError(err error) (string, string) {
++	if errors.Is(err, errExportField) { return "unavailable", "field_missing" }
++	if errors.Is(err, errExportTopology) { return "unavailable", "unknown_topology" }
++	if errors.Is(err, os.ErrNotExist) { return "unavailable", "source_missing" }
++	if errors.Is(err, os.ErrPermission) { return "error", "permission_denied" }
++	if errors.Is(err, errExportLimit) { return "error", "collection_limit" }
++	if errors.Is(err, errExportData) { return "error", "invalid_data" }
++	return "error", "read_failed"
++}
++
++func (c *SafeCollector) put(m Metric) {
++	if len(c.out) >= exportMetricLimit - 1 {
++		c.out["exporter.limit"] = Metric{ID: "exporter.limit", Device: "exporter", Unit: "", Source: "", Status: "error", Reason: "collection_limit"}
++		return
++	}
++	if m.Value != nil && (math.IsNaN(*m.Value) || math.IsInf(*m.Value, 0)) {
++		m.Value, m.Status, m.Reason = nil, "error", "invalid_data"
++	}
++	if _, exists := c.out[m.ID]; exists {
++		m.Value, m.Status, m.Reason = nil, "error", "duplicate_identity"
++	}
++	c.out[m.ID] = m
++}
++
++func (c *SafeCollector) problem(id, dev, unit, src string, err error) {
++	status, reason := exportError(err)
++	c.put(Metric{ID: id, Device: dev, Unit: unit, Source: src, Status: status, Reason: reason})
++}
++
++func (c *SafeCollector) value(id, dev, unit, src string, v float64) {
++	c.put(Metric{ID: id, Device: dev, Unit: unit, Source: src, Value: &v, Status: "ok", Reason: ""})
++}
++
++func parseUnsigned(s string) (uint64, error) {
++	v, err := strconv.ParseUint(strings.TrimSpace(s), 10, 64)
++	if err != nil { return 0, errExportData }
++	return v, nil
++}
++
++func numericFields(fields []string) bool {
++	for _, s := range fields { if _, err := parseUnsigned(s); err != nil { return false } }
++	return true
++}
++
++func (c *SafeCollector) scalar(id, dev, unit, p string, scale float64, maximum uint64) {
++	raw, err := c.read(p)
++	if err != nil { c.problem(id, dev, unit, p, err); return }
++	v, err := parseUnsigned(raw)
++	if err != nil || v > maximum { c.problem(id, dev, unit, p, errExportData); return }
++	c.value(id, dev, unit, p, float64(v)*scale)
++}
++
++// Monotonic deltas discard baselines after any reset, identity change or missing sample.
++func (c *SafeCollector) delta(key, identity string, values []uint64, now time.Time) ([]uint64, float64, string) {
++	c.next[key] = exportBaseline{values: values, identity: identity, at: now}
++	prev, ok := c.prev[key]
++	if !ok || prev.identity != identity || len(prev.values) != len(values) { return nil, 0, "baseline" }
++	seconds := now.Sub(prev.at).Seconds()
++	if seconds <= 0 { return nil, 0, "clock_reset" }
++	d := make([]uint64, len(values))
++	for i, v := range values {
++		if v < prev.values[i] { return nil, 0, "counter_reset" }
++		d[i] = v - prev.values[i]
++	}
++	return d, seconds, ""
++}
++
++func (c *SafeCollector) rates(key, identity, dev, src string, ids, units []string, values []uint64, scales []float64, now time.Time) {
++	d, dt, reason := c.delta(key, identity, values, now)
++	for i, id := range ids {
++		if reason != "" { c.put(Metric{ID: id, Device: dev, Unit: units[i], Source: src, Status: "warming", Reason: reason}); continue }
++		v := float64(d[i]) * scales[i] / dt
++		if units[i] == "%" { v = min(100, v) }
++		c.value(id, dev, units[i], src, v)
++	}
++}
++
++// Missing info is null, never an invented os-release default.
++type ExportInfoField struct {
++	Value any `json:"value"`
++	Unit string `json:"unit"`
++	Source string `json:"source"`
++	Status string `json:"status"`
++	Reason string `json:"reason"`
++}
++
++func exportInfo(value any, unit, src string, err error) ExportInfoField {
++	if err != nil {
++		status, reason := exportError(err)
++		return ExportInfoField{Unit: unit, Source: src, Status: status, Reason: reason}
++	}
++	return ExportInfoField{Value: value, Unit: unit, Source: src, Status: "ok", Reason: ""}
++}
++
++func validExportText(s string) bool {
++	if len(s) == 0 || len(s) > 1024 || !utf8.ValidString(s) { return false }
++	for _, r := range s { if unicode.IsControl(r) { return false } }
++	return true
++}
++
++func (c *SafeCollector) infoText(src string, valid func(string) bool) ExportInfoField {
++	raw, err := c.read(src)
++	s := strings.TrimSpace(raw)
++	if err == nil && (!validExportText(s) || !valid(s)) { err = errExportData }
++	return exportInfo(s, "", src, err)
++}
++
++func exportFloat(raw string) (float64, error) {
++	v, err := strconv.ParseFloat(raw, 64)
++	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 { return 0, errExportData }
++	return v, nil
++}
++
++func (c *SafeCollector) host(info map[string]any) {
++	info["hostname"] = c.infoText("/proc/sys/kernel/hostname", safeName)
++	info["kernel"] = c.infoText("/proc/sys/kernel/osrelease", func(s string) bool { return !strings.ContainsAny(s, " \t\r\n") })
++	const uptimeSrc = "/proc/uptime"
++	raw, err := c.read(uptimeSrc)
++	if err == nil {
++		fs := strings.Fields(raw)
++		if len(fs) != 2 { err = errExportData } else {
++			for _, f := range fs { if _, e := exportFloat(f); e != nil { err = e; break } }
++		}
++	}
++	info["uptime"] = exportInfo(ParseUptimeSeconds(raw), "s", uptimeSrc, err)
++	const loadSrc = "/proc/loadavg"
++	raw, err = c.read(loadSrc)
++	if err == nil {
++		fs := strings.Fields(raw)
++		if len(fs) != 5 { err = errExportData } else {
++			for _, f := range fs[:3] { if _, e := exportFloat(f); e != nil { err = e; break } }
++			counts := strings.Split(fs[3], "/")
++			if len(counts) != 2 { err = errExportData } else {
++				for _, f := range counts { if v, e := strconv.Atoi(f); e != nil || v < 0 { err = errExportData } }
++			}
++			if _, e := parseUnsigned(fs[4]); e != nil { err = e }
++		}
++	}
++	avg, running, total := ParseLoadavg(raw)
++	info["loadavg"] = exportInfo(avg, "", loadSrc, err)
++	info["processes_running"] = exportInfo(running, "tasks", loadSrc, err)
++	info["processes_total"] = exportInfo(total, "tasks", loadSrc, err)
++	c.osInfo(info)
++}
++
++// Decode os-release quoting as data without expansion or control bytes.
++func exportOSValue(raw string) (string, error) {
++	s := strings.TrimSpace(raw)
++	if len(s) == 0 { return "", errExportField }
++	quote := byte(0)
++	if s[0] == '\'' || s[0] == '"' {
++		quote = s[0]
++		if len(s) < 2 || s[len(s)-1] != quote { return "", errExportData }
++		s = s[1:len(s)-1]
++	}
++	var out strings.Builder
++	for i := 0; i < len(s); i++ {
++		ch := s[i]
++		if ch == '\\' && quote != '\'' {
++			i++
++			if i == len(s) { return "", errExportData }
++			if quote == '"' && !strings.ContainsRune("$`\"\\", rune(s[i])) { out.WriteByte('\\') }
++			out.WriteByte(s[i])
++			continue
++		}
++		if quote == 0 && !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || strings.ContainsRune("._-+~^", rune(ch))) { return "", errExportData }
++		if quote != 0 && ch == quote || quote == '"' && (ch == '$' || ch == '`') { return "", errExportData }
++		out.WriteByte(ch)
++	}
++	v := out.String()
++	if v == "" { return "", errExportField }
++	if !validExportText(v) { return "", errExportData }
++	return v, nil
++}
++
++func (c *SafeCollector) osInfo(info map[string]any) {
++	src := "/etc/os-release"
++	raw, readErr := c.read(src)
++	if errors.Is(readErr, os.ErrNotExist) { src = "/usr/lib/os-release"; raw, readErr = c.read(src) }
++	fields := map[string]ExportInfoField{}
++	for _, key := range []string{"ID", "NAME", "PRETTY_NAME", "VERSION", "VERSION_ID", "BUILD_ID", "VARIANT", "VARIANT_ID"} {
++		err := readErr
++		if err == nil { err = errExportField }
++		fields[strings.ToLower(key)] = exportInfo(nil, "", src, err)
++	}
++	if readErr == nil {
++		for _, line := range strings.Split(raw, "\n") {
++			key, value, ok := strings.Cut(strings.TrimSpace(line), "=")
++			if !ok { continue }
++			name := strings.ToLower(key)
++			if _, known := fields[name]; !known || key != strings.ToUpper(key) { continue }
++			v, err := exportOSValue(value)
++			// os-release(5) specifies last assignment wins, never merge files.
++			fields[name] = exportInfo(v, "", src, err)
++		}
++	}
++	info["os"] = exportInfo(fields, "", src, readErr)
++}
++
++func exportIndexedName(name, prefix string) bool {
++	if !strings.HasPrefix(name, prefix) { return false }
++	n := strings.TrimPrefix(name, prefix)
++	if n == "" { return false }
++	for _, ch := range n { if ch < '0' || ch > '9' { return false } }
++	_, err := strconv.ParseUint(n, 10, 32)
++	return err == nil
++}
++
++// Expanding CPU ranges would make validation unbounded for huge indices.
++func exportCPUList(s string) bool {
++	for _, part := range strings.Split(s, ",") {
++		ends := strings.Split(part, "-")
++		if len(ends) > 2 { return false }
++		var low uint64
++		for i, end := range ends {
++			if !exportIndexedName("cpu"+end, "cpu") { return false }
++			n, _ := strconv.ParseUint(end, 10, 32)
++			if i == 0 { low = n } else if n < low { return false }
++		}
++	}
++	return true
++}
++
++func (c *SafeCollector) cpuInfo(info map[string]any) {
++	const dir = "/sys/devices/system/cpu"
++	policies := map[string]map[string]ExportInfoField{}
++	names, err := c.names(dir+"/cpufreq")
++	for _, name := range names {
++		if !exportIndexedName(name, "policy") { continue }
++		p := dir+"/cpufreq/"+name
++		fields := map[string]ExportInfoField{}
++		for _, key := range []string{"scaling_driver", "scaling_governor", "scaling_available_governors", "related_cpus", "affected_cpus"} {
++			valid := safeName
++			if key == "scaling_available_governors" { valid = func(s string) bool { for _, f := range strings.Fields(s) { if !safeName(f) { return false } }; return true } }
++			if key == "related_cpus" || key == "affected_cpus" { valid = func(s string) bool { return numericFields(strings.Fields(s)) } }
++			fields[key] = c.infoText(p+"/"+key, valid)
++		}
++		policies[name] = fields
++		for _, key := range []string{"scaling_cur_freq", "scaling_min_freq", "scaling_max_freq", "cpuinfo_min_freq", "cpuinfo_max_freq"} {
++			// scaling_cur_freq is a reported/requested P-state, not an independent hardware measurement.
++			c.scalar("cpu.policy."+name+"."+key, name, "Hz", p+"/"+key, 1000, math.MaxUint64/1000)
++		}
++	}
++	info["cpu_policies"] = exportInfo(policies, "", dir+"/cpufreq", err)
++	topology := map[string]map[string]ExportInfoField{}
++	names, err = c.names(dir)
++	for _, name := range names {
++		if !exportIndexedName(name, "cpu") { continue }
++		p := dir+"/"+name+"/topology"
++		fields := map[string]ExportInfoField{}
++		for _, key := range []string{"core_id", "physical_package_id", "cluster_id"} {
++			raw, e := c.read(p+"/"+key)
++			var v int64
++			if e == nil {
++				v, e = strconv.ParseInt(strings.TrimSpace(raw), 10, 32)
++				if e != nil || v < -1 { e = errExportData } else if v == -1 { e = errExportTopology }
++			}
++			fields[key] = exportInfo(v, "", p+"/"+key, e)
++		}
++		for _, key := range []string{"thread_siblings_list", "core_siblings_list", "cluster_cpus_list"} { fields[key] = c.infoText(p+"/"+key, exportCPUList) }
++		topology[name] = fields
++	}
++	info["cpu_topology"] = exportInfo(topology, "", dir, err)
++}
++
++func cpuValues(t CPUTimes) []uint64 {
++	return []uint64{t.User, t.Nice, t.System, t.Idle, t.IOWait, t.IRQ, t.SoftIRQ, t.Steal}
++}
++
++func (c *SafeCollector) cpu(now time.Time) {
++	const src = "/proc/stat"
++	raw, err := c.read(src)
++	if err != nil { c.problem("cpu.total", "cpu", "%", src, err); return }
++	found := false
++	for _, line := range strings.Split(raw, "\n") {
++		fs := strings.Fields(line)
++		if len(fs) == 0 || !strings.HasPrefix(fs[0], "cpu") { continue }
++		name := fs[0]
++		if name != "cpu" { if _, err := strconv.ParseUint(strings.TrimPrefix(name, "cpu"), 10, 32); err != nil { continue } }
++		id := "cpu." + strings.TrimPrefix(name, "cpu")
++		if name == "cpu" { id, found = "cpu.total", true }
++		if len(fs) < 5 || !numericFields(fs[1:]) { c.problem(id, name, "%", src, errExportData); continue }
++		_, t, ok := ParseCPULine(line)
++		if !ok { c.problem(id, name, "%", src, errExportData); continue }
++		vals := cpuValues(t)
++		var total uint64
++		valid := true
++		for _, v := range vals { if v > math.MaxUint64 - total { valid = false; break }; total += v }
++		if !valid { c.problem(id, name, "%", src, errExportData); continue }
++		d, _, reason := c.delta(name, name, vals, now)
++		if reason == "" {
++			var sum, active float64
++			for i, v := range d {
++				sum += float64(v)
++				if i != 3 && i != 4 { active += float64(v) }
++			}
++			if sum == 0 { reason = "no_counter_progress" } else { c.value(id, name, "%", src, min(100, 100*active/sum)) }
++		}
++		if reason != "" { c.put(Metric{ID: id, Device: name, Unit: "%", Source: src, Status: "warming", Reason: reason}) }
++		if name != "cpu" { c.scalar(id+".frequency", name, "Hz", "/sys/devices/system/cpu/"+name+"/cpufreq/scaling_cur_freq", 1000, math.MaxUint64/1000) }
++	}
++	if !found { c.problem("cpu.total", "cpu", "%", src, errExportData) }
++}
++
++func (c *SafeCollector) memory() {
++	const src = "/proc/meminfo"
++	raw, readErr := c.read(src)
++	// Upstream memory parsers silently skip missing or malformed keys.
++	keys := []string{"MemTotal", "MemAvailable", "Buffers", "Cached", "SwapTotal", "SwapFree", "CmaTotal", "CmaFree"}
++	errs := map[string]error{}
++	seen := map[string]bool{}
++	values := map[string]uint64{}
++	for _, key := range keys {
++		errs[key] = errExportField
++		if readErr != nil { errs[key] = readErr }
++	}
++	if readErr == nil {
++		for _, line := range strings.Split(raw, "\n") {
++			fs := strings.Fields(line)
++			if len(fs) == 0 { continue }
++			key := strings.TrimSuffix(fs[0], ":")
++			if _, exists := errs[key]; !exists { continue }
++			v, err := uint64(0), errExportData
++			if len(fs) == 3 { v, err = parseUnsigned(fs[1]) }
++			if seen[key] || len(fs) != 3 || !strings.HasSuffix(fs[0], ":") || fs[2] != "kB" || err != nil || v > math.MaxUint64/1024 {
++				errs[key] = errExportData
++			} else { errs[key], values[key] = nil, v }
++			seen[key] = true
++		}
++		// MemAvailable is required; estimating it would change the upstream contract.
++		for _, key := range keys[:2] { if !seen[key] { errs[key] = errExportData } }
++	}
++	// Upstream parsers can misread indented fields as measured zero.
++	var canonical strings.Builder
++	for _, key := range keys { if errs[key] == nil { canonical.WriteString(key+": "+strconv.FormatUint(values[key], 10)+" kB\n") } }
++	m, cm := ParseMeminfo(canonical.String()), ParseCMA(canonical.String())
++	if errs["MemTotal"] == nil && m.TotalKiB == 0 { errs["MemTotal"] = errExportData }
++	for _, row := range []struct { key, id, dev string; value uint64 }{
++		{"MemTotal", "memory.total", "memory", m.TotalKiB},
++		{"MemAvailable", "memory.available", "memory", m.AvailableKiB},
++		{"Buffers", "memory.buffers", "memory", m.BuffersKiB},
++		{"Cached", "memory.cached", "memory", m.CachedKiB},
++		{"SwapTotal", "memory.swap.total", "memory", m.SwapTotalKiB},
++		{"SwapFree", "memory.swap.free", "memory", m.SwapFreeKiB},
++		{"CmaTotal", "memory.cma.total", "cma", cm.TotalKiB},
++		{"CmaFree", "memory.cma.free", "cma", cm.FreeKiB},
++	} {
++		if err := errs[row.key]; err != nil { c.problem(row.id, row.dev, "B", src, err) } else { c.value(row.id, row.dev, "B", src, float64(row.value)*1024) }
++	}
++	used := func(id, dev, totalKey, freeKey string, total, free uint64, percent bool) {
++		err := errs[totalKey]
++		if err == nil { err = errs[freeKey] }
++		if err == nil && free > total { err = errExportData }
++		unit := "B"
++		if percent { unit = "%" }
++		if err != nil { c.problem(id, dev, unit, src, err); return }
++		v := float64(total-free)*1024
++		if percent { v = 100*float64(total-free)/float64(total) }
++		c.value(id, dev, unit, src, v)
++	}
++	used("memory.used", "memory", "MemTotal", "MemAvailable", m.TotalKiB, m.AvailableKiB, false)
++	used("memory.used_percent", "memory", "MemTotal", "MemAvailable", m.TotalKiB, m.AvailableKiB, true)
++	used("memory.swap.used", "memory", "SwapTotal", "SwapFree", m.SwapTotalKiB, m.SwapFreeKiB, false)
++	used("memory.cma.allocated", "cma", "CmaTotal", "CmaFree", cm.TotalKiB, cm.FreeKiB, false)
++}
++
++func (c *SafeCollector) disks(now time.Time) {
++	const src = "/proc/diskstats"
++	raw, err := c.read(src)
++	if err != nil { c.problem("disk", "disk", "B/s", src, err); return }
++	for _, line := range strings.Split(raw, "\n") {
++		fs := strings.Fields(line)
++		if len(fs) == 0 { continue }
++		if len(fs) < 14 || !safeName(fs[2]) || !numericFields(fs[:2]) || !numericFields(fs[3:]) {
++			c.problem("disk", "disk", "B/s", src, errExportData); continue
++		}
++		rows := ParseDiskstats(line)
++		if len(rows) != 1 { continue }
++		d := rows[0]
++		base := "disk." + d.Name
++		// IOPS count completed I/Os, not the sector counts used for throughput.
++		reads, _ := parseUnsigned(fs[3])
++		writes, _ := parseUnsigned(fs[7])
++		c.rates(base, fs[0]+":"+fs[1], d.Name, src, []string{base+".read", base+".write", base+".utilization", base+".read_iops", base+".write_iops"}, []string{"B/s", "B/s", "%", "IO/s", "IO/s"}, []uint64{d.ReadSectors, d.WriteSectors, d.IOTimeMillis, reads, writes}, []float64{512, 512, 0.1, 1, 1}, now)
++	}
++}
++
++func (c *SafeCollector) network(now time.Time) {
++	const src = "/proc/net/dev"
++	raw, err := c.read(src)
++	if err != nil { c.problem("network", "network", "B/s", src, err); return }
++	lines := strings.Split(raw, "\n")
++	if len(lines) < 3 { c.problem("network", "network", "B/s", src, errExportData); return }
++	for _, line := range lines[2:] {
++		if strings.TrimSpace(line) == "" { continue }
++		colon := strings.IndexByte(line, ':')
++		if colon < 0 { c.problem("network", "network", "B/s", src, errExportData); continue }
++		name := strings.TrimSpace(line[:colon])
++		fs := strings.Fields(line[colon+1:])
++		if !safeName(name) || len(fs) != 16 || !numericFields(fs) { c.problem("network", "network", "B/s", src, errExportData); continue }
++		rows := ParseNetDev("\n\n"+line)
++		if len(rows) != 1 { continue }
++		n := rows[0]
++		base := "network." + name
++		// Proc RX drops include rx_missed_errors; no separate hardware count is available.
++		values := []uint64{n.RxBytes, n.TxBytes}
++		for _, row := range []struct { index int; suffix, unit string }{
++			{0, "rx_bytes", "B"}, {8, "tx_bytes", "B"},
++			{1, "rx_packets", "packets"}, {9, "tx_packets", "packets"},
++			{2, "rx_errors", "packets"}, {10, "tx_errors", "packets"},
++			{3, "rx_dropped", "packets"}, {11, "tx_dropped", "packets"},
++		} {
++			v, _ := parseUnsigned(fs[row.index])
++			c.value(base+"."+row.suffix, name, row.unit, src, float64(v))
++			if row.index != 0 && row.index != 8 { values = append(values, v) }
++		}
++		identity := name
++		indexSrc := "/sys/class/net/"+name+"/ifindex"
++		indexRaw, indexErr := c.read(indexSrc)
++		if indexErr == nil {
++			v, e := parseUnsigned(indexRaw)
++			if e != nil || v == 0 || v > math.MaxInt32 { indexErr = errExportData } else { identity += ":" + strconv.FormatUint(v, 10) }
++		}
++		// Proc-only fixtures lack sysfs; other ifindex failures must invalidate rates.
++		if indexErr != nil && !errors.Is(indexErr, os.ErrNotExist) {
++			c.problem(base+".rx", name, "B/s", indexSrc, indexErr)
++			c.problem(base+".tx", name, "B/s", indexSrc, indexErr)
++			continue
++		}
++		c.rates(base, identity, name, src, []string{base+".rx", base+".tx"}, []string{"B/s", "B/s"}, values, []float64{1, 1}, now)
++	}
++}
++
++func (c *SafeCollector) Sample() ExportSnapshot {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	now := c.now()
++	c.budget, c.opens = exportReadBudget, 0
++	c.out, c.next = map[string]Metric{}, map[string]exportBaseline{}
++	info := map[string]any{"exporter": "rkmon-export", "rkmon_version": "v0.4.0", "rkmon_commit": "c131d5526dc2f55218656bc6bad8715be3e4bb62", "interval_seconds": 2}
++	c.host(info)
++	c.cpu(now)
++	c.cpuInfo(info)
++	c.memory()
++	c.disks(now)
++	c.network(now)
++	c.thermal(info)
++	c.devfreq(info)
++	c.drm(info)
++	c.npu()
++	c.mpp(now)
++	c.rga()
++	c.fans(info)
++	for id, m := range c.last {
++		if _, ok := c.out[id]; !ok && m.Reason != "device_disappeared" {
++			m.Value, m.Status, m.Reason = nil, "unavailable", "device_disappeared"
++			c.put(m)
++		}
++	}
++	c.prev, c.last = c.next, c.out
++	metrics := make([]Metric, 0, len(c.out))
++	for _, m := range c.out { metrics = append(metrics, m) }
++	sort.Slice(metrics, func(i, j int) bool { return metrics[i].ID < metrics[j].ID })
++	return ExportSnapshot{Version: ExportVersion, SampleTime: now.Unix(), Metrics: metrics, Info: info}
++}
++
++func (c *SafeCollector) discover(group, p string) []string {
++	names, err := c.names(p)
++	if err != nil { c.problem("discovery."+group, group, "", p, err) }
++	return names
++}
++
++func (c *SafeCollector) driver(p string) string {
++	if c.opens >= exportOpenLimit || c.budget <= 0 { return "" }
++	c.opens++
++	s, err := c.root.Readlink(strings.TrimPrefix(p, "/"))
++	if err != nil { return "" }
++	c.budget -= len(s)
++	if c.budget < 0 { return "" }
++	name := path.Base(s)
++	if !safeName(name) { return "" }
++	return name
++}
+diff --git a/internal/collect/safe_devices_linux.go b/internal/collect/safe_devices_linux.go
+new file mode 100644
+--- /dev/null
++++ b/internal/collect/safe_devices_linux.go
+@@ -0,0 +1,236 @@
++//go:build linux
++
++package collect
++
++import (
++	"math"
++	"os"
++	"strconv"
++	"strings"
++	"time"
++)
++
++func (c *SafeCollector) thermal(info map[string]any) {
++	const dir = "/sys/class/thermal"
++	types := map[string]string{}
++	found := false
++	for _, name := range c.discover("thermal", dir) {
++		if !strings.HasPrefix(name, "thermal_zone") { continue }
++		found = true
++		p := dir+"/"+name+"/temp"
++		raw, err := c.read(p)
++		if err != nil { c.problem("thermal."+name, name, "°C", p, err); continue }
++		v, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
++		if err != nil || v < -273150 || v > 1000000 { c.problem("thermal."+name, name, "°C", p, errExportData); continue }
++		c.value("thermal."+name, name, "°C", p, float64(v)/1000)
++		if typ, err := c.read(dir+"/"+name+"/type"); err == nil { types[name] = strings.TrimSpace(typ)[:min(len(strings.TrimSpace(typ)), 128)] }
++	}
++	if !found { c.problem("thermal", "thermal", "°C", dir, errSourceMissing) }
++	info["thermal_types"] = types
++}
++
++var errSourceMissing = os.ErrNotExist
++
++func devfreqKind(identity, driver string) string {
++	s := strings.ToLower(identity + " " + driver)
++	switch {
++	case strings.Contains(s, "gpu"), strings.Contains(s, "mali"), strings.Contains(s, "panthor"): return "gpu"
++	case strings.Contains(s, "npu"): return "npu"
++	case strings.Contains(s, "dmc"), strings.Contains(s, "ddr"): return "ddr"
++	default: return "devfreq"
++	}
++}
++
++func validDevfreqLoad(raw string) bool {
++	raw = strings.TrimSpace(raw)
++	parts := strings.Split(raw, "@")
++	if len(parts) > 2 { return false }
++	if len(parts) == 1 {
++		v, err := parseUnsigned(raw)
++		return err == nil && v <= 100
++	}
++	pct, err := strconv.ParseUint(strings.TrimRight(parts[0], "% "), 10, 64)
++	if err != nil || pct > 100 { return false }
++	if len(parts) == 2 { _, err = strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(parts[1]), "Hz"), 10, 64) }
++	return err == nil
++}
++
++func (c *SafeCollector) devfreq(info map[string]any) {
++	const dir = "/sys/class/devfreq"
++	kinds := map[string]bool{}
++	devices := map[string]string{}
++	for _, name := range c.discover("devfreq", dir) {
++		p := dir+"/"+name
++		driver := c.driver(p+"/device/driver")
++		kind := devfreqKind(name, driver)
++		kinds[kind] = true
++		devices[name] = driver
++		base := kind+"."+name
++		c.scalar(base+".frequency", name, "Hz", p+"/cur_freq", 1, math.MaxUint64)
++		raw, err := c.read(p+"/load")
++		if err != nil { c.problem(base+".load", name, "%", p+"/load", err); continue }
++		if !validDevfreqLoad(raw) { c.problem(base+".load", name, "%", p+"/load", errExportData); continue }
++		pct, _ := ParseDevfreqLoad(raw)
++		// Sustained 100% NPU/GPU load is not evidence of stale telemetry.
++		c.value(base+".load", name, "%", p+"/load", float64(pct))
++	}
++	if !kinds["gpu"] { c.problem("gpu.load", "gpu", "%", dir, errSourceMissing) }
++	info["devfreq_drivers"] = devices
++}
++
++func (c *SafeCollector) drm(info map[string]any) {
++	const dir = "/sys/class/drm"
++	devices := map[string]string{}
++	for _, name := range c.discover("drm", dir) {
++		prefix := "card"
++		if strings.HasPrefix(name, "renderD") { prefix = "renderD" }
++		if !strings.HasPrefix(name, prefix) { continue }
++		if _, err := strconv.ParseUint(strings.TrimPrefix(name, prefix), 10, 32); err != nil { continue }
++		devices[name] = c.driver(dir+"/"+name+"/device/driver")
++	}
++	info["drm_drivers"] = devices
++}
++
++// CoreID preserves sparse/reordered NPU identities without changing the TUI model.
++type NamedNPULoad struct { CoreID string; LoadPct int }
++func ParseNamedRKNPULoad(raw string) []NamedNPULoad {
++	var result []NamedNPULoad
++	for _, m := range npuCoreRE.FindAllStringSubmatch(raw, -1) {
++		id, err := strconv.ParseUint(m[1], 10, 32)
++		v, verr := strconv.ParseUint(m[2], 10, 8)
++		if err != nil || verr != nil || v > 100 { continue }
++		result = append(result, NamedNPULoad{CoreID: strconv.FormatUint(id, 10), LoadPct: int(v)})
++	}
++	return result
++}
++
++func (c *SafeCollector) npu() {
++	const src = "/sys/kernel/debug/rknpu/load"
++	raw, err := c.read(src)
++	if err != nil { c.problem("npu.load", "npu", "%", src, err); return }
++	rows := ParseNamedRKNPULoad(raw)
++	if len(rows) == 0 { c.problem("npu.load", "npu", "%", src, errExportData); return }
++	for _, row := range rows { c.value("npu.core"+row.CoreID, "core"+row.CoreID, "%", src, float64(row.LoadPct)) }
++}
++
++func (c *SafeCollector) mpp(now time.Time) {
++	const dir = "/proc/mpp_service"
++	const interval = dir+"/load_interval"
++	const load = dir+"/load"
++	raw, err := c.read(interval)
++	var iv uint64
++	if err == nil { iv, err = parseUnsigned(raw) }
++	if err != nil {
++		c.problem("mpp.load", "mpp", "%", interval, err)
++	} else if iv == 0 {
++		// Enabling MPP sampling would write hardware state; disabled load may be stale.
++		c.put(Metric{ID: "mpp.load", Device: "mpp", Unit: "%", Source: interval, Status: "disabled", Reason: "load_interval_zero"})
++	} else {
++		raw, err := c.read(load)
++		if err != nil { c.problem("mpp.load", "mpp", "%", load, err) } else {
++			rows := ParseMPPLoad(raw)
++			// Upstream ignores ParseFloat errors, so malformed captures could become measured zero.
++			for _, match := range mppLoadRE.FindAllStringSubmatch(raw, -1) {
++				_, loadErr := strconv.ParseFloat(match[3], 64)
++				_, utilErr := strconv.ParseFloat(match[4], 64)
++				if loadErr != nil || utilErr != nil { rows = nil; break }
++			}
++			if len(rows) == 0 { c.problem("mpp.load", "mpp", "%", load, errExportData) }
++			for _, row := range rows {
++				if !safeName(row.DTNode) || !safeName(row.Device) { c.problem("mpp.load", "mpp", "%", load, errExportData); continue }
++				dev := row.DTNode+"."+row.Device
++				base := "mpp."+dev
++				if row.LoadPct < 0 || row.LoadPct > 100 || row.UtilPct < 0 || row.UtilPct > 100 || math.IsNaN(row.LoadPct) || math.IsNaN(row.UtilPct) || math.IsInf(row.LoadPct, 0) || math.IsInf(row.UtilPct, 0) {
++					c.problem(base+".load", dev, "%", load, errExportData)
++					c.problem(base+".utilization", dev, "%", load, errExportData)
++					continue
++				}
++				c.value(base+".load", dev, "%", load, row.LoadPct)
++				c.value(base+".utilization", dev, "%", load, row.UtilPct)
++			}
++		}
++	}
++	for _, name := range c.discover("mpp", dir) {
++		if !(strings.Contains(name, "rkv") || strings.HasPrefix(name, "av1") || strings.HasPrefix(name, "jpeg") || strings.HasPrefix(name, "jpege") || strings.HasPrefix(name, "vepu") || strings.HasPrefix(name, "iep")) { continue }
++		src := dir+"/"+name+"/task_count"
++		raw, err := c.read(src)
++		id := "mpp."+name+".tasks"
++		if err != nil { c.problem(id, name, "tasks/s", src, err); continue }
++		v, err := parseUnsigned(raw)
++		if err != nil { c.problem(id, name, "tasks/s", src, err); continue }
++		c.rates(id, name, name, src, []string{id}, []string{"tasks/s"}, []uint64{v}, []float64{1}, now)
++	}
++}
++
++type SchedulerLoad struct { SchedulerID string; Name string; LoadPct int }
++
++// Scheduler indices disambiguate repeated engine names; session load is not aggregate telemetry.
++func ParseSchedulerLoad(raw string) []SchedulerLoad {
++	var rows []SchedulerLoad
++	headers := rgaSchedulerRE.FindAllStringSubmatchIndex(raw, -1)
++	for i, h := range headers {
++		start := strings.LastIndexByte(raw[:h[0]], '\n') + 1
++		if strings.TrimSpace(raw[start:h[0]]) != "" { continue }
++		end := len(raw)
++		if i+1 < len(headers) { end = headers[i+1][0] }
++		id, err := strconv.ParseUint(raw[h[2]:h[3]], 10, 32)
++		name := raw[h[4]:h[5]]
++		if err != nil || !safeName(name) { continue }
++		for _, line := range strings.Split(raw[h[1]:end], "\n") {
++			line = strings.TrimSpace(line)
++			equals := strings.IndexByte(line, '=')
++			if equals < 0 || strings.TrimSpace(line[:equals]) != "load" { continue }
++			match := rgaLoadRE.FindStringSubmatch(line)
++			if match == nil { continue }
++			v, err := strconv.ParseUint(match[1], 10, 8)
++			if err != nil || v > 100 { continue }
++			parsed := ParseRGALoad("scheduler["+strconv.FormatUint(id, 10)+"]: "+name+"\n"+match[0])
++			if len(parsed) == 1 { rows = append(rows, SchedulerLoad{SchedulerID: strconv.FormatUint(id, 10), Name: name, LoadPct: parsed[0].LoadPct}) }
++			break
++		}
++	}
++	return rows
++}
++
++func (c *SafeCollector) rga() {
++	const src = "/sys/kernel/debug/rkrga/load"
++	raw, err := c.read(src)
++	if err != nil { c.problem("rga.load", "rga", "%", src, err); return }
++	rows := ParseSchedulerLoad(raw)
++	if len(rows) == 0 { c.problem("rga.load", "rga", "%", src, errExportData); return }
++	for _, row := range rows { c.value("rga.scheduler"+row.SchedulerID+".load", row.Name+"["+row.SchedulerID+"]", "%", src, float64(row.LoadPct)) }
++}
++
++func channelName(name, prefix, suffix string) bool {
++	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) { return false }
++	n := strings.TrimSuffix(strings.TrimPrefix(name, prefix), suffix)
++	v, err := strconv.ParseUint(n, 10, 32)
++	return err == nil && v > 0
++}
++
++func (c *SafeCollector) fans(info map[string]any) {
++	const dir = "/sys/class/hwmon"
++	types := map[string]string{}
++	found := false
++	for _, name := range c.discover("hwmon", dir) {
++		p := dir+"/"+name
++		names, err := c.names(p)
++		if err != nil { c.problem("fan."+name, name, "", p, err); continue }
++		if typ, err := c.read(p+"/name"); err == nil { typ = strings.TrimSpace(typ); types[name] = typ[:min(len(typ), 128)] }
++		fan, rpm := false, false
++		for _, channel := range names {
++			base := "fan."+name+"."
++			if channelName(channel, "pwm", "") {
++				fan, found = true, true
++				c.scalar(base+channel, name, "%", p+"/"+channel, 100.0/255.0, 255)
++			}
++			if channelName(channel, "fan", "_input") {
++				fan, rpm, found = true, true, true
++				c.scalar(base+strings.TrimSuffix(channel, "_input")+".rpm", name, "rpm", p+"/"+channel, 1, math.MaxUint64)
++			}
++		}
++		if fan && !rpm { c.problem("fan."+name+".rpm", name, "rpm", p, errSourceMissing) }
++	}
++	if !found { c.problem("fan.rpm", "fan", "rpm", dir, errSourceMissing) }
++	info["hwmon_names"] = types
++}
+diff --git a/internal/collect/safe_export_linux_test.go b/internal/collect/safe_export_linux_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/collect/safe_export_linux_test.go
+@@ -0,0 +1,565 @@
++//go:build linux
++
++package collect
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"math"
++	"os"
++	"path/filepath"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++)
++
++func safeFixture(t *testing.T) (*SafeCollector, string, *time.Time) {
++	t.Helper()
++	root := t.TempDir()
++	c, err := NewSafeCollector(root)
++	if err != nil { t.Fatal(err) }
++	t.Cleanup(func() { c.Close() })
++	now := time.Now()
++	c.now = func() time.Time { return now }
++	return c, root, &now
++}
++
++func safeWrite(t *testing.T, root, p, raw string) {
++	t.Helper()
++	p = filepath.Join(root, strings.TrimPrefix(p, "/"))
++	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil { t.Fatal(err) }
++	if err := os.WriteFile(p, []byte(raw), 0o600); err != nil { t.Fatal(err) }
++}
++
++func safeMetric(t *testing.T, s ExportSnapshot, id string) Metric {
++	t.Helper()
++	for _, m := range s.Metrics { if m.ID == id { return m } }
++	t.Fatalf("missing metric %s: %#v", id, s.Metrics)
++	return Metric{}
++}
++
++func safeValue(t *testing.T, m Metric, want float64) {
++	t.Helper()
++	if m.Status != "ok" || m.Value == nil || math.Abs(*m.Value-want) > 0.000001 { t.Fatalf("metric %#v, want %v", m, want) }
++}
++
++func safeNull(t *testing.T, m Metric, status, reason string) {
++	t.Helper()
++	if m.Value != nil || m.Status != status || reason != "" && m.Reason != reason { t.Fatalf("metric %#v, want %s/%s/null", m, status, reason) }
++}
++
++func safeBase(t *testing.T, root string) {
++	safeWrite(t, root, "/proc/stat", "cpu 10 0 10 80 0 0 0 0 0 0\ncpu0 10 0 10 80 0 0 0 0 0 0\n")
++	safeWrite(t, root, "/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 400 kB\n")
++}
++
++func TestSafeCPUAndMemory(t *testing.T) {
++	c, root, now := safeFixture(t)
++	safeBase(t, root)
++	safeWrite(t, root, "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "1800000\n")
++	first := c.Sample()
++	safeNull(t, safeMetric(t, first, "cpu.total"), "warming", "baseline")
++	safeValue(t, safeMetric(t, first, "memory.used_percent"), 60)
++	safeValue(t, safeMetric(t, first, "cpu.0.frequency"), 1800000000)
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/stat", "cpu 30 0 10 160 0 0 0 0\ncpu0 30 0 10 160 0 0 0 0\ncpu12 1 0 1 8\n")
++	second := c.Sample()
++	safeValue(t, safeMetric(t, second, "cpu.total"), 20)
++	safeNull(t, safeMetric(t, second, "cpu.12"), "warming", "baseline")
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/stat", "cpu 40 0 10 250 0 0 0 0\n")
++	safeNull(t, safeMetric(t, c.Sample(), "cpu.12"), "unavailable", "device_disappeared")
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/stat", "cpu 50 0 10 340 0 0 0 0\ncpu12 10 0 10 80\n")
++	safeNull(t, safeMetric(t, c.Sample(), "cpu.12"), "warming", "baseline")
++}
++
++func TestSafeCPUResetAndBadData(t *testing.T) {
++	for _, raw := range []string{"cpu bad 0 0 100\n", "cpu 18446744073709551615 1 0 0\n"} {
++		t.Run(raw, func(t *testing.T) {
++			c, root, _ := safeFixture(t)
++			safeWrite(t, root, "/proc/stat", raw)
++			safeNull(t, safeMetric(t, c.Sample(), "cpu.total"), "error", "invalid_data")
++		})
++	}
++	c, root, now := safeFixture(t)
++	safeBase(t, root)
++	c.Sample()
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/stat", "cpu 5 0 30 200\n")
++	safeNull(t, safeMetric(t, c.Sample(), "cpu.total"), "warming", "counter_reset")
++	*now = now.Add(2*time.Second)
++	safeNull(t, safeMetric(t, c.Sample(), "cpu.total"), "warming", "no_counter_progress")
++}
++
++func TestSafeMemoryRequiresAvailable(t *testing.T) {
++	for _, raw := range []string{"MemTotal: 1000 kB\n", "MemTotal: 0 kB\nMemAvailable: 0 kB\n", "MemTotal: 1000 kB\nMemAvailable: 1100 kB\n", "MemTotal: 1000 kB\nMemAvailable: NaN kB\n"} {
++		c, root, _ := safeFixture(t)
++		safeWrite(t, root, "/proc/meminfo", raw)
++		safeNull(t, safeMetric(t, c.Sample(), "memory.used_percent"), "error", "invalid_data")
++	}
++}
++
++func safeNet(rx, tx uint64) string { return fmt.Sprintf("Inter-| Receive | Transmit\n face | bytes | bytes\n lan7: %d 0 0 0 0 0 0 0 %d 0 0 0 0 0 0 0\n", rx, tx) }
++func safeDisk(read, write, ms uint64) string { return fmt.Sprintf("179 2 mmcblk9p2 0 0 %d 0 0 0 %d 0 0 %d 0\n", read, write, ms) }
++
++func TestSafeRatesPartitionsAndIdentity(t *testing.T) {
++	c, root, now := safeFixture(t)
++	safeWrite(t, root, "/proc/net/dev", safeNet(100, 200))
++	safeWrite(t, root, "/sys/class/net/lan7/ifindex", "7\n")
++	safeWrite(t, root, "/proc/diskstats", safeDisk(10, 20, 100))
++	first := c.Sample()
++	safeNull(t, safeMetric(t, first, "network.lan7.rx"), "warming", "baseline")
++	safeNull(t, safeMetric(t, first, "disk.mmcblk9p2.read"), "warming", "baseline")
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/net/dev", safeNet(300, 600))
++	safeWrite(t, root, "/proc/diskstats", safeDisk(12, 24, 300))
++	second := c.Sample()
++	safeValue(t, safeMetric(t, second, "network.lan7.rx"), 100)
++	safeValue(t, safeMetric(t, second, "network.lan7.tx"), 200)
++	safeValue(t, safeMetric(t, second, "disk.mmcblk9p2.read"), 512)
++	safeValue(t, safeMetric(t, second, "disk.mmcblk9p2.write"), 1024)
++	safeValue(t, safeMetric(t, second, "disk.mmcblk9p2.utilization"), 10)
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/sys/class/net/lan7/ifindex", "44\n")
++	safeNull(t, safeMetric(t, c.Sample(), "network.lan7.rx"), "warming", "baseline")
++}
++
++func TestSafeCounterClockAndRemovalReset(t *testing.T) {
++	c, root, now := safeFixture(t)
++	safeWrite(t, root, "/proc/net/dev", safeNet(100, 200))
++	c.Sample()
++	safeNull(t, safeMetric(t, c.Sample(), "network.lan7.rx"), "warming", "clock_reset")
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/net/dev", safeNet(20, 300))
++	safeNull(t, safeMetric(t, c.Sample(), "network.lan7.rx"), "warming", "counter_reset")
++	*now = now.Add(2*time.Second)
++	if err := os.Remove(filepath.Join(root, "proc/net/dev")); err != nil { t.Fatal(err) }
++	safeNull(t, safeMetric(t, c.Sample(), "network.lan7.rx"), "unavailable", "device_disappeared")
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/net/dev", safeNet(1000, 2000))
++	safeNull(t, safeMetric(t, c.Sample(), "network.lan7.rx"), "warming", "baseline")
++}
++
++func TestSafeMalformedRateResets(t *testing.T) {
++	c, root, now := safeFixture(t)
++	safeWrite(t, root, "/proc/net/dev", safeNet(100, 200))
++	c.Sample()
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/net/dev", strings.Replace(safeNet(300, 500), "300", "bad", 1))
++	c.Sample()
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/net/dev", safeNet(600, 900))
++	safeNull(t, safeMetric(t, c.Sample(), "network.lan7.rx"), "warming", "baseline")
++}
++
++func TestSafeNPUCoreIDsAndSustainedLoad(t *testing.T) {
++	c, root, now := safeFixture(t)
++	safeWrite(t, root, "/sys/kernel/debug/rknpu/load", "NPU load: Core7: 100%, Core2: 12%, Core0: 0%,\n")
++	for i := 0; i < 20; i++ {
++		s := c.Sample()
++		safeValue(t, safeMetric(t, s, "npu.core7"), 100)
++		safeValue(t, safeMetric(t, s, "npu.core2"), 12)
++		safeValue(t, safeMetric(t, s, "npu.core0"), 0)
++		*now = now.Add(2*time.Second)
++	}
++}
++
++func TestSafeGPUFrequencyWithoutLoadAndDynamicDRM(t *testing.T) {
++	c, root, _ := safeFixture(t)
++	safeWrite(t, root, "/sys/class/devfreq/12340000.gpu-panthor/cur_freq", "800000000\n")
++	p := filepath.Join(root, "sys/class/drm/renderD157/device")
++	if err := os.MkdirAll(p, 0o700); err != nil { t.Fatal(err) }
++	if err := os.Symlink("../../../../bus/platform/drivers/panthor", filepath.Join(p, "driver")); err != nil { t.Fatal(err) }
++	s := c.Sample()
++	safeValue(t, safeMetric(t, s, "gpu.12340000.gpu-panthor.frequency"), 800000000)
++	safeNull(t, safeMetric(t, s, "gpu.12340000.gpu-panthor.load"), "unavailable", "source_missing")
++	if s.Info["drm_drivers"].(map[string]string)["renderD157"] != "panthor" { t.Fatal(s.Info) }
++}
++
++func TestSafeDevfreqAndThermalRediscovery(t *testing.T) {
++	c, root, now := safeFixture(t)
++	safeWrite(t, root, "/sys/class/devfreq/abcd.gpu/cur_freq", "400000000\n")
++	safeWrite(t, root, "/sys/class/devfreq/abcd.gpu/load", "42@400000000Hz\n")
++	safeWrite(t, root, "/sys/class/thermal/thermal_zone13/temp", "52125\n")
++	safeWrite(t, root, "/sys/class/thermal/thermal_zone13/type", "soc-test\n")
++	first := c.Sample()
++	safeValue(t, safeMetric(t, first, "gpu.abcd.gpu.load"), 42)
++	safeValue(t, safeMetric(t, first, "thermal.thermal_zone13"), 52.125)
++	*now = now.Add(2*time.Second)
++	if err := os.RemoveAll(filepath.Join(root, "sys/class/devfreq/abcd.gpu")); err != nil { t.Fatal(err) }
++	safeNull(t, safeMetric(t, c.Sample(), "gpu.abcd.gpu.frequency"), "unavailable", "device_disappeared")
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/sys/class/devfreq/9876.gpu/cur_freq", "600000000\n")
++	safeValue(t, safeMetric(t, c.Sample(), "gpu.9876.gpu.frequency"), 600000000)
++}
++
++func TestSafeMPPDisabledDoesNotWrite(t *testing.T) {
++	c, root, now := safeFixture(t)
++	safeWrite(t, root, "/proc/mpp_service/load_interval", "0\n")
++	safeWrite(t, root, "/proc/mpp_service/load", "fd1.rkvdec-core load: 99% utilization: 98%\n")
++	safeWrite(t, root, "/proc/mpp_service/rkvdec-core9/task_count", "10\n")
++	first := c.Sample()
++	safeNull(t, safeMetric(t, first, "mpp.load"), "disabled", "load_interval_zero")
++	safeNull(t, safeMetric(t, first, "mpp.rkvdec-core9.tasks"), "warming", "baseline")
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/mpp_service/rkvdec-core9/task_count", "18\n")
++	safeValue(t, safeMetric(t, c.Sample(), "mpp.rkvdec-core9.tasks"), 4)
++	b, err := os.ReadFile(filepath.Join(root, "proc/mpp_service/load_interval"))
++	if err != nil || string(b) != "0\n" { t.Fatalf("interval was changed: %q %v", b, err) }
++	for _, m := range first.Metrics { if m.ID == "mpp.fd1.rkvdec-core.load" { t.Fatal("disabled load was exported") } }
++}
++
++func TestSafeMPPEnabledAndTaskReset(t *testing.T) {
++	c, root, now := safeFixture(t)
++	safeWrite(t, root, "/proc/mpp_service/load_interval", "1000\n")
++	safeWrite(t, root, "/proc/mpp_service/load", "fdc1.rkvenc-core load: 17.41% utilization: 17.09%\n")
++	safeWrite(t, root, "/proc/mpp_service/rkvenc-core6/task_count", "15\n")
++	first := c.Sample()
++	safeValue(t, safeMetric(t, first, "mpp.fdc1.rkvenc-core.load"), 17.41)
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/mpp_service/rkvenc-core6/task_count", "1\n")
++	safeNull(t, safeMetric(t, c.Sample(), "mpp.rkvenc-core6.tasks"), "warming", "counter_reset")
++}
++
++func TestSafeRGASchedulerIdentityNoSessions(t *testing.T) {
++	c, root, _ := safeFixture(t)
++	safeWrite(t, root, "/sys/kernel/debug/rkrga/load", "scheduler[9]: rga3, queue = 0\n load = 15%,\n session=private-process-name load = 99%\nscheduler[2]: rga3, queue = 1\n load = 70%,\n")
++	s := c.Sample()
++	safeValue(t, safeMetric(t, s, "rga.scheduler9.load"), 15)
++	safeValue(t, safeMetric(t, s, "rga.scheduler2.load"), 70)
++	b, err := json.Marshal(s)
++	if err != nil || strings.Contains(string(b), "private-process-name") || strings.Contains(string(b), "session=") { t.Fatalf("session leaked: %s %v", b, err) }
++	rows := ParseSchedulerLoad("scheduler[9]: rga3\n session=private load = 99%\n")
++	if len(rows) != 0 { t.Fatal("session load used as scheduler load", rows) }
++}
++
++func TestSafeFanNullRPMAndActualRPM(t *testing.T) {
++	c, root, now := safeFixture(t)
++	safeWrite(t, root, "/sys/class/hwmon/hwmon12/name", "pwm-fan\n")
++	safeWrite(t, root, "/sys/class/hwmon/hwmon12/pwm1", "255\n")
++	first := c.Sample()
++	safeValue(t, safeMetric(t, first, "fan.hwmon12.pwm1"), 100)
++	safeNull(t, safeMetric(t, first, "fan.hwmon12.rpm"), "unavailable", "source_missing")
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/sys/class/hwmon/hwmon12/fan1_input", "1200\n")
++	safeValue(t, safeMetric(t, c.Sample(), "fan.hwmon12.fan1.rpm"), 1200)
++}
++
++func TestSafeReadAndDirectoryBounds(t *testing.T) {
++	c, root, _ := safeFixture(t)
++	safeWrite(t, root, "/proc/meminfo", strings.Repeat("x", exportFileLimit+1))
++	safeNull(t, safeMetric(t, c.Sample(), "memory.used_percent"), "error", "collection_limit")
++	for i := 0; i <= exportEntryLimit; i++ { safeWrite(t, root, fmt.Sprintf("/sys/class/devfreq/device%d/cur_freq", i), "1") }
++	safeNull(t, safeMetric(t, c.Sample(), "discovery.devfreq"), "error", "collection_limit")
++	c.budget, c.opens = 1, 0
++	if _, err := c.read("/proc/meminfo"); !errors.Is(err, errExportLimit) { t.Fatal(err) }
++	c.budget, c.opens = exportReadBudget, exportOpenLimit
++	if _, err := c.names("/sys/class/devfreq"); !errors.Is(err, errExportLimit) { t.Fatal(err) }
++}
++
++func TestSafeFixtureSymlinkAndFIFOIsolation(t *testing.T) {
++	c, root, _ := safeFixture(t)
++	if err := os.MkdirAll(filepath.Join(root, "proc"), 0o700); err != nil { t.Fatal(err) }
++	outside := filepath.Join(t.TempDir(), "outside")
++	if err := os.WriteFile(outside, []byte("MemTotal: 1000 kB\nMemAvailable: 900 kB\n"), 0o600); err != nil { t.Fatal(err) }
++	if err := os.Symlink(outside, filepath.Join(root, "proc/meminfo")); err != nil { t.Fatal(err) }
++	safeNull(t, safeMetric(t, c.Sample(), "memory.used_percent"), "error", "")
++	if err := os.Remove(filepath.Join(root, "proc/meminfo")); err != nil { t.Fatal(err) }
++	if err := syscall.Mkfifo(filepath.Join(root, "proc/meminfo"), 0o600); err != nil { t.Fatal(err) }
++	start := time.Now()
++	safeNull(t, safeMetric(t, c.Sample(), "memory.used_percent"), "error", "invalid_data")
++	if time.Since(start) > time.Second { t.Fatal("FIFO read blocked") }
++}
++
++func TestSafeInternalSymlinkIsReadable(t *testing.T) {
++	c, root, _ := safeFixture(t)
++	safeWrite(t, root, "/sys/devices/example/cur_freq", "1234\n")
++	if err := os.MkdirAll(filepath.Join(root, "sys/class/devfreq"), 0o700); err != nil { t.Fatal(err) }
++	if err := os.Symlink("../../devices/example", filepath.Join(root, "sys/class/devfreq/test.gpu")); err != nil { t.Fatal(err) }
++	safeValue(t, safeMetric(t, c.Sample(), "gpu.test.gpu.frequency"), 1234)
++}
++
++func TestSafeJSONContractAndStatus(t *testing.T) {
++	c, _, _ := safeFixture(t)
++	s := c.Sample()
++	b, err := json.Marshal(s)
++	if err != nil || len(b) > ExportMaxJSON { t.Fatal(err, len(b)) }
++	var envelope map[string]json.RawMessage
++	if err := json.Unmarshal(b, &envelope); err != nil { t.Fatal(err) }
++	if len(envelope) != 4 || s.Version != 1 || s.SampleTime <= 0 || s.Info == nil || s.Metrics == nil { t.Fatalf("bad envelope: %s", b) }
++	seen := map[string]bool{}
++	for _, m := range s.Metrics {
++		if seen[m.ID] || m.ID == "" { t.Fatal("duplicate or empty ID", m) }
++		seen[m.ID] = true
++		switch m.Status { case "ok", "unavailable", "warming", "disabled", "error": default: t.Fatal(m) }
++		if m.Status != "ok" && (m.Value != nil || m.Reason == "") { t.Fatal(m) }
++	}
++	if status, reason := exportError(os.ErrPermission); status != "error" || reason != "permission_denied" { t.Fatal(status, reason) }
++}
++
++func TestSafeMetricLimitAndDuplicateIdentity(t *testing.T) {
++	c, _, _ := safeFixture(t)
++	c.out = map[string]Metric{}
++	c.value("same", "a", "%", "/proc/test", 0)
++	c.value("same", "a", "%", "/proc/test", 1)
++	safeNull(t, c.out["same"], "error", "duplicate_identity")
++	for i := 0; i < exportMetricLimit+10; i++ { c.value(fmt.Sprintf("test.%d", i), "test", "", "", 0) }
++	if len(c.out) > exportMetricLimit || c.out["exporter.limit"].Status != "error" { t.Fatal(len(c.out), c.out["exporter.limit"]) }
++}
++
++func safeInfoValue(t *testing.T, field ExportInfoField, want any, unit, src string) {
++	t.Helper()
++	got, err := json.Marshal(field.Value)
++	expected, e := json.Marshal(want)
++	if err != nil || e != nil || string(got) != string(expected) || field.Status != "ok" || field.Reason != "" || field.Unit != unit || field.Source != src { t.Fatalf("info %#v, want %s %s from %s", field, expected, unit, src) }
++}
++
++func safeInfoNull(t *testing.T, field ExportInfoField, status, reason string) {
++	t.Helper()
++	if field.Value != nil || field.Status != status || field.Reason != reason || field.Source == "" { t.Fatalf("info %#v, want null/%s/%s", field, status, reason) }
++}
++
++func TestSafeHostInfoAndUnixJSONFixture(t *testing.T) {
++	c, root, now := safeFixture(t)
++	*now = time.Unix(1700000000, 123456789)
++	safeBase(t, root)
++	safeWrite(t, root, "/proc/sys/kernel/hostname", "fixture-rock5b\n")
++	safeWrite(t, root, "/proc/sys/kernel/osrelease", "6.18.58-haos\n")
++	safeWrite(t, root, "/proc/uptime", "12345.67 98765.43\n")
++	safeWrite(t, root, "/proc/loadavg", "0.00 1.25 2.50 2/99 1234\n")
++	safeWrite(t, root, "/etc/os-release", "ID=haos\nNAME=\"Home Assistant OS\"\nPRETTY_NAME='HAOS fixture'\nVERSION_ID=18.5.0.2\nBUILD_ID=fixture42\nPRIVATE_FIELD=private-marker\n")
++	for _, p := range []string{"/proc/cmdline", "/proc/123/environ", "/proc/123/fdinfo/7", "/proc/mpp_service/session"} { safeWrite(t, root, p, "private-marker") }
++	s := c.Sample()
++	safeInfoValue(t, s.Info["hostname"].(ExportInfoField), "fixture-rock5b", "", "/proc/sys/kernel/hostname")
++	safeInfoValue(t, s.Info["kernel"].(ExportInfoField), "6.18.58-haos", "", "/proc/sys/kernel/osrelease")
++	safeInfoValue(t, s.Info["uptime"].(ExportInfoField), 12345.67, "s", "/proc/uptime")
++	safeInfoValue(t, s.Info["loadavg"].(ExportInfoField), [3]float64{0, 1.25, 2.5}, "", "/proc/loadavg")
++	safeInfoValue(t, s.Info["processes_running"].(ExportInfoField), 2, "tasks", "/proc/loadavg")
++	safeInfoValue(t, s.Info["processes_total"].(ExportInfoField), 99, "tasks", "/proc/loadavg")
++	osInfo := s.Info["os"].(ExportInfoField)
++	fields := osInfo.Value.(map[string]ExportInfoField)
++	safeInfoValue(t, fields["name"], "Home Assistant OS", "", "/etc/os-release")
++	safeInfoValue(t, fields["version_id"], "18.5.0.2", "", "/etc/os-release")
++	safeInfoNull(t, fields["variant"], "unavailable", "field_missing")
++	b, err := json.Marshal(s)
++	if err != nil || strings.Contains(string(b), "private-marker") { t.Fatal(string(b), err) }
++	var envelope map[string]json.RawMessage
++	if err := json.Unmarshal(b, &envelope); err != nil { t.Fatal(err) }
++	if len(envelope) != 4 || string(envelope["sample_time"]) != "1700000000" { t.Fatal(string(b)) }
++	var info map[string]json.RawMessage
++	if err := json.Unmarshal(envelope["info"], &info); err != nil { t.Fatal(err) }
++	var hostname map[string]json.RawMessage
++	if err := json.Unmarshal(info["hostname"], &hostname); err != nil { t.Fatal(err) }
++	if len(hostname) != 5 || string(hostname["value"]) != `"fixture-rock5b"` || string(hostname["source"]) != `"/proc/sys/kernel/hostname"` || string(hostname["status"]) != `"ok"` || string(hostname["reason"]) != `""` || string(hostname["unit"]) != `""` { t.Fatal(string(info["hostname"])) }
++	var metrics []map[string]json.RawMessage
++	if err := json.Unmarshal(envelope["metrics"], &metrics); err != nil { t.Fatal(err) }
++	for _, m := range metrics { if len(m) != 7 { t.Fatal(m) } }
++	safeWrite(t, root, "/proc/sys/kernel/hostname", "changed-fixture\n")
++	safeInfoValue(t, c.Sample().Info["hostname"].(ExportInfoField), "changed-fixture", "", "/proc/sys/kernel/hostname")
++}
++
++func TestSafeHostMissingMalformedAndBounded(t *testing.T) {
++	c, root, _ := safeFixture(t)
++	missing := c.Sample()
++	for _, key := range []string{"hostname", "kernel", "uptime", "loadavg", "processes_running", "processes_total", "os", "cpu_policies", "cpu_topology"} { safeInfoNull(t, missing.Info[key].(ExportInfoField), "unavailable", "source_missing") }
++	for _, tc := range []struct { key, src, raw string }{
++		{"uptime", "/proc/uptime", ""}, {"uptime", "/proc/uptime", "NaN 1"}, {"uptime", "/proc/uptime", "12 -1"}, {"uptime", "/proc/uptime", "12"},
++		{"loadavg", "/proc/loadavg", "0 0 0 1/2"}, {"loadavg", "/proc/loadavg", "0 Inf 0 1/2 3"}, {"loadavg", "/proc/loadavg", "0 0 0 bad/2 3"}, {"loadavg", "/proc/loadavg", "0 0 0 1/2/3 4"}, {"loadavg", "/proc/loadavg", "0 0 0 1/2 bad"},
++		{"hostname", "/proc/sys/kernel/hostname", "bad name"}, {"kernel", "/proc/sys/kernel/osrelease", "6.18\x00private"},
++	} {
++		safeWrite(t, root, tc.src, tc.raw)
++		safeInfoNull(t, c.Sample().Info[tc.key].(ExportInfoField), "error", "invalid_data")
++	}
++	safeWrite(t, root, "/proc/uptime", strings.Repeat("1", exportFileLimit+1))
++	safeInfoNull(t, c.Sample().Info["uptime"].(ExportInfoField), "error", "collection_limit")
++	safeWrite(t, root, "/proc/uptime", "0.00 0.00\n")
++	safeInfoValue(t, c.Sample().Info["uptime"].(ExportInfoField), 0, "s", "/proc/uptime")
++}
++
++func TestSafeOSReleasePrecedenceQuotesAndIsolation(t *testing.T) {
++	c, root, _ := safeFixture(t)
++	safeWrite(t, root, "/usr/lib/os-release", "ID=vendor\nNAME=Vendor\nVERSION_ID=99\n")
++	fields := c.Sample().Info["os"].(ExportInfoField).Value.(map[string]ExportInfoField)
++	safeInfoValue(t, fields["id"], "vendor", "", "/usr/lib/os-release")
++	safeWrite(t, root, "/etc/os-release", "ID=first\nID=last\nNAME=\"Local \\\"OS\\\" \\$literal\"\n")
++	fields = c.Sample().Info["os"].(ExportInfoField).Value.(map[string]ExportInfoField)
++	safeInfoValue(t, fields["id"], "last", "", "/etc/os-release")
++	safeInfoValue(t, fields["name"], `Local "OS" $literal`, "", "/etc/os-release")
++	safeInfoNull(t, fields["version_id"], "unavailable", "field_missing")
++	for _, raw := range []string{`"unterminated`, `"$(touch /tmp/no-write)"`, `"$HOSTNAME"`, `"one""two"`, `unquoted space`, "\"bad\x00name\""} {
++		if _, err := exportOSValue(raw); !errors.Is(err, errExportData) { t.Fatalf("accepted %q: %v", raw, err) }
++	}
++	if err := os.Remove(filepath.Join(root, "etc/os-release")); err != nil { t.Fatal(err) }
++	if err := syscall.Mkfifo(filepath.Join(root, "etc/os-release"), 0o600); err != nil { t.Fatal(err) }
++	safeInfoNull(t, c.Sample().Info["os"].(ExportInfoField), "error", "invalid_data")
++	if err := os.Remove(filepath.Join(root, "etc/os-release")); err != nil { t.Fatal(err) }
++	if err := os.Symlink("../usr/lib/os-release", filepath.Join(root, "etc/os-release")); err != nil { t.Fatal(err) }
++	fields = c.Sample().Info["os"].(ExportInfoField).Value.(map[string]ExportInfoField)
++	safeInfoValue(t, fields["id"], "vendor", "", "/etc/os-release")
++	if err := os.Remove(filepath.Join(root, "etc/os-release")); err != nil { t.Fatal(err) }
++	outside := filepath.Join(t.TempDir(), "os-release")
++	if err := os.WriteFile(outside, []byte("ID=outside-private\n"), 0o600); err != nil { t.Fatal(err) }
++	if err := os.Symlink(outside, filepath.Join(root, "etc/os-release")); err != nil { t.Fatal(err) }
++	s := c.Sample()
++	if field := s.Info["os"].(ExportInfoField); field.Status != "error" || field.Value != nil || field.Source != "/etc/os-release" { t.Fatal(field) }
++}
++
++func TestSafeMemoryCapacitySwapAndCMAFixtures(t *testing.T) {
++	c, root, _ := safeFixture(t)
++	safeWrite(t, root, "/proc/meminfo", " MemTotal: 1000 kB\nMemAvailable: 400 kB\nBuffers: 20 kB\nCached: 100 kB\nSwapTotal: 500 kB\nSwapFree: 300 kB\nCmaTotal: 200 kB\nCmaFree: 50 kB\nUnrelated: bad\n")
++	s := c.Sample()
++	for id, want := range map[string]float64{"memory.total": 1000*1024, "memory.available": 400*1024, "memory.used": 600*1024, "memory.buffers": 20*1024, "memory.cached": 100*1024, "memory.swap.total": 500*1024, "memory.swap.free": 300*1024, "memory.swap.used": 200*1024, "memory.cma.total": 200*1024, "memory.cma.free": 50*1024, "memory.cma.allocated": 150*1024} {
++		m := safeMetric(t, s, id)
++		safeValue(t, m, want)
++		if m.Unit != "B" || m.Source != "/proc/meminfo" { t.Fatal(m) }
++	}
++	safeWrite(t, root, "/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 400 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n")
++	s = c.Sample()
++	for _, id := range []string{"memory.swap.total", "memory.swap.free", "memory.swap.used"} { safeValue(t, safeMetric(t, s, id), 0) }
++	for _, id := range []string{"memory.cma.total", "memory.cma.free", "memory.cma.allocated", "memory.buffers"} { safeNull(t, safeMetric(t, s, id), "unavailable", "field_missing") }
++	safeWrite(t, root, "/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 400 kB\nSwapTotal: 10 kB\n")
++	s = c.Sample()
++	safeValue(t, safeMetric(t, s, "memory.swap.total"), 10*1024)
++	safeNull(t, safeMetric(t, s, "memory.swap.free"), "unavailable", "field_missing")
++	safeNull(t, safeMetric(t, s, "memory.swap.used"), "unavailable", "field_missing")
++	for _, raw := range []string{"SwapTotal: bad kB\n", "SwapTotal: 10 MB\n", "SwapTotal: 10 kB\nSwapTotal: 20 kB\n", "SwapTotal: 18446744073709551615 kB\n"} {
++		safeWrite(t, root, "/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 400 kB\n"+raw)
++		s = c.Sample()
++		safeValue(t, safeMetric(t, s, "memory.used_percent"), 60)
++		safeNull(t, safeMetric(t, s, "memory.swap.total"), "error", "invalid_data")
++	}
++	safeWrite(t, root, "/proc/meminfo", "MemTotal: 1000 kB\nMemAvailable: 400 kB\nSwapTotal: 10 kB\nSwapFree: 11 kB\nCmaTotal: 20 kB\nCmaFree: 21 kB\n")
++	s = c.Sample()
++	for _, id := range []string{"memory.swap.used", "memory.cma.allocated"} { safeNull(t, safeMetric(t, s, id), "error", "invalid_data") }
++	if err := os.Remove(filepath.Join(root, "proc/meminfo")); err != nil { t.Fatal(err) }
++	s = c.Sample()
++	for _, id := range []string{"memory.total", "memory.available", "memory.swap.total", "memory.swap.free", "memory.cma.total"} { safeNull(t, safeMetric(t, s, id), "unavailable", "source_missing") }
++}
++
++func TestSafeDiskIOPSNotSectorsAndReset(t *testing.T) {
++	c, root, now := safeFixture(t)
++	safeWrite(t, root, "/proc/diskstats", "179 2 mmcblk9p2 10 2 100 3 20 4 200 5 0 100 0\n")
++	first := c.Sample()
++	for _, suffix := range []string{"read_iops", "write_iops"} { safeNull(t, safeMetric(t, first, "disk.mmcblk9p2."+suffix), "warming", "baseline") }
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/diskstats", "179 2 mmcblk9p2 16 200 104 300 30 400 206 500 0 200 0 0 0 0 0 0 0\n")
++	s := c.Sample()
++	safeValue(t, safeMetric(t, s, "disk.mmcblk9p2.read_iops"), 3)
++	safeValue(t, safeMetric(t, s, "disk.mmcblk9p2.write_iops"), 5)
++	safeValue(t, safeMetric(t, s, "disk.mmcblk9p2.read"), 1024)
++	if m := safeMetric(t, s, "disk.mmcblk9p2.read_iops"); m.Unit != "IO/s" || m.Source != "/proc/diskstats" { t.Fatal(m) }
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/diskstats", "179 2 mmcblk9p2 1 200 108 300 32 400 208 500 0 300 0\n")
++	s = c.Sample()
++	for _, suffix := range []string{"read_iops", "write_iops", "read"} { safeNull(t, safeMetric(t, s, "disk.mmcblk9p2."+suffix), "warming", "counter_reset") }
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/diskstats", "179 2 mmcblk9p2 bad 0 110 0 40 0 210 0 0 400 0\n")
++	c.Sample()
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/diskstats", "179 2 mmcblk9p2 10 0 120 0 50 0 220 0 0 500 0\n")
++	safeNull(t, safeMetric(t, c.Sample(), "disk.mmcblk9p2.read_iops"), "warming", "baseline")
++}
++
++func TestSafeNetworkCumulativeColumnsAndErrorsReset(t *testing.T) {
++	c, root, now := safeFixture(t)
++	safeWrite(t, root, "/proc/net/dev", "Inter-| Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n lan7: 100 10 2 3 40 50 60 70 200 20 4 5 80 90 100 110\n")
++	s := c.Sample()
++	for suffix, want := range map[string]float64{"rx_bytes": 100, "tx_bytes": 200, "rx_packets": 10, "tx_packets": 20, "rx_errors": 2, "tx_errors": 4, "rx_dropped": 3, "tx_dropped": 5} {
++		m := safeMetric(t, s, "network.lan7."+suffix)
++		safeValue(t, m, want)
++		unit := "packets"
++		if strings.HasSuffix(suffix, "bytes") { unit = "B" }
++		if m.Unit != unit || m.Source != "/proc/net/dev" { t.Fatal(m) }
++	}
++	safeNull(t, safeMetric(t, s, "network.lan7.rx"), "warming", "baseline")
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/net/dev", "Inter-| Receive | Transmit\n face |bytes |bytes\n lan7: 300 15 3 4 0 0 0 0 600 25 5 6 0 0 0 0\n")
++	s = c.Sample()
++	safeValue(t, safeMetric(t, s, "network.lan7.rx"), 100)
++	safeValue(t, safeMetric(t, s, "network.lan7.rx_errors"), 3)
++	*now = now.Add(2*time.Second)
++	safeWrite(t, root, "/proc/net/dev", "Inter-| Receive | Transmit\n face |bytes |bytes\n lan7: 500 20 0 5 0 0 0 0 900 30 6 7 0 0 0 0\n")
++	s = c.Sample()
++	safeNull(t, safeMetric(t, s, "network.lan7.rx"), "warming", "counter_reset")
++	safeValue(t, safeMetric(t, s, "network.lan7.rx_errors"), 0)
++	safeWrite(t, root, "/sys/class/net/lan7/ifindex", "bad\n")
++	*now = now.Add(2*time.Second)
++	s = c.Sample()
++	safeNull(t, safeMetric(t, s, "network.lan7.rx"), "error", "invalid_data")
++	safeValue(t, safeMetric(t, s, "network.lan7.tx_bytes"), 900)
++	safeWrite(t, root, "/sys/class/net/lan7/ifindex", "7\n")
++	*now = now.Add(2*time.Second)
++	safeNull(t, safeMetric(t, c.Sample(), "network.lan7.rx"), "warming", "baseline")
++}
++
++func TestSafeCPUPolicyAndTopologyRediscovery(t *testing.T) {
++	c, root, _ := safeFixture(t)
++	const p = "/sys/devices/system/cpu/cpufreq/policy7"
++	for key, raw := range map[string]string{"scaling_driver": "cpufreq-dt", "scaling_governor": "performance", "scaling_available_governors": "performance schedutil", "related_cpus": "12 32", "affected_cpus": "12", "scaling_cur_freq": "1800000", "scaling_min_freq": "408000", "scaling_max_freq": "2400000", "cpuinfo_min_freq": "408000", "cpuinfo_max_freq": "2400000"} { safeWrite(t, root, p+"/"+key, raw+"\n") }
++	const topo = "/sys/devices/system/cpu/cpu12/topology"
++	for key, raw := range map[string]string{"core_id": "4", "physical_package_id": "0", "cluster_id": "7", "thread_siblings_list": "12,32", "core_siblings_list": "0-3,12,32", "cluster_cpus_list": "12,32"} { safeWrite(t, root, topo+"/"+key, raw+"\n") }
++	safeWrite(t, root, "/sys/devices/system/cpu/cpu32/topology/core_id", "-1\n")
++	safeWrite(t, root, "/sys/devices/system/cpu/cpufreq/policy-other/scaling_governor", "private-marker")
++	s := c.Sample()
++	policies := s.Info["cpu_policies"].(ExportInfoField).Value.(map[string]map[string]ExportInfoField)
++	if len(policies) != 1 { t.Fatal(policies) }
++	safeInfoValue(t, policies["policy7"]["scaling_governor"], "performance", "", p+"/scaling_governor")
++	safeInfoValue(t, policies["policy7"]["related_cpus"], "12 32", "", p+"/related_cpus")
++	safeValue(t, safeMetric(t, s, "cpu.policy.policy7.scaling_cur_freq"), 1800000000)
++	safeValue(t, safeMetric(t, s, "cpu.policy.policy7.cpuinfo_max_freq"), 2400000000)
++	topology := s.Info["cpu_topology"].(ExportInfoField).Value.(map[string]map[string]ExportInfoField)
++	if len(topology) != 2 { t.Fatal(topology) }
++	safeInfoValue(t, topology["cpu12"]["core_id"], 4, "", topo+"/core_id")
++	safeInfoValue(t, topology["cpu12"]["cluster_cpus_list"], "12,32", "", topo+"/cluster_cpus_list")
++	safeInfoNull(t, topology["cpu32"]["core_id"], "unavailable", "unknown_topology")
++	safeInfoNull(t, topology["cpu32"]["cluster_id"], "unavailable", "source_missing")
++	safeWrite(t, root, p+"/scaling_governor", "schedutil\n")
++	safeWrite(t, root, topo+"/core_id", "bad\n")
++	safeWrite(t, root, topo+"/thread_siblings_list", "32-12\n")
++	s = c.Sample()
++	policies = s.Info["cpu_policies"].(ExportInfoField).Value.(map[string]map[string]ExportInfoField)
++	safeInfoValue(t, policies["policy7"]["scaling_governor"], "schedutil", "", p+"/scaling_governor")
++	topology = s.Info["cpu_topology"].(ExportInfoField).Value.(map[string]map[string]ExportInfoField)
++	safeInfoNull(t, topology["cpu12"]["core_id"], "error", "invalid_data")
++	safeInfoNull(t, topology["cpu12"]["thread_siblings_list"], "error", "invalid_data")
++	if err := os.RemoveAll(filepath.Join(root, strings.TrimPrefix(p, "/"))); err != nil { t.Fatal(err) }
++	if err := os.RemoveAll(filepath.Join(root, "sys/devices/system/cpu/cpu12")); err != nil { t.Fatal(err) }
++	s = c.Sample()
++	policies = s.Info["cpu_policies"].(ExportInfoField).Value.(map[string]map[string]ExportInfoField)
++	if len(policies) != 0 { t.Fatal("stale policy", policies) }
++	safeNull(t, safeMetric(t, s, "cpu.policy.policy7.scaling_cur_freq"), "unavailable", "device_disappeared")
++	topology = s.Info["cpu_topology"].(ExportInfoField).Value.(map[string]map[string]ExportInfoField)
++	if _, ok := topology["cpu12"]; ok { t.Fatal("stale topology", topology) }
++}
++
++func TestSafeCPUPolicyInfoBoundsAndNoWrite(t *testing.T) {
++	c, root, _ := safeFixture(t)
++	const p = "/sys/devices/system/cpu/cpufreq/policy12"
++	safeWrite(t, root, p+"/scaling_governor", "performance\n")
++	safeWrite(t, root, p+"/related_cpus", "private-marker\n")
++	safeWrite(t, root, p+"/scaling_max_freq", "bad\n")
++	s := c.Sample()
++	policies := s.Info["cpu_policies"].(ExportInfoField).Value.(map[string]map[string]ExportInfoField)
++	safeInfoNull(t, policies["policy12"]["related_cpus"], "error", "invalid_data")
++	safeNull(t, safeMetric(t, s, "cpu.policy.policy12.scaling_max_freq"), "error", "invalid_data")
++	safeNull(t, safeMetric(t, s, "cpu.policy.policy12.scaling_min_freq"), "unavailable", "source_missing")
++	for _, key := range []string{"scaling_governor", "related_cpus", "scaling_max_freq"} {
++		b, err := os.ReadFile(filepath.Join(root, strings.TrimPrefix(p+"/"+key, "/")))
++		if err != nil || len(b) == 0 { t.Fatal(err, string(b)) }
++		if key == "scaling_governor" && string(b) != "performance\n" { t.Fatal("governor was written", string(b)) }
++	}
++	for i := 0; i < exportEntryLimit; i++ { safeWrite(t, root, fmt.Sprintf("/sys/devices/system/cpu/cpufreq/policy%d/scaling_governor", i+100), "performance") }
++	safeInfoNull(t, c.Sample().Info["cpu_policies"].(ExportInfoField), "error", "collection_limit")
++}
++
++func TestSafeInvalidLoadIsNotZero(t *testing.T) {
++	for _, raw := range []string{"NaN", "999@123Hz", "no-source", "30%"} {
++		c, root, _ := safeFixture(t)
++		safeWrite(t, root, "/sys/class/devfreq/abcd.gpu/cur_freq", "1")
++		safeWrite(t, root, "/sys/class/devfreq/abcd.gpu/load", raw)
++		safeNull(t, safeMetric(t, c.Sample(), "gpu.abcd.gpu.load"), "error", "invalid_data")
++	}
++}
+diff --git a/cmd/rkmon-export/main_linux.go b/cmd/rkmon-export/main_linux.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/rkmon-export/main_linux.go
+@@ -0,0 +1,184 @@
++//go:build linux
++
++package main
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"flag"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"os/signal"
++	"path/filepath"
++	"sync"
++	"syscall"
++	"time"
++
++	"github.com/isac322/rkmon/internal/collect"
++)
++
++const socketPath = "/run/haos-manager-metrics/metrics.sock"
++const requestLimit = 1024
++const clientLimit = 16
++const clientTimeout = 2 * time.Second
++
++func main() {
++	if err := run(os.Args[1:], os.Stdout); err != nil {
++		fmt.Fprintln(os.Stderr, "rkmon-export:", err)
++		os.Exit(1)
++	}
++}
++
++func run(args []string, stdout io.Writer) error {
++	flags := flag.NewFlagSet("rkmon-export", flag.ContinueOnError)
++	once := flags.Bool("once", false, "emit one JSON snapshot on stdout")
++	root := flags.String("root", "/", "local fixture root (only with --once)")
++	if err := flags.Parse(args); err != nil { return err }
++	if flags.NArg() != 0 { return errors.New("unexpected arguments") }
++	if !*once && *root != "/" { return errors.New("--root requires --once") }
++	if !filepath.IsAbs(*root) { return errors.New("--root must be an absolute local path") }
++	c, err := collect.NewSafeCollector(*root)
++	if err != nil { return err }
++	defer c.Close()
++	if *once {
++		b, err := encode(c.Sample())
++		if err != nil { return err }
++		_, err = stdout.Write(b)
++		return err
++	}
++	if os.Geteuid() != 0 { return errors.New("socket mode requires root") }
++	listener, err := listenSocket(socketPath)
++	if err != nil { return err }
++	defer listener.Close()
++	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
++	defer cancel()
++	return serve(ctx, listener, c.Sample)
++}
++
++// Removing a pre-existing socket could disrupt a live listener.
++func listenSocket(p string) (*net.UnixListener, error) {
++	if os.Geteuid() != 0 { return nil, errors.New("root required") }
++	dir := filepath.Dir(p)
++	if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) { return nil, err }
++	st, err := os.Lstat(dir)
++	if err != nil { return nil, err }
++	owner, ok := st.Sys().(*syscall.Stat_t)
++	if !ok || !st.IsDir() || owner.Uid != 0 || st.Mode().Perm() & 0o022 != 0 { return nil, errors.New("unsafe socket directory") }
++	if _, err := os.Lstat(p); err == nil || !os.IsNotExist(err) { return nil, errors.New("socket path already exists or cannot be inspected") }
++	// Set before Listen, so there is no permissive-mode publication window.
++	mask := syscall.Umask(0o077)
++	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: p, Net: "unix"})
++	syscall.Umask(mask)
++	if err != nil { return nil, err }
++	if err := os.Chmod(p, 0o600); err != nil { l.Close(); return nil, err }
++	st, err = os.Lstat(p)
++	if err != nil { l.Close(); return nil, err }
++	owner, ok = st.Sys().(*syscall.Stat_t)
++	if !ok || st.Mode() & os.ModeSocket == 0 || st.Mode().Perm() != 0o600 || owner.Uid != 0 { l.Close(); return nil, errors.New("unsafe socket ownership or mode") }
++	return l, nil
++}
++
++func rootPeer(c *net.UnixConn) bool {
++	raw, err := c.SyscallConn()
++	if err != nil { return false }
++	allowed := false
++	if err := raw.Control(func(fd uintptr) {
++		cred, err := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
++		allowed = err == nil && cred != nil && cred.Uid == 0
++	}); err != nil { return false }
++	return allowed
++}
++
++func snapshotRequest(b []byte) bool {
++	if len(b) == 0 || len(b) > requestLimit || b[len(b)-1] != '\n' { return false }
++	d := json.NewDecoder(bytes.NewReader(b))
++	tok, err := d.Token()
++	if err != nil || tok != json.Delim('{') { return false }
++	if !d.More() { return false }
++	key, err := d.Token()
++	if err != nil || key != "operation" { return false }
++	var op string
++	if err := d.Decode(&op); err != nil || op != "snapshot" || d.More() { return false }
++	tok, err = d.Token()
++	if err != nil || tok != json.Delim('}') { return false }
++	_, err = d.Token()
++	return errors.Is(err, io.EOF)
++}
++
++func encode(s collect.ExportSnapshot) ([]byte, error) {
++	b, err := json.Marshal(s)
++	if err != nil { return nil, err }
++	if len(b)+1 > collect.ExportMaxJSON { return nil, errors.New("snapshot exceeds JSON bound") }
++	return append(b, '\n'), nil
++}
++
++func encodingFailure() []byte {
++	b, _ := encode(collect.ExportSnapshot{Version: collect.ExportVersion, SampleTime: time.Now().Unix(), Metrics: []collect.Metric{{ID: "exporter", Device: "exporter", Unit: "", Source: "", Status: "error", Reason: "snapshot_encoding_failed"}}, Info: map[string]any{}})
++	return b
++}
++
++type sharedSnapshot struct { mu sync.RWMutex; bytes []byte }
++func (s *sharedSnapshot) update(sample func() collect.ExportSnapshot) {
++	b, err := encode(sample())
++	if err != nil { b = encodingFailure() }
++	s.mu.Lock()
++	s.bytes = b // immutable; readers never mutate the shared backing array
++	s.mu.Unlock()
++}
++func (s *sharedSnapshot) get() []byte {
++	s.mu.RLock()
++	defer s.mu.RUnlock()
++	return s.bytes
++}
++
++func handle(c *net.UnixConn, cache *sharedSnapshot, authenticate func(*net.UnixConn) bool) {
++	defer c.Close()
++	if !authenticate(c) { return }
++	if err := c.SetDeadline(time.Now().Add(clientTimeout)); err != nil { return }
++	line, err := bufio.NewReaderSize(c, requestLimit).ReadSlice('\n')
++	if err != nil || !snapshotRequest(line) { return }
++	b := cache.get()
++	_, _ = io.Copy(c, bytes.NewReader(b))
++}
++
++func serve(ctx context.Context, listener *net.UnixListener, sample func() collect.ExportSnapshot) error {
++	ctx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	cache := &sharedSnapshot{}
++	cache.update(sample)
++	var workers sync.WaitGroup
++	workers.Add(1)
++	go func() {
++		defer workers.Done()
++		ticker := time.NewTicker(collect.ExportInterval)
++		defer ticker.Stop()
++		for {
++			select {
++			case <-ctx.Done(): return
++			case <-ticker.C: cache.update(sample)
++			}
++		}
++	}()
++	closed := make(chan struct{})
++	go func() { <-ctx.Done(); listener.Close(); close(closed) }()
++	defer func() { cancel(); <-closed; workers.Wait() }()
++	slots := make(chan struct{}, clientLimit)
++	for {
++		c, err := listener.AcceptUnix()
++		if err != nil {
++			if ctx.Err() != nil { return nil }
++			return err
++		}
++		select {
++		case slots <- struct{}{}:
++			workers.Add(1)
++			go func() { defer workers.Done(); defer func() { <-slots }(); handle(c, cache, rootPeer) }()
++		default: c.Close()
++		}
++	}
++}
+diff --git a/cmd/rkmon-export/main_linux_test.go b/cmd/rkmon-export/main_linux_test.go
+new file mode 100644
+--- /dev/null
++++ b/cmd/rkmon-export/main_linux_test.go
+@@ -0,0 +1,169 @@
++//go:build linux
++
++package main
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/json"
++	"io"
++	"net"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/isac322/rkmon/internal/collect"
++)
++
++func TestExportStrictRequest(t *testing.T) {
++	for _, good := range []string{"{\"operation\":\"snapshot\"}\n", " { \"operation\" : \"snapshot\" } \n"} {
++		if !snapshotRequest([]byte(good)) { t.Fatal("rejected", good) }
++	}
++	for _, bad := range []string{
++		"{\"operation\":\"snapshot\"}",
++		"{\"operation\":\"write\"}\n",
++		"{\"operation\":\"snapshot\",\"path\":\"/proc/mpp_service/load_interval\"}\n",
++		"{\"operation\":\"snapshot\",\"command\":\"sh\"}\n",
++		"{\"operation\":\"snapshot\",\"operation\":\"snapshot\"}\n",
++		"{\"operation\":\"snapshot\"}\n{}\n", "[]\n", "{}\n", "null\n", "{\"operation\":null}\n",
++		strings.Repeat(" ", requestLimit)+"{\"operation\":\"snapshot\"}\n",
++		"GET /snapshot HTTP/1.1\n",
++	} { if snapshotRequest([]byte(bad)) { t.Fatal("accepted", bad) } }
++}
++
++func TestExportOnceFixtureAndFlags(t *testing.T) {
++	root := t.TempDir()
++	if err := os.MkdirAll(filepath.Join(root, "proc"), 0o700); err != nil { t.Fatal(err) }
++	if err := os.WriteFile(filepath.Join(root, "proc/meminfo"), []byte("MemTotal: 100 kB\nMemAvailable: 25 kB\n"), 0o600); err != nil { t.Fatal(err) }
++	var out bytes.Buffer
++	if err := run([]string{"--once", "--root", root}, &out); err != nil { t.Fatal(err) }
++	var s collect.ExportSnapshot
++	if err := json.Unmarshal(out.Bytes(), &s); err != nil { t.Fatal(err) }
++	if s.Version != 1 || len(out.Bytes()) > collect.ExportMaxJSON || !bytes.HasSuffix(out.Bytes(), []byte{'\n'}) { t.Fatal(out.String()) }
++	found := false
++	for _, m := range s.Metrics {
++		if m.ID == "memory.used_percent" { found = true; if m.Value == nil || *m.Value != 75 { t.Fatal(m) } }
++	}
++	if !found { t.Fatal(out.String()) }
++	for _, args := range [][]string{{"--root", root}, {"--once", "--root", "relative"}, {"--once", "unexpected"}, {"--socket", "/tmp/remote"}, {"--command", "sh"}} {
++		if err := run(args, io.Discard); err == nil { t.Fatal("accepted flags", args) }
++	}
++}
++
++func exportPair(t *testing.T) (*net.UnixConn, *net.UnixConn) {
++	t.Helper()
++	p := filepath.Join(t.TempDir(), "metrics.sock")
++	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: p, Net: "unix"})
++	if err != nil { t.Fatal(err) }
++	t.Cleanup(func() { l.Close() })
++	client, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: p, Net: "unix"})
++	if err != nil { t.Fatal(err) }
++	server, err := l.AcceptUnix()
++	if err != nil { t.Fatal(err) }
++	t.Cleanup(func() { client.Close(); server.Close() })
++	if err := client.SetDeadline(time.Now().Add(3*time.Second)); err != nil { t.Fatal(err) }
++	return client, server
++}
++
++func TestExportRealPeerCredential(t *testing.T) {
++	_, server := exportPair(t)
++	if rootPeer(server) != (os.Geteuid() == 0) { t.Fatal("SO_PEERCRED did not match actual UID") }
++	server.Close()
++	if rootPeer(server) { t.Fatal("closed peer accepted") }
++}
++
++func TestExportHandleSharedSnapshot(t *testing.T) {
++	var samples atomic.Int32
++	cache := &sharedSnapshot{}
++	cache.update(func() collect.ExportSnapshot { samples.Add(1); return collect.ExportSnapshot{Version: 1, SampleTime: 123, Metrics: []collect.Metric{}, Info: map[string]any{}} })
++	want := append([]byte(nil), cache.get()...)
++	var wg sync.WaitGroup
++	for i := 0; i < clientLimit; i++ {
++		client, server := exportPair(t)
++		wg.Add(1)
++		go func() { defer wg.Done(); handle(server, cache, func(*net.UnixConn) bool { return true }) }()
++		if _, err := client.Write([]byte("{\"operation\":\"snapshot\"}\n")); err != nil { t.Fatal(err) }
++		got, err := io.ReadAll(io.LimitReader(client, collect.ExportMaxJSON+1))
++		if err != nil || !bytes.Equal(got, want) { t.Fatalf("%q %v", got, err) }
++	}
++	wg.Wait()
++	if samples.Load() != 1 { t.Fatal("client triggered another hardware sample", samples.Load()) }
++}
++
++func TestExportHandleRejectsUnauthorizedAndMalformed(t *testing.T) {
++	for _, tc := range []struct { allowed bool; request string }{
++		{false, "{\"operation\":\"snapshot\"}\n"},
++		{true, "{\"operation\":\"write\"}\n"},
++		{true, strings.Repeat("x", requestLimit+1)+"\n"},
++	} {
++		client, server := exportPair(t)
++		cache := &sharedSnapshot{bytes: []byte("should-not-leak\n")}
++		done := make(chan struct{})
++		go func() { handle(server, cache, func(*net.UnixConn) bool { return tc.allowed }); close(done) }()
++		_, _ = client.Write([]byte(tc.request))
++		got, _ := io.ReadAll(io.LimitReader(client, 128))
++		<-done
++		if len(got) != 0 { t.Fatalf("rejected request got %q", got) }
++	}
++}
++
++func TestExportIncompleteRequestDeadline(t *testing.T) {
++	client, server := exportPair(t)
++	cache := &sharedSnapshot{bytes: []byte("should-not-leak\n")}
++	done := make(chan struct{})
++	go func() { handle(server, cache, func(*net.UnixConn) bool { return true }); close(done) }()
++	if _, err := client.Write([]byte("{\"operation\":\"snapshot\"}")); err != nil { t.Fatal(err) }
++	select {
++	case <-done:
++	case <-time.After(clientTimeout+time.Second): t.Fatal("incomplete request exceeded deadline")
++	}
++	got, _ := io.ReadAll(io.LimitReader(client, 128))
++	if len(got) != 0 { t.Fatalf("unterminated request got %q", got) }
++}
++
++func TestExportSnapshotEncodingBound(t *testing.T) {
++	_, err := encode(collect.ExportSnapshot{Version: 1, Metrics: []collect.Metric{}, Info: map[string]any{"large": strings.Repeat("x", collect.ExportMaxJSON)}})
++	if err == nil { t.Fatal("unbounded snapshot encoded") }
++	var s collect.ExportSnapshot
++	if err := json.Unmarshal(encodingFailure(), &s); err != nil || s.Version != 1 || len(s.Metrics) != 1 || s.Metrics[0].Status != "error" || s.Metrics[0].Value != nil { t.Fatal(s, err) }
++}
++
++func TestExportServeShutdownAndProductionPeer(t *testing.T) {
++	p := filepath.Join(t.TempDir(), "metrics.sock")
++	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: p, Net: "unix"})
++	if err != nil { t.Fatal(err) }
++	defer l.Close()
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := make(chan error, 1)
++	var count atomic.Int32
++	go func() { done <- serve(ctx, l, func() collect.ExportSnapshot { count.Add(1); return collect.ExportSnapshot{Version: 1, Metrics: []collect.Metric{}, Info: map[string]any{}} }) }()
++	client, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: p, Net: "unix"})
++	if err != nil { t.Fatal(err) }
++	defer client.Close()
++	client.SetDeadline(time.Now().Add(3*time.Second))
++	_, _ = client.Write([]byte("{\"operation\":\"snapshot\"}\n"))
++	line, _ := bufio.NewReader(client).ReadBytes('\n')
++	if os.Geteuid() == 0 {
++		if !json.Valid(line) { t.Fatal(string(line)) }
++	} else if len(line) != 0 { t.Fatal("non-root peer received snapshot", string(line)) }
++	cancel()
++	select { case err := <-done: if err != nil { t.Fatal(err) }; case <-time.After(3*time.Second): t.Fatal("server did not stop") }
++	if count.Load() < 1 { t.Fatal("missing initial shared snapshot") }
++}
++
++func TestExportSocketModeOrRootRefusal(t *testing.T) {
++	p := filepath.Join(t.TempDir(), "metrics.sock")
++	l, err := listenSocket(p)
++	if os.Geteuid() != 0 { if err == nil { l.Close(); t.Fatal("non-root listener accepted") }; return }
++	if err != nil { t.Fatal(err) }
++	defer l.Close()
++	st, err := os.Lstat(p)
++	if err != nil || st.Mode().Perm() != 0o600 { t.Fatal(st, err) }
++	if other, err := listenSocket(p); err == nil { other.Close(); t.Fatal("replaced existing listener") }
++}

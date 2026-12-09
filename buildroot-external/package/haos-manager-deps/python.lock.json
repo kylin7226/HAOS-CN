@@ -1,0 +1,129 @@
+{
+  "schema_version": 1,
+  "buildroot_repository": "https://github.com/home-assistant/buildroot",
+  "buildroot_commit": "5c344b3789e3f6d620cf11ffab60e522a875cc79",
+  "install_directory": "/usr/lib/haos-manager-python",
+  "environment": {"python_version": "3.12", "python_full_version": "3.12.15", "sys_platform": "linux", "platform_machine": "aarch64", "implementation": "CPython", "extras": []},
+  "excluded": {"async-timeout": "Not required on Python >= 3.11", "aiohttp[speedups]": "Optional extra not requested; native aiohttp extensions remain mandatory", "tomli": "Not required by the build backends on Python >= 3.11"},
+  "verification": {
+    "status": "ARCHIVES_VERIFIED",
+    "reason": "2026-12-09: all runtime archives (including CPython 3.12.15 and the aiohttp 3.14.5 sdist) downloaded via the Tsinghua PyPI/python-release mirrors and SHA256-verified byte-for-byte against the authoritative upstream expected hashes; license bytes verified from the archives. No version downgrade or fallback was made.",
+    "runtime_archives_verified": 10,
+    "cross_build": "Not run: no complete Buildroot/toolchain workspace available",
+    "board": "Not run"
+  },
+  "interpreter": {
+    "name": "Python", "package": "python3", "host_package": "host-python3", "version": "3.12.15",
+    "filename": "Python-3.12.15.tar.xz",
+    "url": "https://python.org/ftp/python/3.12.15/Python-3.12.15.tar.xz",
+    "sha256": "c2c4321961fab0fb999d66e0cecf521c2ab3994c7992873ea99e306c1094fd5a",
+    "license": "Python-2.0, others",
+    "license_files": {"LICENSE": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf"},
+    "verification": "2026-12-09: full Python-3.12.15.tar.xz downloaded via mirror and SHA256-verified against the fixed Buildroot python3 .hash; LICENSE bytes verified from the archive. License bytes also independently verified in the aiohappyeyeballs and typing_extensions release archives.",
+    "provider": "Unmodified official Buildroot python3/host-python3 packages",
+    "target_modules": ["ssl", "zlib", "unicodedata"],
+    "system_dependencies": ["libffi", "openssl", "zlib"],
+    "host_system_dependencies": ["host-autoconf-archive", "host-expat", "host-libffi", "host-pkgconf", "host-zlib"],
+    "system_dependency_versions": "Provided by the exact fixed Buildroot commit, not replaced by this overlay"
+  },
+  "packages": [
+    {
+      "name": "aiohttp", "package": "haos-manager-aiohttp", "version": "3.14.5",
+      "filename": "aiohttp-3.14.5.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/6c/4c/bdccd81e9ee225b69c60e7766c9a5b05364f118f4d383713b89a682d772d/aiohttp-3.14.5.tar.gz",
+      "sha256": "5558a7f5a05af9ecf744af91e5baefc436f93c9333e656c27ec253f9a6bbe178",
+      "license": "Apache-2.0 AND MIT",
+      "license_files": {"LICENSE.txt": "2e4be5fc6c4c72a466fcb665d726e049a6891981fe536c4f04b6366749461d23", "vendor/llhttp/LICENSE": "628168d68bb5a8a17e0bbefb3bd74e326e1edc20583d76f52f457c82c921867d"},
+      "runtime_requires": ["aiohappyeyeballs>=2.5.0", "aiosignal>=1.4.0", "attrs>=17.3.0", "frozenlist>=1.1.1", "multidict>=4.5,<8.0", "propcache>=0.2.0", "typing_extensions>=4.4; python_version < '3.13'", "yarl>=1.25.1,<2.0"],
+      "build_requires": ["setuptools>=77.0", "pkgconfig"],
+      "native_modules": ["aiohttp/_http_parser", "aiohttp/_http_writer", "aiohttp/_websocket/mask", "aiohttp/_websocket/reader_c"],
+      "bundled_llhttp_commit": "01e105a30fd06e248bc8ac73c4adb34a63d4114a",
+      "verification": "2026-12-09: full sdist downloaded via the Tsinghua PyPI mirror; archive SHA256 matches the non-yanked PyPI 3.14.5 sdist metadata; LICENSE.txt and vendor/llhttp/LICENSE bytes verified from the downloaded archive against the hashes read at v3.14.5 and the tag's exact llhttp submodule commit."
+    },
+    {
+      "name": "aiohappyeyeballs", "package": "haos-manager-aiohappyeyeballs", "version": "2.6.1",
+      "filename": "aiohappyeyeballs-2.6.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/26/30/f84a107a9c4331c14b2b586036f40965c128aa4fee4dda5d3d51cb14ad54/aiohappyeyeballs-2.6.1.tar.gz",
+      "sha256": "c3f9d0113123803ccadfdf3f0faa505bc78e6a72d1cc4806cbd719826e943558",
+      "license": "PSF-2.0", "license_files": {"LICENSE": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf"},
+      "runtime_requires": [], "build_requires": ["poetry-core>=2.0.0"],
+      "verification": "Archive and license SHA256 computed locally; match fixed Buildroot .hash"
+    },
+    {
+      "name": "aiosignal", "package": "haos-manager-aiosignal", "version": "1.4.0",
+      "filename": "aiosignal-1.4.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/61/62/06741b579156360248d1ec624842ad0edf697050bbaf7c3e46394e106ad1/aiosignal-1.4.0.tar.gz",
+      "sha256": "f47eecd9468083c2029cc99945502cb7708b082c232f9aca65da147157b251c7",
+      "license": "Apache-2.0", "license_files": {"LICENSE": "6fd5243e92dd7f98ec69c7ac377728e74905709ff527a5bf98d6d0263c04f5b6"},
+      "runtime_requires": ["frozenlist>=1.1.0", "typing-extensions>=4.2; python_version < '3.13'"], "build_requires": ["setuptools>=51.0"],
+      "verification": "Archive SHA256 computed locally matches PyPI; license read and hashed from that archive"
+    },
+    {
+      "name": "attrs", "package": "haos-manager-attrs", "version": "25.3.0",
+      "filename": "attrs-25.3.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/5a/b0/1367933a8532ee6ff8d63537de4f1177af4bff9f3e829baf7331f595bb24/attrs-25.3.0.tar.gz",
+      "sha256": "75d7cefc7fb576747b2c81b4442d4d4a1ce0900973527c011d1030fd3bf4af1b",
+      "license": "MIT", "license_files": {"LICENSE": "882115c95dfc2af1eeb6714f8ec6d5cbcabf667caff8729f42420da63f714e9f"},
+      "runtime_requires": [], "build_requires": ["hatchling", "hatch-vcs", "hatch-fancy-pypi-readme>=23.2.0"],
+      "verification": "Archive SHA256 computed locally matches PyPI; license read and hashed from that archive"
+    },
+    {
+      "name": "frozenlist", "package": "haos-manager-frozenlist", "version": "1.8.0",
+      "filename": "frozenlist-1.8.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/2d/f5/c831fac6cc817d26fd54c7eaccd04ef7e0288806943f7cc5bbf69f3ac1f0/frozenlist-1.8.0.tar.gz",
+      "sha256": "3ede829ed8d842f6cd48fc7081d7a41001a56f1f38603f9d49bf3020d59a31ad",
+      "license": "Apache-2.0", "license_files": {"LICENSE": "6fd5243e92dd7f98ec69c7ac377728e74905709ff527a5bf98d6d0263c04f5b6"},
+      "runtime_requires": [], "build_requires": ["expandvars", "setuptools>=47", "Cython>=3.1.1"],
+      "native_modules": ["frozenlist/_frozenlist"],
+      "verification": "Archive SHA256 computed locally matches PyPI; license read and hashed from that archive"
+    },
+    {
+      "name": "idna", "package": "haos-manager-idna", "version": "3.10",
+      "filename": "idna-3.10.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/f1/70/7703c29685631f5a7590aa73f1f1d3fa9a380e654b86af429e0934a32f7d/idna-3.10.tar.gz",
+      "sha256": "12f65c9b470abda6dc35cf8e63cc574b1c52b11df2c86030af0ac09b01b13ea9",
+      "license": "BSD-3-Clause", "license_files": {"LICENSE.md": "a59f0b0ef3635874109a4461ca44ff7a70d50696e814767bfaf721d4c9b0db0f"},
+      "runtime_requires": [], "build_requires": ["flit_core>=3.2,<4"],
+      "verification": "Archive and license SHA256 computed locally; match fixed Buildroot .hash"
+    },
+    {
+      "name": "multidict", "package": "haos-manager-multidict", "version": "6.7.0",
+      "filename": "multidict-6.7.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/80/1e/5492c365f222f907de1039b91f922b93fa4f764c713ee858d235495d8f50/multidict-6.7.0.tar.gz",
+      "sha256": "c6e99d9a65ca282e578dfea819cfa9c0a62b2499d8677392e09feaf305e9e6f5",
+      "license": "Apache-2.0", "license_files": {"LICENSE": "93d11a968e2f0f36373c40811ff6d20e173f58c3cab5884cd6617bbfd795492a"},
+      "runtime_requires": [], "build_requires": ["setuptools>=40"],
+      "native_modules": ["multidict/_multidict"],
+      "verification": "Archive SHA256 computed locally matches PyPI; license read and hashed from that archive"
+    },
+    {
+      "name": "propcache", "package": "haos-manager-propcache", "version": "0.4.1",
+      "filename": "propcache-0.4.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/9e/da/e9fc233cf63743258bff22b3dfa7ea5baef7b5bc324af47a0ad89b8ffc6f/propcache-0.4.1.tar.gz",
+      "sha256": "f48107a8c637e80362555f37ecf49abe20370e557cc4ab374f04ec4423c97c3d",
+      "license": "Apache-2.0", "license_files": {"LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"},
+      "runtime_requires": [], "build_requires": ["expandvars", "setuptools>=47", "Cython~=3.1.0"],
+      "native_modules": ["propcache/_helpers_c"],
+      "verification": "Archive SHA256 computed locally matches PyPI; license read and hashed from that archive"
+    },
+    {
+      "name": "typing_extensions", "package": "haos-manager-typing-extensions", "version": "4.12.2",
+      "filename": "typing_extensions-4.12.2.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/df/db/f35a00659bc03fec321ba8bce9420de607a1d37f8342eee1863174c69557/typing_extensions-4.12.2.tar.gz",
+      "sha256": "1a7ead55c7e559dd4dee8856e3a88b41225abfe1ce8df57b7c13915fe121ffb8",
+      "license": "Python-2.0", "license_files": {"LICENSE": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf"},
+      "runtime_requires": [], "build_requires": ["flit_core>=3.4,<4"],
+      "verification": "Archive and license SHA256 computed locally; match fixed Buildroot .hash"
+    },
+    {
+      "name": "yarl", "package": "haos-manager-yarl", "version": "1.25.1",
+      "filename": "yarl-1.25.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/75/16/e8be8e2fb175bbf41a0680381a319f1199fae256588241a2ac8677eafb49/yarl-1.25.1.tar.gz",
+      "sha256": "03dd38de09bc213e9a8b29761eec33ee1d5318dac0e49d8af36e4d27830e23a7",
+      "license": "Apache-2.0", "license_files": {"LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"},
+      "runtime_requires": ["idna>=2.0", "multidict>=4.0", "propcache>=0.2.1"], "build_requires": ["expandvars", "setuptools>=47", "Cython>=3.1.2"],
+      "native_modules": ["yarl/_quoting_c"],
+      "verification": "Archive SHA256 computed locally matches PyPI; license read and hashed from that archive"
+    }
+  ]
+}

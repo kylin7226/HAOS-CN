@@ -342,6 +342,10 @@ class WorkflowTests(unittest.TestCase):
 
     def test_missing_module_and_firmware_fail_the_actual_audit(self):
         script = workflow_script("rock5b-image-build.yml", "Assert stage artifacts")
+        manager_gate = "python3 .github/scripts/audit-rock5b-manager.py /mnt/output/target"
+        self.assertIn(manager_gate + " || {", script)
+        # The manager payload has its own complete rootfs fixture suite.
+        script = script.replace(manager_gate, "true")
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             files = ["build/linux-test/arch/arm64/boot/Image",

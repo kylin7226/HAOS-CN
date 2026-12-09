@@ -1,0 +1,156 @@
+import asyncio
+import json
+import os
+from pathlib import Path
+import pwd
+import secrets
+import stat
+import time
+
+from .auth import Throttle, private_json, verify_password
+from .metrics import Metrics
+from .protocol import MAX_MESSAGE, peer_uid, read_message, send_message
+from .terminal import Terminal
+from .tasks import Tasks
+
+OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "hardware.apply", "network.confirm", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ota.status", "ota.check", "ota.install", "settings.preview", "settings.apply"))
+
+
+class Broker:
+    def __init__(self, state_dir, client_uid, operations, fixture=False):
+        self.state_dir = Path(state_dir)
+        self.client_uid = client_uid
+        self.operations = operations
+        self.fixture = fixture
+        self.throttle = Throttle()
+        self.auth_lock = asyncio.Lock()
+        self.tickets = {}
+        self.metrics = Metrics(uid=os.geteuid() if fixture else 0)
+        self.server = None
+        self.clients = 0
+        self.tasks = None
+
+    def credential(self):
+        return private_json(self.state_dir / "admin.json")
+
+    async def authenticate(self, params):
+        async with self.auth_lock:
+            self.throttle.check()
+            valid = await asyncio.to_thread(verify_password, self.credential(), params.get("username", ""), params.get("password", ""))
+            if not valid:
+                self.throttle.failed()
+                raise ValueError("用户名或密码无效")
+            return {"authenticated": True}
+
+    def audit(self, operation, success):
+        path = self.state_dir / "audit.jsonl"
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                raise ValueError("审计文件权限无效")
+            if info.st_size >= 2 * 1024 * 1024:
+                os.close(fd)
+                fd = -1
+                os.replace(path, self.state_dir / "audit.previous.jsonl")
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            os.write(fd, (json.dumps({"time": time.time(), "operation": operation, "success": success}) + "\n").encode())
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+    async def handle(self, reader, writer):
+        if peer_uid(writer.get_extra_info("socket")) != self.client_uid or self.clients >= 12:
+            writer.close()
+            await writer.wait_closed()
+            return
+        self.clients += 1
+        operation = ""
+        try:
+            request = await read_message(reader)
+            operation = request.get("operation")
+            params = request.get("params", {})
+            if not isinstance(operation, str) or not isinstance(params, dict):
+                raise ValueError("维护协议参数无效")
+            if operation == "bootstrap":
+                result = {"initialized": (self.state_dir / "admin.json").is_file()}
+            elif operation == "auth.login":
+                result = await self.authenticate(params)
+            elif operation == "terminal.grant":
+                if params.get("confirm") is not True:
+                    raise ValueError("必须明确确认 ROOT 风险")
+                record = self.credential()
+                await self.authenticate({"username": record["username"], "password": params.get("password")})
+                self.tickets = {key: val for key, val in self.tickets.items() if val["expires"] > time.monotonic()}
+                if len(self.tickets) >= 8:
+                    raise ValueError("终端授权数量超限")
+                target = params.get("target")
+                if not isinstance(target, str) or len(target) > 64:
+                    raise ValueError("终端目标无效")
+                ticket = secrets.token_urlsafe(32)
+                self.tickets[ticket] = {"target": target, "expires": time.monotonic() + 30}
+                result = {"ticket": ticket}
+            elif operation == "terminal.open":
+                grant = self.tickets.pop(params.get("ticket"), None)
+                if not grant or grant["expires"] <= time.monotonic():
+                    raise ValueError("终端授权无效")
+                if grant["target"] == "host":
+                    argv = ["/bin/sh", "-l"]
+                else:
+                    item = await self.operations.dispatch("container.inspect", {"id": grant["target"]})
+                    if item.get("status") != "running" or item.get("category") not in ("managed", "independent"):
+                        raise ValueError("容器未运行或身份未经确认")
+                    identity = item.get("id")
+                    if not isinstance(identity, str) or len(identity) != 64 or any(ch not in "0123456789abcdef" for ch in identity):
+                        raise ValueError("容器身份无效")
+                    argv = ["/usr/bin/docker", "exec", "-it", identity, "/bin/sh"]
+                self.audit("terminal.open", True)
+                await Terminal(argv).run(reader, writer)
+                self.audit("terminal.close", True)
+                return
+            elif operation == "metrics":
+                result = self.metrics.snapshot()
+            elif operation == "tasks.read":
+                result = self.tasks.get(params.get("id")) if "id" in params else {"tasks": self.tasks.list()}
+            elif operation in {"ssh.snapshot", "ssh.preview", "ssh.apply", "ssh.rollback"}:
+                result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
+                if operation in {"ssh.apply", "ssh.rollback"}:
+                    self.audit(operation, result.get("ok") is True)
+            elif operation in OPERATIONS:
+                if operation in {"snapshot", "logs.read", "container.inspect", "config.preview", "container.preview", "disk.preview", "ota.status", "ssh.preview", "settings.preview"}:
+                    result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
+                    if operation == "snapshot":
+                        result = {**result, "tasks": self.tasks.list()}
+                else:
+                    result = {"task": self.tasks.submit(operation, lambda: self.operations.dispatch(operation, params))}
+            else:
+                raise ValueError("维护动作不受支持")
+            await send_message(writer, {"result": result})
+        except (ValueError, OSError, TimeoutError, KeyError, TypeError):
+            if isinstance(operation, str) and (operation in OPERATIONS or operation.startswith("terminal.")):
+                self.audit(operation, False)
+            try:
+                await send_message(writer, {"error": "动作被拒绝、超时或服务不可用；请核对参数及宿主日志"})
+            except (OSError, ValueError, TimeoutError):
+                pass
+        finally:
+            self.clients -= 1
+            writer.close()
+            await writer.wait_closed()
+
+    async def start(self, path):
+        if not self.fixture and os.geteuid() != 0:
+            raise ValueError("维护 broker 必须由宿主 root 启动")
+        info = os.stat(self.state_dir, follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("维护数据目录权限无效")
+        self.tasks = Tasks(self.state_dir, self.audit)
+        self.server = await asyncio.start_unix_server(self.handle, path, limit=MAX_MESSAGE + 1)
+        os.chmod(path, 0o660)
+        os.chown(path, os.geteuid(), pwd.getpwuid(self.client_uid).pw_gid)
+        await self.metrics.start()
+        try:
+            async with self.server:
+                await self.server.serve_forever()
+        finally:
+            await self.metrics.close()

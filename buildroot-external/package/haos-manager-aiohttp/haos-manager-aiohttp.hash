@@ -1,0 +1,11 @@
+# PyPI 3.14.5 release JSON, non-yanked sdist. Full archive downloaded via the
+# Tsinghua PyPI mirror and SHA256-verified locally on 2026-12-09; see
+# haos-manager-deps/python.lock.json.
+sha256  5558a7f5a05af9ecf744af91e5baefc436f93c9333e656c27ec253f9a6bbe178  aiohttp-3.14.5.tar.gz
+# Read and hashed at aio-libs/aiohttp tag v3.14.5 (LICENSE.txt); bytes
+# re-verified from the downloaded sdist on 2026-12-09.
+sha256  2e4be5fc6c4c72a466fcb665d726e049a6891981fe536c4f04b6366749461d23  LICENSE.txt
+# Read and hashed at that tag's llhttp submodule commit
+# 01e105a30fd06e248bc8ac73c4adb34a63d4114a; bytes re-verified from the
+# downloaded sdist on 2026-12-09.
+sha256  628168d68bb5a8a17e0bbefb3bd74e326e1edc20583d76f52f457c82c921867d  vendor/llhttp/LICENSE

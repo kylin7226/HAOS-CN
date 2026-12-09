@@ -1,0 +1,4 @@
+# Exact release sdist downloaded; SHA256 agrees with the fixed Buildroot hash.
+sha256  12f65c9b470abda6dc35cf8e63cc574b1c52b11df2c86030af0ac09b01b13ea9  idna-3.10.tar.gz
+# License read and hashed from that sdist.
+sha256  a59f0b0ef3635874109a4461ca44ff7a70d50696e814767bfaf721d4c9b0db0f  LICENSE.md

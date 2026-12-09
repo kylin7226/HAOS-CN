@@ -1,0 +1,152 @@
+{
+  "schema_version": 1,
+  "buildroot_repository": "https://github.com/home-assistant/buildroot",
+  "buildroot_commit": "5c344b3789e3f6d620cf11ffab60e522a875cc79",
+  "provider": "Unmodified official host-python-* Buildroot packages; no host pip install",
+  "frontend": "pkg-python.mk: python3 -m build -n -w (PEP517, no build isolation or dependency installation)",
+  "implicit_dependencies": ["host-python3", "host-python-pypa-build", "host-python-installer"],
+  "verification": "2026-12-09: all 20 exact source archives and their license files were read and SHA256-verified locally against fixed Buildroot .hash files, including setuptools 80.9.0 and Cython 3.1.2 re-downloaded via the Tsinghua PyPI mirror. No full cross-build has been run.",
+  "blocked_packages": [],
+  "packages": [
+    {
+      "name": "build", "package": "host-python-pypa-build", "version": "1.2.2", "filename": "build-1.2.2.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/dd/bb/4a1b7e3a7520e310cf7bfece43788071604e1ccf693a7f0c4638c59068d6/build-1.2.2.tar.gz",
+      "sha256": "119b2fb462adef986483438377a13b2f42064a2a3a4161f24a0cca698a07ac8c", "license": "MIT",
+      "license_files": {"LICENSE": "aaf9a29ca5907971ccf07de025375db34539a8d5eeebce20b46099805722106f"},
+      "requires": ["flit-core>=3.8", "packaging>=19.1", "pyproject_hooks"]
+    },
+    {
+      "name": "installer", "package": "host-python-installer", "version": "0.7.0", "filename": "installer-0.7.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/05/18/ceeb4e3ab3aa54495775775b38ae42b10a92f42ce42dfa44da684289b8c8/installer-0.7.0.tar.gz",
+      "sha256": "a26d3e3116289bb08216e0d0f7d925fcef0b0194eedfa0c944bcaaa106c4b631", "license": "MIT",
+      "license_files": {"LICENSE": "37b8b9f2569892fa54406383d431169dbb2115980d78b7efba6eeae5664c484f"},
+      "requires": ["flit_core>=3.2,<4"]
+    },
+    {
+      "name": "flit_core", "package": "host-python-flit-core", "version": "3.11.0", "filename": "flit_core-3.11.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/bc/18/b9b81cab2b8f63e6e7f72e1ba2766a0454fcd563e7a77b8299cb917ba805/flit_core-3.11.0.tar.gz",
+      "sha256": "6ceeee3219e9d2ea282041f3e027c441597b450b33007cb81168e887b6113a8f", "license": "BSD-3-Clause",
+      "license_files": {"LICENSE": "35b4f1dec512e617077fd6980dbb43ef8c2887adc5d0185edb4c04da175dd816"},
+      "requires": []
+    },
+    {
+      "name": "setuptools", "package": "host-python-setuptools", "version": "80.9.0", "filename": "setuptools-80.9.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/18/5d/3bf57dcd21979b887f014ea83c24ae194cfcd12b9e0fda66b957c69d1fca/setuptools-80.9.0.tar.gz",
+      "sha256": "f36b47402ecde768dbfafc46e8e4207b4360c654f1f3bb84475f0a28628fb19c", "license": "MIT",
+      "license_files": {"LICENSE": "86da0f01aeae46348a3c3d465195dc1ceccde79f79e87769a64b8da04b2a4741"},
+      "requires": ["wheel"]
+    },
+    {
+      "name": "wheel", "package": "host-python-wheel", "version": "0.45.1", "filename": "wheel-0.45.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/8a/98/2d9906746cdc6a6ef809ae6338005b3f21bb568bea3165cfc6a243fdc25c/wheel-0.45.1.tar.gz",
+      "sha256": "661e1abd9198507b1409a20c02106d9670b2576e916d58f520316666abca6729", "license": "MIT",
+      "license_files": {"LICENSE.txt": "30c23618679108f3e8ea1d2a658c7ca417bdfc891c98ef1a89fa4ff0c9828654"},
+      "requires": ["flit_core>=3.8,<4"]
+    },
+    {
+      "name": "packaging", "package": "host-python-packaging", "version": "24.2", "filename": "packaging-24.2.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/d0/63/68dbb6eb2de9cb10ee4c9c14a0148804425e13c4fb20d61cce69f53106da/packaging-24.2.tar.gz",
+      "sha256": "c228a6dc5e932d346bc5739379109d49e8853dd8223571c7c5b55260edc0b97f", "license": "Apache-2.0 OR BSD-2-Clause",
+      "license_files": {"LICENSE": "cad1ef5bd340d73e074ba614d26f7deaca5c7940c3d8c34852e65c4909686c48", "LICENSE.APACHE": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594", "LICENSE.BSD": "b70e7e9b742f1cc6f948b34c16aa39ffece94196364bc88ff0d2180f0028fac5"},
+      "requires": ["flit_core>=3.3"]
+    },
+    {
+      "name": "pyproject_hooks", "package": "host-python-pyproject-hooks", "version": "1.2.0", "filename": "pyproject_hooks-1.2.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/e7/82/28175b2414effca1cdac8dc99f76d660e7a4fb0ceefa4b4ab8f5f6742925/pyproject_hooks-1.2.0.tar.gz",
+      "sha256": "1e859bd5c40fae9448642dd871adf459e5e2084186e8d2c2a79a824c970da1f8", "license": "MIT",
+      "license_files": {"LICENSE": "1b22b049b5267d6dfc23a67bf4a84d8ec04b9fdfb1a51d360e42b4342c8b4154"},
+      "requires": ["flit_core>=3.2,<4"]
+    },
+    {
+      "name": "Cython", "package": "host-python-cython", "version": "3.1.2", "filename": "cython-3.1.2.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/18/40/7b17cd866158238db704965da1b5849af261dbad393ea3ac966f934b2d39/cython-3.1.2.tar.gz",
+      "sha256": "6bbf7a953fa6762dfecdec015e3b054ba51c0121a45ad851fa130f63f5331381", "license": "Apache-2.0",
+      "license_files": {"COPYING.txt": "e1eb1c49a8508e8173dac30157e4a6439a44ad8846194746c424fbc3fc2b95d7", "LICENSE.txt": "9568a2b155e66ac3e0ba1fd80b52b827b9460e6cf6f233125e7cbca8e206ddc3"},
+      "requires": ["setuptools"]
+    },
+    {
+      "name": "pkgconfig", "package": "host-python-pkgconfig", "version": "1.5.5", "filename": "pkgconfig-1.5.5.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/c4/e0/e05fee8b5425db6f83237128742e7e5ef26219b687ab8f0d41ed0422125e/pkgconfig-1.5.5.tar.gz",
+      "sha256": "deb4163ef11f75b520d822d9505c1f462761b4309b1bb713d08689759ea8b899", "license": "MIT",
+      "license_files": {"LICENSE": "cdfc7f89d8c93b15d447c9ed71d5a533b4e44b82ec86daaefb10f6db37b9e13a"},
+      "requires": ["poetry_core>=1.0.0"]
+    },
+    {
+      "name": "poetry_core", "package": "host-python-poetry-core", "version": "2.0.1", "filename": "poetry_core-2.0.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/c4/f5/89d11008714e0a49cab9cba7cce89c66ea5a94f37cc6d283798cc1725fac/poetry_core-2.0.1.tar.gz",
+      "sha256": "10177c2772469d9032a49f0d8707af761b1c597cea3b4fb31546e5cd436eb157", "license": "MIT",
+      "license_files": {"LICENSE": "f1978133782b90f4733bc308ddb19267c3fe04797c88d9ed3bc219032495a982"},
+      "requires": []
+    },
+    {
+      "name": "expandvars", "package": "host-python-expandvars", "version": "0.12.0", "filename": "expandvars-0.12.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/2b/a5/46d1f58edcae1d632fafdfee313e378240e002ae45d26502bac938bd8751/expandvars-0.12.0.tar.gz",
+      "sha256": "7d1adfa55728cf4b5d812ece3d087703faea953e0c0a1a78415de9df5024d844", "license": "MIT",
+      "license_files": {"LICENSE": "b8a43c35080fc5855e4f8171e4d0d002f6ff1633d8cfc0b5dee0ac4ced2deac7"},
+      "requires": ["hatchling"]
+    },
+    {
+      "name": "hatchling", "package": "host-python-hatchling", "version": "1.27.0", "filename": "hatchling-1.27.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/8f/8a/cc1debe3514da292094f1c3a700e4ca25442489731ef7c0814358816bb03/hatchling-1.27.0.tar.gz",
+      "sha256": "971c296d9819abb3811112fc52c7a9751c8d381898f36533bb16f9791e941fd6", "license": "MIT",
+      "license_files": {"LICENSE.txt": "7f143a8127ad4873862d70854b5bd2abd0085aa73e64fd2b08704a3b9f5c07fc"},
+      "requires": ["packaging>=24.2", "pathspec>=0.10.1", "pluggy>=1.0.0", "trove-classifiers"]
+    },
+    {
+      "name": "hatch-vcs", "package": "host-python-hatch-vcs", "version": "0.4.0", "filename": "hatch_vcs-0.4.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/f5/c9/54bb4fa27b4e4a014ef3bb17710cdf692b3aa2cbc7953da885f1bf7e06ea/hatch_vcs-0.4.0.tar.gz",
+      "sha256": "093810748fe01db0d451fabcf2c1ac2688caefd232d4ede967090b1c1b07d9f7", "license": "MIT",
+      "license_files": {"LICENSE.txt": "117aa5006d8475562f04442ab06dd2a4c501af3a77255eae0deef1f0c2499a1a"},
+      "requires": ["hatchling>=1.1.0", "setuptools-scm>=6.4.0"]
+    },
+    {
+      "name": "hatch-fancy-pypi-readme", "package": "host-python-hatch-fancy-pypi-readme", "version": "24.1.0", "filename": "hatch_fancy_pypi_readme-24.1.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/b4/c2/c9094283a07dd96c5a8f7a5f1910259d40d2e29223b95dd875a6ca13b58f/hatch_fancy_pypi_readme-24.1.0.tar.gz",
+      "sha256": "44dd239f1a779b9dcf8ebc9401a611fd7f7e3e14578dcf22c265dfaf7c1514b8", "license": "MIT",
+      "license_files": {"LICENSE.txt": "e69ea57f96e599e617f61af3e85bf326b87e833994709fb5e5908a81197730a2"},
+      "requires": ["hatchling"]
+    },
+    {
+      "name": "setuptools-scm", "package": "host-python-setuptools-scm", "version": "8.1.0", "filename": "setuptools_scm-8.1.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/4f/a4/00a9ac1b555294710d4a68d2ce8dfdf39d72aa4d769a7395d05218d88a42/setuptools_scm-8.1.0.tar.gz",
+      "sha256": "42dea1b65771cba93b7a515d65a65d8246e560768a66b9106a592c8e7f26c8a7", "license": "MIT",
+      "license_files": {"LICENSE": "89807acf2309bd285f033404ee78581602f3cd9b819a16ac2f0e5f60ff4a473e"},
+      "requires": ["setuptools>=61", "packaging>=20", "typing-extensions"]
+    },
+    {
+      "name": "pathspec", "package": "host-python-pathspec", "version": "0.12.1", "filename": "pathspec-0.12.1.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/ca/bc/f35b8446f4531a7cb215605d100cd88b7ac6f44ab3fc94870c120ab3adbf/pathspec-0.12.1.tar.gz",
+      "sha256": "a482d51503a1ab33b1c67a6c3813a26953dbdc71c31dacaef9a838c4e29f5712", "license": "MPL-2.0",
+      "license_files": {"LICENSE": "fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85"},
+      "requires": ["flit_core>=3.2,<4"]
+    },
+    {
+      "name": "pluggy", "package": "host-python-pluggy", "version": "1.5.0", "filename": "pluggy-1.5.0.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/96/2d/02d4312c973c6050a18b314a5ad0b3210edb65a906f868e31c111dede4a6/pluggy-1.5.0.tar.gz",
+      "sha256": "2cffa88e94fdc978c4c574f15f9e59b7f4201d439195c3715ca9e2486f1d0cf1", "license": "MIT",
+      "license_files": {"LICENSE": "d6b65e6c213a5d0b577911d34d6e5949b9f59d76c238c5071a2f3fc16cfb2606"},
+      "requires": ["setuptools>=45", "setuptools-scm>=6.2.3"]
+    },
+    {
+      "name": "trove-classifiers", "package": "host-python-trove-classifiers", "version": "2025.9.11.17", "filename": "trove_classifiers-2025.9.11.17.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/ca/9a/778622bc06632529817c3c524c82749a112603ae2bbcf72ee3eb33a2c4f1/trove_classifiers-2025.9.11.17.tar.gz",
+      "sha256": "931ca9841a5e9c9408bc2ae67b50d28acf85bef56219b56860876dd1f2d024dd", "license": "Apache-2.0",
+      "license_files": {"LICENSE": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"},
+      "requires": ["setuptools", "calver"]
+    },
+    {
+      "name": "typing_extensions", "package": "host-python-typing-extensions", "version": "4.12.2", "filename": "typing_extensions-4.12.2.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/df/db/f35a00659bc03fec321ba8bce9420de607a1d37f8342eee1863174c69557/typing_extensions-4.12.2.tar.gz",
+      "sha256": "1a7ead55c7e559dd4dee8856e3a88b41225abfe1ce8df57b7c13915fe121ffb8", "license": "Python-2.0",
+      "license_files": {"LICENSE": "3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf"},
+      "requires": ["flit_core>=3.4,<4"]
+    },
+    {
+      "name": "calver", "package": "host-python-calver", "version": "2022.6.26", "filename": "calver-2022.6.26.tar.gz",
+      "url": "https://files.pythonhosted.org/packages/b5/00/96cbed7c019c49ee04b8a08357a981983db7698ae6de402e57097cefc9ad/calver-2022.6.26.tar.gz",
+      "sha256": "e05493a3b17517ef1748fbe610da11f10485faa7c416b9d33fd4a52d74894f8b", "license": "Apache-2.0",
+      "license_files": {"LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"},
+      "requires": ["setuptools"]
+    }
+  ]
+}
