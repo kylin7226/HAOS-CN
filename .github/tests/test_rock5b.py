@@ -397,7 +397,7 @@ class WorkflowTests(unittest.TestCase):
             (base / "Makefile").write_text(
                 'all:\n\t@test "$(HAOS_DEFER_RAUC_SIGNING)" = 1\n'
                 '\t@test "$(HOST_TEMPIO_GO_ENV)" = "GOPROXY=https://proxy.golang.org"\n'
-                'host-tempio-download:\n'
+                'host-tempio-source:\n'
                 '\t@test "$(HOST_TEMPIO_GO_ENV)" = "GOPROXY=https://proxy.golang.org"\n')
             script = script.replace("cd /build", f'cd "{base}"').replace("/tmp/build.log", str(base / "build.log"))
             reset = '''docker() {
@@ -425,7 +425,7 @@ class WorkflowTests(unittest.TestCase):
 make() {
     python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@" >> "$CALLS"
     [ "$1" = 'HOST_TEMPIO_GO_ENV=GOPROXY=https://proxy.golang.org' ] || return 91
-    if [ "$2" = host-tempio-download ]; then
+    if [ "$2" = host-tempio-source ]; then
         echo tempio-download
         return "$DOWNLOAD_RC"
     fi
@@ -453,7 +453,7 @@ export -f make
                 result, calls, log = self.run_tempio_build(stage)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual([json.loads(line) for line in calls.splitlines()],
-                                 [[override, "host-tempio-download"], [override] + selected.split()])
+                                 [[override, "host-tempio-source"], [override] + selected.split()])
                 self.assertLess(log.index("tempio-download"), log.index("main-build"))
                 self.assertIn("finished OK", result.stdout)
 
@@ -486,6 +486,29 @@ export -f make
         self.assertEqual(script.count("HOST_TEMPIO_GO_ENV='GOPROXY=https://proxy.golang.org'"), 2)
         for setting in ("GOSUMDB", "GONOSUMDB", "GOINSECURE", ",direct", "BR2_DL_HASH"):
             self.assertNotIn(setting, script)
+
+    def test_real_tempio_rule_gate_matches_the_build_goal(self):
+        workflow = (ROOT / ".github/workflows/rock5b-image-build.yml").read_text()
+        gate_name = "Verify real Buildroot tempio source rules"
+        self.assertIn(f"      - name: {gate_name}\n        if: env.STAGE != 'config'", workflow)
+        gate = workflow_script("rock5b-image-build.yml", gate_name)
+        self.assertIn("set -euo pipefail", gate)
+        self.assertIn("python3 /checks/verify-rock5b-tempio.py /build /build/output host-tempio-source", gate)
+        self.assertIn('${GITHUB_WORKSPACE}/.github/scripts:/checks:ro', gate)
+        build = workflow_script("rock5b-image-build.yml", "Build stage '${{ env.STAGE }}'")
+        self.assertIn("host-tempio-source &&", build)
+        self.assertNotIn("host-tempio-download", gate + build)
+        self.assertLess(workflow.index(f"      - name: {gate_name}"),
+                        workflow.index("      - name: Build stage '${{ env.STAGE }}'"))
+        self.assertIn("            /tmp/tempio-rules.log", workflow)
+
+    def test_real_tempio_rule_gate_failure_survives_tee(self):
+        script = workflow_script("rock5b-image-build.yml", "Verify real Buildroot tempio source rules")
+        with tempfile.TemporaryDirectory() as tmp:
+            script = script.replace("/tmp/tempio-rules.log", str(Path(tmp) / "rules.log"))
+            result = run("bash", "-c", "docker() { return 7; }\n" + script,
+                         env=dict(os.environ, BUILD_TREE=tmp, GITHUB_WORKSPACE=str(ROOT)))
+            self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
 
     def test_media_packages_cannot_be_dropped(self):
         script = workflow_script("rock5b-image-build.yml", "Audit the resolved Buildroot config")
@@ -879,6 +902,62 @@ class KernelBoundsTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             result = run(str(work / "bounds"))
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class TempioRuleTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("tempio_rules", ROOT / ".github/scripts/verify-rock5b-tempio.py")
+        cls.verifier = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.verifier)
+
+    def database(self):
+        stamp = "/build/output/build/host-tempio-2026.07.0/.stamp_downloaded"
+        return (f"HOST_TEMPIO_TARGET_SOURCE={stamp}\n"
+                "HOST_TEMPIO_FINAL_DOWNLOAD_DEPENDENCIES=host-go\n"
+                "HOST_TEMPIO_DL_ENV=GOFLAGS=-mod=vendor GOPROXY=off GOPROXY=direct "
+                "GOPROXY=https://proxy.golang.org\n"
+                f"host-tempio-source: {stamp}\n"
+                f"{stamp}: | prepare dependencies host-go\n")
+
+    def test_generated_source_rule_and_effective_proxy(self):
+        self.assertEqual(self.verifier.verify_database(self.database(), "host-tempio-source"),
+                         "/build/output/build/host-tempio-2026.07.0/.stamp_downloaded")
+
+    def test_nonexistent_download_goal_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "No real Buildroot source rule"):
+            self.verifier.verify_database(self.database(), "host-tempio-download")
+
+    def test_source_stamp_and_download_dependency_are_mandatory(self):
+        for old, new in ((".stamp_downloaded", ".stamp_built"),
+                         (" | prepare dependencies host-go", " | prepare dependencies"),
+                         ("HOST_TEMPIO_FINAL_DOWNLOAD_DEPENDENCIES=host-go", "HOST_TEMPIO_FINAL_DOWNLOAD_DEPENDENCIES="),
+                         ("HOST_TEMPIO_TARGET_SOURCE=", "OTHER_TARGET_SOURCE=")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                self.verifier.verify_database(self.database().replace(old, new), "host-tempio-source")
+
+    def test_proxy_after_package_override_cannot_fall_back_to_direct(self):
+        for suffix in (" GOPROXY=direct", ",direct"):
+            with self.subTest(suffix=suffix), self.assertRaisesRegex(ValueError, "Effective tempio download GOPROXY"):
+                self.verifier.verify_database(
+                    self.database().replace("GOPROXY=https://proxy.golang.org\n",
+                                            "GOPROXY=https://proxy.golang.org" + suffix + "\n"),
+                    "host-tempio-source")
+
+    def test_query_uses_actual_buildroot_database_without_building(self):
+        result = subprocess.CompletedProcess([], 0, self.database(), "")
+        with mock.patch.object(self.verifier.subprocess, "run", return_value=result) as query, \
+                mock.patch("builtins.print"):
+            self.verifier.verify(Path("/tree"), Path("/output"), "host-tempio-source")
+        command = query.call_args.args[0]
+        self.assertIn("--print-data-base", command)
+        self.assertIn("printvars", command)
+        self.assertEqual(command[command.index("-C") + 1], "/tree/buildroot")
+        self.assertIn("O=/output", command)
+        self.assertIn("BR2_EXTERNAL=/tree/buildroot-external", command)
+        self.assertIn("HOST_TEMPIO_GO_ENV=GOPROXY=https://proxy.golang.org", command)
+        self.assertNotIn("host-tempio", command)
+        self.assertNotIn("host-tempio-source", command)
 
 
 if __name__ == "__main__":

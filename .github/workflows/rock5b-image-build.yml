@@ -265,6 +265,17 @@ jobs:
             haos-builder:local make rock5b_defconfig
           test -f /mnt/output/.config
 
+      - name: Verify real Buildroot tempio source rules
+        if: env.STAGE != 'config'
+        run: |
+          set -euo pipefail
+          docker run --rm --privileged \
+            -e BUILDER_UID="$(id -u)" -e BUILDER_GID="$(id -g)" \
+            -v "${BUILD_TREE}:/build" -v /mnt/cache:/cache -v /mnt/output:/build/output \
+            -v "${GITHUB_WORKSPACE}/.github/scripts:/checks:ro" \
+            haos-builder:local python3 /checks/verify-rock5b-tempio.py /build /build/output host-tempio-source \
+            2>&1 | tee /tmp/tempio-rules.log
+
       - name: Audit the resolved Buildroot config
         run: |
           set -uo pipefail
@@ -325,7 +336,7 @@ jobs:
             -e BUILDER_UID="$(id -u)" -e BUILDER_GID="$(id -g)" \
             -v "${BUILD_TREE}:/build" -v /mnt/cache:/cache -v /mnt/output:/build/output \
             haos-builder:local bash -c "cd /build &&
-              make HOST_TEMPIO_GO_ENV='GOPROXY=https://proxy.golang.org' host-tempio-download &&
+              make HOST_TEMPIO_GO_ENV='GOPROXY=https://proxy.golang.org' host-tempio-source &&
               HAOS_DEFER_RAUC_SIGNING=1 make HOST_TEMPIO_GO_ENV='GOPROXY=https://proxy.golang.org' ${targets}" 2>&1 | tee -a /tmp/build.log
           rc=${PIPESTATUS[0]}
           if [ "${rc}" -ne 0 ]; then
@@ -554,6 +565,7 @@ jobs:
           path: |
             /mnt/output/.config
             /tmp/build.log
+            /tmp/tempio-rules.log
             /tmp/dotconfig.log
             /tmp/media-audit.json
             /tmp/docker-build.log
