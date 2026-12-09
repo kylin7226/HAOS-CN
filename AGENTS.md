@@ -4,8 +4,9 @@
 必须遵守的规则、改完如何验证，以及已经踩过的坑。技术细节不在这里展开，见
 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
-- 本文件最后核对：2026-12-09，实机为 r2；r3 修订与管理器外挂已提交 `rock5b-manager`
-  分支并推送 fork，dev 镜像由 `rock5b-manager-build` 构建，尚未构建完成。
+- 本文件最后核对：2026-12-09，实机为 r2；`rock5b-port` 的 r3 正式完整构建已获授权，
+  构建、签名和发布结果以对应 CI 为准，尚未装板。r3 修订与管理器外挂另在
+  `rock5b-manager` 分支，dev 镜像由 `rock5b-manager-build` 构建。
 - 本文件与代码不一致时，以代码和 CI 为准，并顺手修正本文件。
 
 ## 先读什么
@@ -378,18 +379,29 @@ python3 -m unittest discover -s .github/tests -v
   结束无 ffmpeg、MPP/RGA 会话，复验内核新增日志为 0。测试路径与完整范围见板级 README。
 - r2 已确认 OTA Unix 服务启动、root/0600 socket、只读挂载和 Supervisor 接管日志；但
   `/version` 为 503，定时检查 unit failed：目标 jq 未编入 Oniguruma，无法执行版本正则。
-  r3 修订仅新增 `BR2_PACKAGE_ONIGURUMA=y`、配置与真实 ELF 依赖门禁及回归。
-  固定 Buildroot 的目标依赖和 `--with-oniguruma` 已再次查询验证；实际配置门禁的
-  正负对照通过，OTA/Unix 服务/Supervisor 契约 60 项与核心工作流 42 项回归通过。
-  加入 AV1/FFmpeg 解码回归后全仓含管理器共 418 项通过，无失败或跳过；
-  计数随其他并行改动增长，引用前以实际运行结果为准。
-  串口复查 r2 的 jq 正则仍退出 5、检查服务仍 failed；r3 已提交 `rock5b-manager`
-  分支并推送 fork，dev 镜像经 `rock5b-manager-build` 构建，尚未构建完成或安装。
+  r3 的 OTA 修复启用 `BR2_PACKAGE_ONIGURUMA=y`，新增配置与真实 ELF 依赖门禁及回归。
+  固定 Buildroot 的目标依赖和 `--with-oniguruma` 已再次查询验证，实际配置门禁正负对照通过。
+  串口复查 r2 的 jq 正则仍退出 5、检查服务仍 failed；源码修复不代表板端已经修复。
   r2 的正常入口与独立工具均不能自举发现 r3，首次迁移需发布可信签名包后，
   经授权备份、核查槽位并通过既有 keyring/版本/compatible/verity 校验，再手工 RAUC 安装。
   GitHub API 403 限流是另一个外部问题。
-  未升级、重启、清除失败状态或改签名校验；本次提交推送由用户以
-  「新分支 + 打包 workflow」明确授权，板端操作仍须另行授权。
+  r3 同时已提交 `rock5b-manager` 分支（含管理器外挂），dev 镜像经 `rock5b-manager-build`
+  构建；管理器分支全仓含管理器共 418 项通过，计数随并行改动增长，引用前以实际运行结果为准。
+- r2 控制台 `ha-cli@tty1` 的启动脚本缺执行位，实机 `/usr/sbin/haos-cli` 为 0644，
+  `NRestarts=3275`，根挂载没有 noexec。源码只恢复为 0755，内容不变；full CI 同时检查
+  源码/目标可执行及内容一致，缺文件、0644、内容漂移与源码缺执行位负对照均被拒绝。
+  `systemctl --failed` 会漏掉 auto-restart，复查还须查看 unit 状态与 NRestarts。
+  未改板端权限、清日志、停止服务或重启，须在新镜像复验控制台和重试计数。
+- 最新日志复查中 Supervisor healthy/supported 为 true；额外安装错误来自重复安装已存在
+  的加载项。HDMI 两路 disconnected，模拟声卡播放/录音端点存在，实际播放/录音未验；
+  无蓝牙适配器，BlueZ 按条件跳过。GPT 当前校验无错、RTC/NTP 已同步，不修改分区或时钟。
+- 本次不含管理器的正式发行树 219 项回归通过，无失败或跳过；核心工作流 43 项，
+  OTA/Unix 服务/Supervisor 契约 60 项，MPP AV1 36 项与 FFmpeg 解码 3 项。Python 语法、
+  文档相对链接及非补丁文件空白检查通过；这些本地结果不等于 CI 或新镜像实机验收。
+- 用户已授权本轮复核后提交、推送到 fork 并构建正式 r3 full 镜像；提交使用
+  `[release:stable] [stage:full] [upstream:18.5]`。发行只纳入 AV1、OTA、控制台与相应文档/回归，
+  不含并行独立管理器；管理器分支的提交推送由用户以「新分支 + 打包 workflow」另行授权。
+  未升级、重启、清除失败状态或改变签名校验；板端操作仍须另行授权。
 - r3 修订新增 MPP AV1 参考生命周期与 FFmpeg decoder EOS/drain 的两个 `0002` 补丁。
   MPP 每条 unref 记录失效并清理 reset 半帧状态，必需参考在输出分配和 HAL 输入标记前
   验证，intra 不访问旧参考；FFmpeg 按实际 EOS 结束，末帧只返回一次，有限背压与错误
@@ -440,8 +452,8 @@ python3 -m unittest discover -s .github/tests -v
   发布前 OS/媒体独立复审未发现新的确定 P1/P2；已补齐最终 rootfs 的 Python、OTA 服务
   启用链接及 Supervisor 扩展文件/内容/执行权限门禁，签名流程保持不变。
   上一轮用户授权的提交、推送及 r2 构建已执行；后续 tempio 修正提交 `964df5b` 使用
-  真实 `host-tempio-source` 规则，触发正式 full 运行 `48274380085`。r2 已由使用者刷入
-  并完成上述实机复验，本次未独立重新核对该运行终态或完整五项发行资产。
+  真实 `host-tempio-source` 规则，触发正式 full 运行 `48274380085`，已重新核对终态 success。
+  r2 已由使用者刷入并完成上述实机复验；本次未独立重新核对完整五项发行资产或 bundle 验签。
 - RGA 回移已在重建的 RGA 子树上通过双引擎应用和 host C sanitizer；另以临时测试证书、
   隔离解包的发行版 RAUC 1.15.1 完成合成载荷 verity 打包、双重验签和两套清单校验。
   不使用正式私钥，不代表新 ubuntu-24.04 CI 工具版本、完整镜像或实机 OTA 已验收。
@@ -462,7 +474,8 @@ python3 -m unittest discover -s .github/tests -v
   仍为替身，不代表正式 Supervisor、HA 界面或板端验收。
   正常安装与独立工具共用 `/run/supervisor/rock5b-update.lock`，持锁到安装结束；
   服务完整校验大小/SHA/签名/compatible/版本/verity，Supervisor 二验传输与安装前槽位。
-  r2（18.5.0.2）已完成上述实机短流验收；当前源码为 r3（`rock5b-manager` 分支），未构建完成，不覆盖 r1/r2。r1 状态保持如下：
+  r2（18.5.0.2）已完成上述实机短流验收；`rock5b-port` 的 r3 正式 full 构建已获授权，
+  未装板，不覆盖 r1/r2；r3 与管理器另在 `rock5b-manager` 分支走 dev 构建。r1 状态保持如下：
   `18.5.0.1`（overlay `1a44384`）已由运行 `48059357449` 构建发布，五项资产及 OTA 索引与
   GitHub 摘要/清单一致，记录的证书指纹匹配正式证书；未下载完整 bundle 独立验签，实机
   OTA/回滚未验。此版本不含本轮三个媒体修复。kernel/rootfs 是 A/B，boot/DTB/SPL 共享，

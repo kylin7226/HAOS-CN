@@ -20,8 +20,8 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 | `meta` | 板级元数据、`ROCK5B_REVISION` 发行修订号和 `ROCK5B_OTA_MIN_VERSION` 最低升级版本；板名 `rock5b`，Supervisor 机型仍为 `qemuarm-64` / `aarch64` |
 | `kernel.config` | 内核配置片段，与官方基础配置合并。包含存储、网络、电源管理芯片（SPI 接口）、HDMI、USB-C、IOMMU、MPP/RGA、Panthor、风扇、NPU 依赖等选项 |
 | `patches/linux/` | 原样保留上游 ysp 的 `rk3588-fwport-0001..0109`，追加 `rock5b-0001`（ASoC 日志限速）、`0002`（RGA 1.3.13 定向回移）、`0003`（VEPU2 JPEG 后端）和 `0004`（RGA2 DMA32 预检），见 [patches/linux/README](patches/linux/README) |
-| `patches/ffmpeg-rockchip/` | 固定 FFmpeg 源码的异步帧、导入 buffer 与一次性 EOS 生命周期修复 |
-| `patches/rockchip-mpp/` | 固定 MPP 源码的 VEPU2 JPEG HAL 选择修复，不伪造内核 client 能力 |
+| `patches/ffmpeg-rockchip/` | 固定 FFmpeg 源码的编码异步帧/导入 buffer 生命周期修复，以及解码 EOS/drain、背压与 flush/close 清理修复 |
+| `patches/rockchip-mpp/` | 固定 MPP 源码的 VEPU2 JPEG HAL 选择修复，以及 AV1 参考生命周期、reset 状态与必需参考校验；保留通用 slot 断言 |
 | `uboot.config` | U-Boot 配置片段：LED、NVMe/PCIe/SCSI 支持、Realtek/Gigadevice PHY |
 | `uboot-boot.ush` | 生成 `boot.scr` 的脚本：A/B 槽位选择与启动计数、读取 `haos-config.txt` 与 `cmdline.txt`、加载 `rk3588-rock-5b.dtb` 和设备树覆盖、`booti` 启动内核 |
 | `cmdline.txt` | 追加到内核命令行的内容：串口控制台 `ttyS2,1500000n8` 和 `tty0` |
@@ -53,11 +53,11 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 |------|------|------|
 | 引导 | U-Boot 2026.04 + ATF BL31 + DDR TPL，组合为 `u-boot-rockchip.bin` | `uboot.config`、`uboot-boot.ush` |
 | 内核 | Linux 6.18.58，LZ4 压缩，位于 A/B 两个 `hassos-kernel` 分区 | `configs/rock5b_defconfig`、`kernel.config` |
-| 视频编解码 | RKVENC2（H.264/H.265 编码）、RKVDEC2（H.264/H.265/VP9 解码）、IEP2、AV1 解码；新增 VEPU2 JPEG core0 后端待新镜像验收，均基于 MPP 服务框架 | 补丁系列，内核内置 |
+| 视频编解码 | RKVENC2（H.264/H.265 编码）、RKVDEC2（H.264/H.265/VP9 解码）、IEP2、AV1 解码及 VEPU2 JPEG core0；r2 正常短流已复验，r3 AV1 循环路径待验，均基于 MPP 服务框架 | 补丁系列，内核内置 |
 | 2D 加速 | RGA3 x2 + RGA2（`multi_rga`） | 补丁系列，内核内置 |
 | IOMMU | Verisilicon IOMMU 提供者和 Rockchip IOMMU | 补丁系列、`CONFIG_ROCKCHIP_IOMMU` |
 | NPU | `rknpu.ko`（lurenJBD/rk3588-rknn-core 主线移植版），设备节点是 `/dev/dri` 下的一个 `card*` 和一个 `renderD*`（编号随驱动的加载顺序变化，见「在设备上确认各项功能」），没有 `/dev/rknpu` | [`package/rknpu`](../../../package/rknpu/README)，树外模块 |
-| 用户态库 | 固定版本见下表；未加本轮修复的宿主基线已实测，修复后需另行构建和验收 | [`package`](../../../package) |
+| 用户态库 | 固定版本见下表；r2 正常短流已实测，r3 的 AV1/解码边界修复须经新镜像实机验收 | [`package`](../../../package) |
 | GPU | 主线 Panthor 驱动 Mali-G610，不使用 libmali 闭源库；系统不自带 Mesa，由容器提供。驱动编译为模块 `panthor.ko`，原因见下文 | `CONFIG_DRM_PANTHOR=m` |
 | 显示 | Rockchip VOP DRM | `CONFIG_DRM_ROCKCHIP` |
 | 风扇 | 内核 `pwm-fan` + thermal，直接使用主线 6.18 板级设备树中已有的节点，无需补丁。风扇接口是 2 针 5V DC 接口，由 PWM1（引脚 GPIO0_C0）控制 | `CONFIG_SENSORS_PWM_FAN` 等 |
@@ -211,12 +211,14 @@ OS 更新仅复用现有宿主更新工具，安装与重启分开，不改变�
 python3 -m unittest discover -s .github/tests -v
 ```
 
-2026-12-09 全仓 360 项回归通过，无失败或跳过，保留原 166 项并增加管理器相关测试；
+2026-12-09 不含管理器的正式发行树共 219 项回归通过，无失败或跳过，
+其中核心工作流 43 项、OTA/Unix 服务/Supervisor 契约 60 项、MPP AV1 36 项及 FFmpeg 解码 3 项。
+管理器分支全仓含管理器共 418 项通过（计数随并行改动增长，引用前以实际运行结果为准）；
 私有依赖另有 14 项合同测试通过。管理器覆盖真实隔离 PTY、Unix broker、认证/会话、
 WebSocket 并发握手名额、标准库 HTTP 演示、容器失败恢复与完整合成 rootfs 正反审计。
 HTTP 演示不等于真实 HTTPS/WSS，合成 AArch64 ELF 不等于交叉构建或原生导入；
 新增 56 项 SSH 专项覆盖严格公钥解析、内存两阶段事务、超时恢复及损坏记录拒绝。
-Go fixture 尚未执行；网络及真实 SSH 宿主计时守护与硬件恢复尚未完成或未板端验证。
+Go 采集器模块测试已本地离线通过，板端对照尚未执行；网络及真实 SSH 宿主计时守护与硬件恢复尚未完成或未板端验证。
 SSH 新编辑器的隔离初始页面与端口输入已在浏览器检查，未见 console 错误；原生可见
 操作区域无法打开，应用/确认/回退的点击流程与 CONFIG 冲突页面尚未完成浏览器验收。
 原有测试覆盖补丁系列及配置符号、媒体包版本与静态
@@ -387,10 +389,25 @@ Panthor 驱动编译为模块而不是内建在内核里。驱动在初始化显
 
 排查启动问题和在板子上执行验证命令都要通过串口控制台进行，连接和输入方法见下一节。
 
+## 控制台与日志复查（2026-12-09）
+
+r2 的 `ha-cli@tty1` 持续 auto-restart，复查时 `NRestarts=3275`；启动器
+`/usr/sbin/haos-cli` 为 0644，根挂载没有 noexec，缺执行位是明确故障。
+r3 仅将源码权限恢复为 0755，脚本内容不变。full CI 检查源码和最终 rootfs 启动器
+可执行且内容一致；缺文件、0644、内容漂移及源码缺执行位均有实际门禁负对照。
+`systemctl --failed` 会遗漏 auto-restart，须同时核对 unit 状态和重试计数。
+没有改板端权限、清日志、停止服务或重启；新镜像还须验证控制台与计数不再持续增长。
+
+Supervisor healthy/supported 为 true，额外安装错误来自重复安装已存在的加载项。
+两路 HDMI disconnected，HDMI 音频错误与无连接端点相符；模拟声卡已有播放/录音端点，
+但实际播放/录音未测试。无蓝牙适配器，BlueZ 按条件跳过，不据此修改驱动。
+当前 GPT 校验无错，RTC/NTP 同步；启动探测日志不作为重新分区或修时钟的依据。
+
 ## 宿主 OTA（r2 已启动，r3 正则依赖修复待构建）
 
-实机当前为 `r2`（`18.5.0.2`）；源码递增为 `r3`（`18.5.0.3`，已提交 `rock5b-manager`
-分支），不覆盖旧版本。
+实机当前为 `r2`（`18.5.0.2`）；`rock5b-port` 的发行修订为 `r3`（`18.5.0.3`），
+不覆盖旧版本。正式发行只包含 AV1、OTA、控制台修复，不含并行独立管理器；
+r3 与管理器另在 `rock5b-manager` 分支走 dev 构建。
 HA 界面 OS 升级按钮、`ha os update` 和 Supervisor `POST /os/update` 共用的 OS 下载路径
 只允许本 fork 的 Rock 5B 正式镜像。r2 实机已确认宿主服务、只读挂载与 Supervisor 接管
 日志，但 `/version` 返回 503：目标 jq 未启用 Oniguruma，版本校验使用的 `test/match`
@@ -401,13 +418,12 @@ HA 界面 OS 升级按钮、`ha os update` 和 Supervisor `POST /os/update` 共�
 `JQ_CONF_OPTS=--with-oniguruma`；host-jq 不参与宿主运行，仍可不带正则库。
 CI 同时检查最终配置以及目标 jq/libjq 的 libonig ELF 依赖、匹配 SONAME 的非空库与链接。
 回归运行真实门禁，包含缺 jq、缺依赖、断库链接、非 ELF 库及直接/间接依赖正对照。
-加入 AV1/FFmpeg 解码回归后，全仓含既有管理器测试共 418 项通过；真实配置通过实际工作流
-门禁，删去 Oniguruma 的负对照被拒绝。计数随其他并行改动增长，以实际运行结果为准。
-本轮复核真实规则与配置门禁通过：目标 jq 带 Oniguruma，缺少该配置的负对照被拒绝；
-OTA/Unix 服务/Supervisor 契约 60 项与核心工作流 42 项回归通过。
+加入 AV1/FFmpeg 解码回归后，管理器分支全仓含管理器测试共 418 项通过；真实配置通过
+实际工作流门禁，删去 Oniguruma 的负对照被拒绝。计数随其他并行改动增长，以实际运行结果为准。
 串口再次确认安装中的 r2 为 `18.5.0.2`，jq 正则退出 5，检查服务仍 failed；
-r3 已提交 `rock5b-manager` 分支并推送 fork，dev 镜像经 `rock5b-manager-build` 构建，
-尚未构建完成或刷入，不能把源码修复当作板端修复。
+r3 尚未装板，不能把源码修复当作板端修复。用户已授权复核后提交、推送到 fork 并
+构建正式完整镜像，板端安装/重启仍需另行授权；管理器分支的 dev 镜像经
+`rock5b-manager-build` 构建，同样尚未构建完成或刷入。
 实测 GitHub API 另曾返回 403 限流；新镜像仍须区分网络失败与依赖故障并复验 OTA。
 
 Core、Supervisor、官方插件的版本索引和容器镜像保持官方来源，加载项仍通过其仓库更新。
@@ -738,9 +754,9 @@ cd /mnt/data && curl -sf -m 60 -O http://<电脑IP>:8765/<文件名>
   OTA 索引及摘要核对一致。签名证书指纹记入构建信息，未独立下载完整 bundle 验签。
 - 上述旧运行不包含 FFmpeg 生命周期、VEPU2 JPEG 和 RGA2 预检修复。后续修复包含于
   r2；tempio 构建预检修正提交为 `964df5b`，触发正式 full 运行 `48274380085`。
-  本次已在使用者刷入的 r2 上完成下述实机复验，未独立重新核对该运行终态或完整发行资产。
-  r3 正则依赖修复已随 `rock5b-manager` 分支提交并推送 fork，由 `rock5b-manager-build`
-  触发 dev full 构建，终态以 CI 为准。
+  已重新核对该运行终态 success，并在使用者刷入的 r2 上完成下述实机复验；本次未独立
+  重新核对完整发行资产或 bundle 验签。r3 正式 full 已获用户授权，终态以新 CI 为准。
+  r3 与管理器另在 `rock5b-manager` 分支，由 `rock5b-manager-build` 触发 dev full 构建。
 
 ### 已在实机上确认
 
@@ -826,7 +842,8 @@ r3 工作区新增固定 MPP 的 `0002-av1d-fix-reference-lifetime-after-reset.p
 
 MPP 36 项与 FFmpeg 解码 3 项专项通过，真实完整函数及固定 public wrappers 经 ASan/UBSan
 执行，原源码负对照会失败。完整固定源码的两组 0001/0002 系列以 git/patch 零 fuzz/offset
-应用，生产媒体审计正对照通过，撤去任一 0002 均被拒绝；全仓 417 项通过，无失败或跳过。
+应用，生产媒体审计正对照通过，撤去任一 0002 均被拒绝；本次正式发行树 219 项通过，
+无失败或跳过，不混用并行管理器分支的回归计数（管理器分支全仓 418 项另见上文）。
 OBU 解析、当前帧分配、语法打包及 MPP/格式边界含替身，不能当作硬件解码验证；
 新镜像未构建或安装，r2 的循环断言仍待以下实机复验闭环。
 
@@ -839,7 +856,8 @@ OBU 解析、当前帧分配、语法打包及 MPP/格式边界含替身，不�
 测试输出位于板端 `/mnt/data/haos-validation-evd0i4gh/`，公开样本在其 `public-codecs/`；
 初次日志、复测 `retest.log`、`retest.summary.json` 及逐项 FD/库/会话证据均保留。
 复验结束无 ffmpeg 或 MPP/RGA 会话，RGA 负载为 0，温度约 49.9°C；复验内核新增日志为 0，
-Core/Supervisor 仍健康。唯一 failed unit 是上文已确认的 r2 OTA jq 依赖故障，未掩盖或清除。
+Core/Supervisor 仍健康。媒体复验时唯一 failed unit 是 r2 OTA jq 依赖故障；随后日志复查
+另发现控制台 auto-restart（不会列入 `systemctl --failed`），见「控制台与日志复查」。未掩盖或清除。
 
 ### 宿主媒体基线（2026-12-08）
 
@@ -916,9 +934,10 @@ Supervisor 平台与 RAUC 仍为替身；不代表正式 Supervisor 容器初始
 此前签名流程使用临时测试证书和隔离解包的 RAUC `1.15.1` 完成合成载荷
 verity 打包、双重验签及两套清单检查；正式 r1 后由 CI 构建发布，见上文。
 本轮未接触正式私钥、刷写或执行升级；签名仍仅由 CI 的独立 runner 使用既有 Secret。
-用户已授权提交、推送到 fork 并以 `[release:stable] [stage:full] [upstream:18.5]`
-触发正式 r2 完整构建，后续 r2 已在实机复验。构建、签名、发布及五项资产核验以实际
-CI/Release 结果为准；该授权不覆盖当前 r3 的提交、推送或新构建。
+此前授权的正式 r2 完整构建已执行，后续 r2 已在实机复验。用户现已明确授权本轮复核后
+提交、推送到 fork，并以 `[release:stable] [stage:full] [upstream:18.5]` 触发正式 r3 full。
+构建、签名、发布及五项资产核验以实际 CI/Release 结果为准；本轮不执行板端安装或重启。
+管理器分支的提交推送与 dev 构建由用户以「新分支 + 打包 workflow」另行授权。
 
 ### 尚未在实机上验证
 
@@ -1255,6 +1274,6 @@ ip -br link
 - `rock5b-dev` 中 2026-11-14 和 2026-11-15 的 dev 镜像由临时密钥签名，与当前
   证书不兼容，不要再使用，也不要基于它们做在线升级。
 - `rock5b-stable` 和 `rock5b-18.5` 中的旧镜像保留不动。当前 stable 按官方基线和
-  `ROCK5B_REVISION` 去重，同一官方 18.5 源码递增为 `rock5b-18.5-r3`（`rock5b-manager`
-  分支），不受旧标签
-  阻止或覆盖旧资产；r2 实机短流已验，r3 尚未构建，发行终态以 CI 和五项资产核验为准。
+  `ROCK5B_REVISION` 去重，同一官方 18.5 源码递增为 `rock5b-18.5-r3`，对应 `18.5.0.3`。
+  不受旧标签阻止或覆盖旧资产；r2 实机短流已验，r3 正式 full 已获授权，
+  发行终态以 CI 和五项资产核验为准，不以推送代替发布；管理器分支 dev 构建不占修订号。
