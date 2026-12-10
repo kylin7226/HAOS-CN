@@ -821,6 +821,22 @@ class ManagerArtifactAuditTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.audit_module.audit(target)
 
+    def test_users_come_from_generated_rootfs(self):
+        with self.fixture() as (_, target):
+            user_root = target.parent / "image-rootfs"
+            self.put(user_root, "etc/passwd", (target / "etc/passwd").read_bytes())
+            self.put(user_root, "etc/shadow", (target / "etc/shadow").read_bytes())
+            (target / "etc/passwd").write_bytes(b"root:x:0:0:root:/root:/bin/sh\n")
+            (target / "etc/shadow").write_bytes(b"root:!:0:0:99999:7:::\n")
+            result = self.audit_module.audit(target, user_root)
+            self.assertEqual(result["manager"], "0.1.0")
+        with self.fixture() as (_, target):
+            user_root = target.parent / "image-rootfs"
+            self.put(user_root, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n")
+            self.put(user_root, "etc/shadow", b"root:!:0:0:99999:7:::\n")
+            with self.assertRaisesRegex(ValueError, "专用非 root 用户"):
+                self.audit_module.audit(target, user_root)
+
     @contextmanager
     def disabled_fixture(self):
         with tempfile.TemporaryDirectory(prefix="manager-disabled-fixture-") as directory:
@@ -854,6 +870,14 @@ class ManagerArtifactAuditTests(unittest.TestCase):
                 path.write_bytes(path.read_bytes() + b"haos-manager:x:123:123:fixture:/:/sbin/nologin\n")
                 with self.assertRaisesRegex(ValueError, "专用用户"):
                     self.audit_module.audit(target)
+
+    def test_disabled_target_checks_generated_rootfs_user(self):
+        with self.disabled_fixture() as (_, target):
+            user_root = target.parent / "image-rootfs"
+            self.put(user_root, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\nhaos-manager:x:123:123:fixture:/:/sbin/nologin\n")
+            self.put(user_root, "etc/shadow", b"root:!:0:0:99999:7:::\nhaos-manager:!:0:0:99999:7:::\n")
+            with self.assertRaisesRegex(ValueError, "专用用户"):
+                self.audit_module.audit(target, user_root)
 
     def test_partial_install_is_not_treated_as_disabled(self):
         with self.fixture() as (_, target):

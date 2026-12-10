@@ -461,7 +461,7 @@ jobs:
             done
             test "$(readlink /mnt/output/target/usr/lib/systemd/system/multi-user.target.wants/haos-rock5b-ota.service)" = ../haos-rock5b-ota.service || {
               echo '::error::Rock 5B verified OS update service is not enabled'; fail=1; }
-            python3 .github/scripts/audit-rock5b-manager.py /mnt/output/target || {
+            python3 .github/scripts/audit-rock5b-manager.py /mnt/output/target /mnt/output/build/buildroot-fs/erofs/target || {
               echo '::error::Rock 5B host manager rootfs gate failed'; fail=1; }
             test -x /mnt/output/target/usr/bin/flock || {
               echo '::error::flock is missing for host OTA locking'; fail=1; }

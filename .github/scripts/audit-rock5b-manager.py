@@ -183,7 +183,7 @@ MANAGER_RESIDUE = (
 )
 
 
-def audit_disabled(target):
+def audit_disabled(target, user_root):
     # Option deselected: the rootfs must be byte-for-byte free of the add-on,
     # including its private dependencies, exporter, user and enabled units.
     for relative in MANAGER_RESIDUE:
@@ -194,15 +194,17 @@ def audit_disabled(target):
     if units.is_dir():
         for path in units.rglob("haos-manager*"):
             raise ValueError(f"管理器选项关闭时不得残留: {path.relative_to(target)}")
-    for name in ("etc/passwd", "etc/shadow"):
-        path = target / name
-        if path.exists() and any(line.startswith("haos-manager:") for line in path.read_text().splitlines()):
-            raise ValueError("管理器选项关闭时不得保留专用用户")
+    for root in dict.fromkeys((target, user_root)):
+        for name in ("etc/passwd", "etc/shadow"):
+            path = checked_path(root, name)
+            if path.exists() and any(line.startswith("haos-manager:") for line in path.read_text().splitlines()):
+                raise ValueError("管理器选项关闭时不得保留专用用户")
     return {"manager": "disabled", "residue": "none"}
 
 
-def audit(target):
+def audit(target, user_root=None):
     target = Path(target).absolute()
+    user_root = Path(user_root).absolute() if user_root is not None else target
     package = ROOT / "buildroot-external/package/haos-rock5b-manager"
     overlay = ROOT / "buildroot-external/board/radxa/rock5b/rootfs-overlay"
     # The manager is an opt-in add-on: the unconditional board overlay must
@@ -213,7 +215,7 @@ def audit(target):
     if (overlay / "usr/sbin/haos-rock5b-manager").exists():
         raise ValueError("板级 overlay 不得携带管理器初始化命令")
     if not checked_path(target, "usr/lib/haos-manager/haos_manager").is_dir():
-        return audit_disabled(target)
+        return audit_disabled(target, user_root)
     sources = checked_path(package, "src/haos_manager")
     modules = {source.name for source in sources.glob("*.py")}
     if not REQUIRED_MODULES <= modules:
@@ -242,11 +244,12 @@ def audit(target):
     socket_link = checked_path(target, "usr/lib/systemd/system/sockets.target.wants") / "haos-manager.socket"
     if not socket_link.is_symlink() or socket_link.readlink() != Path("../haos-manager.socket"):
         raise ValueError("管理器监听启用链接无效")
-    users = file_bytes(target, "etc/passwd").decode().splitlines()
+    # Buildroot materializes package users in the fakeroot filesystem copy.
+    users = file_bytes(user_root, "etc/passwd").decode().splitlines()
     entries = [line.split(":") for line in users if line.startswith("haos-manager:")]
     if len(entries) != 1 or len(entries[0]) != 7 or not entries[0][2].isdigit() or int(entries[0][2]) == 0 or entries[0][-1] not in ("/sbin/nologin", "/usr/sbin/nologin"):
         raise ValueError("管理网页专用非 root 用户无效")
-    shadow = file_bytes(target, "etc/shadow").decode().splitlines()
+    shadow = file_bytes(user_root, "etc/shadow").decode().splitlines()
     locked = [line.split(":")[1] for line in shadow if line.startswith("haos-manager:")]
     if len(locked) != 1 or not locked[0].startswith(("*", "!")):
         raise ValueError("管理网页系统用户未锁定")
@@ -269,8 +272,9 @@ def audit(target):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("target", type=Path)
+    parser.add_argument("user_root", type=Path, nargs="?")
     args = parser.parse_args()
-    print(json.dumps(audit(args.target), ensure_ascii=False))
+    print(json.dumps(audit(args.target, args.user_root), ensure_ascii=False))
 
 
 if __name__ == "__main__":
