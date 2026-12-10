@@ -206,7 +206,8 @@ class PatchSeriesTests(unittest.TestCase):
     OWN_PATCHES = ["rock5b-0001-ASoC-rate-limit-the-error-message-of-snd_soc_ret.patch",
                    "rock5b-0002-video-rockchip-rga-backport-1.3.13-for-RK3588.patch",
                    "rock5b-0003-media-rockchip-add-rk3588-vepu2-jpeg.patch",
-                   "rock5b-0004-video-rockchip-rga-preflight-dma32-staging.patch"]
+                   "rock5b-0004-video-rockchip-rga-preflight-dma32-staging.patch",
+                   "rock5b-0005-ALSA-rate-limit-the-unknown-ELD-version-message.patch"]
 
     def test_vendored_series_is_complete_and_in_order(self):
         patches = sorted(PATCHES.iterdir())

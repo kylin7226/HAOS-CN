@@ -1,0 +1,34 @@
+From f1c44cb8ad0c7e8512f665b91ce403cc67cab630 Mon Sep 17 00:00:00 2001
+From: kylin7226 <kylin7226@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 12:05:44 +0800
+Subject: [PATCH] ALSA: rate-limit the unknown ELD version message
+
+snd_parse_eld() prints "HDMI: Unknown ELD version 0" through dev_info()
+whenever PulseAudio opens an HDMI playback stream with no display attached.
+On Rock 5B there are two HDMI sound cards and no monitor in the common
+headless setup, so a burst of these messages reaches the serial console and
+the kernel log at every boot.
+
+Use dev_info_ratelimited() at this call site. The first report is still
+printed, while repeated probing is suppressed with the usual ratelimit
+notice. The ELD parsing result and the -EINVAL return are unchanged, so
+HDMI audio behaviour with a real monitor is not affected.
+---
+ sound/core/pcm_drm_eld.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/sound/core/pcm_drm_eld.c b/sound/core/pcm_drm_eld.c
+index 688eefc..0d50ad6 100644
+--- a/sound/core/pcm_drm_eld.c
++++ b/sound/core/pcm_drm_eld.c
+@@ -334,7 +334,7 @@ int snd_parse_eld(struct device *dev, struct snd_parsed_hdmi_eld *e,
+ 	e->eld_ver = GRAB_BITS(buf, 0, 3, 5);
+ 	if (e->eld_ver != ELD_VER_CEA_861D &&
+ 	    e->eld_ver != ELD_VER_PARTIAL) {
+-		dev_info(dev, "HDMI: Unknown ELD version %d\n", e->eld_ver);
++		dev_info_ratelimited(dev, "HDMI: Unknown ELD version %d\n", e->eld_ver);
+ 		goto out_fail;
+ 	}
+ 
+-- 
+2.53.0

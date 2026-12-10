@@ -19,7 +19,7 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 |------|------|
 | `meta` | 板级元数据、`ROCK5B_REVISION` 发行修订号和 `ROCK5B_OTA_MIN_VERSION` 最低升级版本；板名 `rock5b`，Supervisor 机型仍为 `qemuarm-64` / `aarch64` |
 | `kernel.config` | 内核配置片段，与官方基础配置合并。包含存储、网络、电源管理芯片（SPI 接口）、HDMI、USB-C、IOMMU、MPP/RGA、Panthor、风扇、NPU 依赖等选项 |
-| `patches/linux/` | 原样保留上游 ysp 的 `rk3588-fwport-0001..0109`，追加 `rock5b-0001`（ASoC 日志限速）、`0002`（RGA 1.3.13 定向回移）、`0003`（VEPU2 JPEG 后端）和 `0004`（RGA2 DMA32 预检），见 [patches/linux/README](patches/linux/README) |
+| `patches/linux/` | 原样保留上游 ysp 的 `rk3588-fwport-0001..0109`，追加 `rock5b-0001`（ASoC 日志限速）、`0002`（RGA 1.3.13 定向回移）、`0003`（VEPU2 JPEG 后端）、`0004`（RGA2 DMA32 预检）和 `0005`（ELD 提示限速），见 [patches/linux/README](patches/linux/README) |
 | `patches/ffmpeg-rockchip/` | 固定 FFmpeg 源码的编码异步帧/导入 buffer 生命周期修复，以及解码 EOS/drain、背压与 flush/close 清理修复 |
 | `patches/rockchip-mpp/` | 固定 MPP 源码的 VEPU2 JPEG HAL 选择修复，以及 AV1 参考生命周期、reset 状态与必需参考校验；保留通用 slot 断言 |
 | `uboot.config` | U-Boot 配置片段：LED、NVMe/PCIe/SCSI 支持、Realtek/Gigadevice PHY |
@@ -403,28 +403,32 @@ Supervisor healthy/supported 为 true，额外安装错误来自重复安装已�
 但实际播放/录音未测试。无蓝牙适配器，BlueZ 按条件跳过，不据此修改驱动。
 当前 GPT 校验无错，RTC/NTP 同步；启动探测日志不作为重新分区或修时钟的依据。
 
-## 宿主 OTA（r2 已启动，r3 正则依赖修复待构建）
+## 宿主 OTA（r3 已装板，r4 ELD 限速待构建）
 
-实机当前为 `r2`（`18.5.0.2`）；`rock5b-port` 的发行修订为 `r3`（`18.5.0.3`），
-不覆盖旧版本。正式发行只包含 AV1、OTA、控制台修复，不含并行独立管理器；
-r3 与管理器另在 `rock5b-manager` 分支走 dev 构建。
-HA 界面 OS 升级按钮、`ha os update` 和 Supervisor `POST /os/update` 共用的 OS 下载路径
-只允许本 fork 的 Rock 5B 正式镜像。r2 实机已确认宿主服务、只读挂载与 Supervisor 接管
-日志，但 `/version` 返回 503：目标 jq 未启用 Oniguruma，版本校验使用的 `test/match`
-不可用，定时检查服务因此失败。Core/Supervisor 仍健康；未执行真实 HA 按钮或安装。
+实机当前为 `r3`（`18.5.0.3`），已完成断电冷启动复核；`rock5b-port` 的发行修订为
+`r4`（`18.5.0.4`），不覆盖旧版本。本轮只包含 ELD 提示限速；r3 的 AV1、OTA 和
+控制台修复历史见下文。正式发行不含并行独立管理器；r3 与管理器另在 `rock5b-manager`
+分支走 dev 构建。`version.home-assistant.io/stable.json` 没有 `rock5b` 板型只会让
+Supervisor 的官方 OS 索引报 `No OS updates`，宿主 OTA 由本分支本地服务与
+`rock5b-ota.json` 驱动，不读取该索引。HA 界面 OS 升级按钮、`ha os update` 和
+Supervisor `POST /os/update` 共用的 OS 下载路径只允许本 fork 的 Rock 5B 正式镜像。
+r2 实机曾确认宿主服务、只读挂载与 Supervisor 接管日志，但 `/version` 返回 503：
+目标 jq 未启用 Oniguruma，版本校验使用的 `test/match` 不可用，定时检查服务因此失败。
+Core/Supervisor 仍健康；该阶段未执行真实 HA 按钮或安装。
 
 修复在 `rock5b_defconfig` 启用 `BR2_PACKAGE_ONIGURUMA=y`，不削弱版本或签名校验。
 固定 Buildroot `5c344b37` 的真实配置/规则已确认目标 `JQ_DEPENDENCIES` 包含 oniguruma、
 `JQ_CONF_OPTS=--with-oniguruma`；host-jq 不参与宿主运行，仍可不带正则库。
 CI 同时检查最终配置以及目标 jq/libjq 的 libonig ELF 依赖、匹配 SONAME 的非空库与链接。
 回归运行真实门禁，包含缺 jq、缺依赖、断库链接、非 ELF 库及直接/间接依赖正对照。
-加入 AV1/FFmpeg 解码回归后，管理器分支全仓含管理器测试共 418 项通过；真实配置通过
-实际工作流门禁，删去 Oniguruma 的负对照被拒绝。计数随其他并行改动增长，以实际运行结果为准。
-串口再次确认安装中的 r2 为 `18.5.0.2`，jq 正则退出 5，检查服务仍 failed；
-r3 尚未装板，不能把源码修复当作板端修复。用户已授权复核后提交、推送到 fork 并
-构建正式完整镜像，板端安装/重启仍需另行授权；管理器分支的 dev 镜像经
-`rock5b-manager-build` 构建，同样尚未构建完成或刷入。
-实测 GitHub API 另曾返回 403 限流；新镜像仍须区分网络失败与依赖故障并复验 OTA。
+加入 AV1/FFmpeg 解码回归后，管理器分支全仓含管理器测试共 418 项通过；
+计数随并行改动增长，以实际运行结果为准。真实配置通过实际工作流门禁，
+删去 Oniguruma 的负对照被拒绝。
+r3 已完成断电冷启动复核：jq 正则恢复、`/version` 返回 200、`haos-rock5b-update` ready、
+槽位 mark-good 均通过；r4 尚未构建装板，不能把源码补丁当作板端修复。
+用户已授权复核后提交、推送到 fork 并构建正式完整镜像，板端安装/重启仍需另行授权；
+管理器分支的 dev 镜像经 `rock5b-manager-build` 构建，同样尚未构建完成或刷入。
+新镜像仍须区分网络失败与依赖故障并复验 OTA。
 
 Core、Supervisor、官方插件的版本索引和容器镜像保持官方来源，加载项仍通过其仓库更新。
 `qemuarm-64` 是 Supervisor 的 Core 镜像机型，不是宿主板名 `rock5b`。官方 Supervisor
@@ -908,6 +912,17 @@ MPP 固定 `9b56348c`、librga API 1.10.6、RGA 驱动 1.3.13；没有借用容�
 
 这些补丁由既有 `BR2_GLOBAL_PATCH_DIR` 板级目录应用，固定软件版本和 109 个上游补丁
 不变。不引入 V4L2 插件或替换主线内核/NPU 驱动；正式 r1 不包含本轮修订。
+
+### 无显示器 ELD 日志限速（r3 实机后新增）
+
+r3 实机在无显示器时仍有两类重复日志：`rock5b-0001` 已限速 ASoC
+`snd_soc_dai_prepare()` 的 `-ENODEV`，但 `snd_parse_eld()` 每次探测还会用
+`dev_info()` 打印 `HDMI: Unknown ELD version 0`。新增 `rock5b-0005` 只把后者改为
+`dev_info_ratelimited()`，保留首次报告和 ratelimit 丢弃计数，不改变 ELD 解析结果或
+`-EINVAL` 返回。这里不禁用 HDMI 或 `hdmi_sound`：官方板默认启用显示与 HDMI 音频，
+禁用会改变接显示器时的既有功能，不能只靠关闭声卡解决无显示器日志问题。
+新镜像应在无显示器、PulseAudio 运行时确认 ELD 提示停止增长，并在接显示器后复验
+HDMI 音频仍可用。
 
 ### r2 发布前本地验证（历史记录）
 
