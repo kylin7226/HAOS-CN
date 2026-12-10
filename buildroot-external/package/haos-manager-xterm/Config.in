@@ -3,6 +3,6 @@ config BR2_PACKAGE_HAOS_MANAGER_XTERM
 	depends on BR2_PACKAGE_HAOS_ROCK5B_MANAGER
 	help
 	  Install the official @xterm/xterm 6.0.0 release bundles and CSS
-	  under /usr/share/haos-manager/assets. No CDN or npm is used.
+	  under /usr/share/haos-manager/vendor. No CDN or npm is used.
 
 	  https://xtermjs.org/

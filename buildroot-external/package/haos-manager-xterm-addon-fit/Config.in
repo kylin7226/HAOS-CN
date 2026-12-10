@@ -4,6 +4,6 @@ config BR2_PACKAGE_HAOS_MANAGER_XTERM_ADDON_FIT
 	select BR2_PACKAGE_HAOS_MANAGER_XTERM
 	help
 	  Install the official @xterm/addon-fit 0.11.0 browser bundles
-	  under /usr/share/haos-manager/assets. No CDN or npm is used.
+	  under /usr/share/haos-manager/vendor. No CDN or npm is used.
 
 	  https://xtermjs.org/
