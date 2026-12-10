@@ -4,7 +4,7 @@ Buildroot applies every `*.patch` here to the kernel pinned by
 `configs/rock5b_defconfig` (`BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.18.58"`),
 in filename order: the vendored `rk3588-fwport-0001` through
 `rk3588-fwport-0109`, followed by this port's own `rock5b-0001` through
-`rock5b-0004`.
+`rock5b-0005`.
 
 ## Patches of this port
 
@@ -128,6 +128,24 @@ These single-threaded mocks do not validate DMA/cache coherency, real
 exporters, concurrency or IRQ/reset quiescence. Cross compilation and board
 retests remain required, including forced RGA2 resize and counters returning
 to zero; incompatible high buffers must not be called zero-copy.
+
+`rock5b-0005-ALSA-rate-limit-the-unknown-ELD-version-message.patch`:
+`snd_parse_eld()` prints `HDMI: Unknown ELD version 0` through `dev_info()`
+when no display is attached and PulseAudio probes an HDMI sound card. With
+two HDMI cards on Rock 5B, a headless boot repeats that message in the kernel
+log and on the serial console. This patch changes only that call site to
+`dev_info_ratelimited()`: the first report is kept, repeats are suppressed,
+and the usual ratelimit notice records how many were dropped. The ELD parse
+result and `-EINVAL` return are unchanged, so real-monitor HDMI audio is not
+altered. This patch does not hide the separate `-ENODEV` from
+`snd_soc_dai_prepare()`; `rock5b-0001` already rate-limits that report.
+
+Confirm on the board, with no monitor attached and PulseAudio running:
+`dmesg | grep -c "HDMI: Unknown ELD version"` must stop growing after the
+ratelimit window, and a connected monitor must still expose HDMI audio. The
+patch applies to the pinned `sound/core/pcm_drm_eld.c` with both `git apply`
+and `patch -p1 -F0` without fuzz or offsets. A new kernel/image build and a
+board retest are still required.
 
 ## What the series provides
 
