@@ -172,6 +172,36 @@ def audit_vendor(target, lock):
                 raise ValueError(f"本地终端资源摘要不符: {name}")
 
 
+def users_table_entries(users_table):
+    if users_table is None:
+        return []
+    users_table = Path(users_table).absolute()
+    data = file_bytes(users_table.parent, users_table.name).decode()
+    entries = []
+    for line in data.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        fields = line.split(maxsplit=8)
+        if len(fields) != 9:
+            raise ValueError("Buildroot 用户表字段无效")
+        entries.append(fields)
+    return entries
+
+
+def audit_manager_users_table(users_table):
+    entries = [fields for fields in users_table_entries(users_table) if fields[0] == "haos-manager"]
+    if len(entries) != 1:
+        raise ValueError("管理网页专用非 root 用户无效")
+    _, uid, group, gid, password, home, shell, _, _ = entries[0]
+    valid_uid = uid == "-1" or uid.isdigit() and int(uid) != 0
+    valid_gid = gid == "-1" or gid.isdigit() and int(gid) != 0
+    if not (valid_uid and group == "haos-manager" and valid_gid
+            and password.startswith(("*", "!")) and shell in ("/sbin/nologin", "/usr/sbin/nologin")
+            and (home == "-" or home.startswith("/"))):
+        raise ValueError("管理网页专用非 root 用户无效")
+
+
 MANAGER_RESIDUE = (
     "usr/lib/haos-manager",
     "usr/lib/haos-manager-python",
@@ -183,7 +213,7 @@ MANAGER_RESIDUE = (
 )
 
 
-def audit_disabled(target, user_root):
+def audit_disabled(target, users_table):
     # Option deselected: the rootfs must be byte-for-byte free of the add-on,
     # including its private dependencies, exporter, user and enabled units.
     for relative in MANAGER_RESIDUE:
@@ -194,17 +224,18 @@ def audit_disabled(target, user_root):
     if units.is_dir():
         for path in units.rglob("haos-manager*"):
             raise ValueError(f"管理器选项关闭时不得残留: {path.relative_to(target)}")
-    for root in dict.fromkeys((target, user_root)):
-        for name in ("etc/passwd", "etc/shadow"):
-            path = checked_path(root, name)
-            if path.exists() and any(line.startswith("haos-manager:") for line in path.read_text().splitlines()):
-                raise ValueError("管理器选项关闭时不得保留专用用户")
+    for name in ("etc/passwd", "etc/shadow"):
+        path = checked_path(target, name)
+        if path.exists() and any(line.startswith("haos-manager:") for line in path.read_text().splitlines()):
+            raise ValueError("管理器选项关闭时不得保留专用用户")
+    if any(fields[0] == "haos-manager" for fields in users_table_entries(users_table)):
+        raise ValueError("管理器选项关闭时不得保留专用用户")
     return {"manager": "disabled", "residue": "none"}
 
 
-def audit(target, user_root=None):
+def audit(target, users_table=None):
     target = Path(target).absolute()
-    user_root = Path(user_root).absolute() if user_root is not None else target
+    users_table = Path(users_table).absolute() if users_table is not None else None
     package = ROOT / "buildroot-external/package/haos-rock5b-manager"
     overlay = ROOT / "buildroot-external/board/radxa/rock5b/rootfs-overlay"
     # The manager is an opt-in add-on: the unconditional board overlay must
@@ -215,7 +246,7 @@ def audit(target, user_root=None):
     if (overlay / "usr/sbin/haos-rock5b-manager").exists():
         raise ValueError("板级 overlay 不得携带管理器初始化命令")
     if not checked_path(target, "usr/lib/haos-manager/haos_manager").is_dir():
-        return audit_disabled(target, user_root)
+        return audit_disabled(target, users_table)
     sources = checked_path(package, "src/haos_manager")
     modules = {source.name for source in sources.glob("*.py")}
     if not REQUIRED_MODULES <= modules:
@@ -244,15 +275,18 @@ def audit(target, user_root=None):
     socket_link = checked_path(target, "usr/lib/systemd/system/sockets.target.wants") / "haos-manager.socket"
     if not socket_link.is_symlink() or socket_link.readlink() != Path("../haos-manager.socket"):
         raise ValueError("管理器监听启用链接无效")
-    # Buildroot materializes package users in the fakeroot filesystem copy.
-    users = file_bytes(user_root, "etc/passwd").decode().splitlines()
-    entries = [line.split(":") for line in users if line.startswith("haos-manager:")]
-    if len(entries) != 1 or len(entries[0]) != 7 or not entries[0][2].isdigit() or int(entries[0][2]) == 0 or entries[0][-1] not in ("/sbin/nologin", "/usr/sbin/nologin"):
-        raise ValueError("管理网页专用非 root 用户无效")
-    shadow = file_bytes(user_root, "etc/shadow").decode().splitlines()
-    locked = [line.split(":")[1] for line in shadow if line.startswith("haos-manager:")]
-    if len(locked) != 1 or not locked[0].startswith(("*", "!")):
-        raise ValueError("管理网页系统用户未锁定")
+    # Buildroot deletes the fakeroot copy after packaging; its users table remains.
+    if users_table is not None:
+        audit_manager_users_table(users_table)
+    else:
+        users = file_bytes(target, "etc/passwd").decode().splitlines()
+        entries = [line.split(":") for line in users if line.startswith("haos-manager:")]
+        if len(entries) != 1 or len(entries[0]) != 7 or not entries[0][2].isdigit() or int(entries[0][2]) == 0 or entries[0][-1] not in ("/sbin/nologin", "/usr/sbin/nologin"):
+            raise ValueError("管理网页专用非 root 用户无效")
+        shadow = file_bytes(target, "etc/shadow").decode().splitlines()
+        locked = [line.split(":")[1] for line in shadow if line.startswith("haos-manager:")]
+        if len(locked) != 1 or not locked[0].startswith(("*", "!")):
+            raise ValueError("管理网页系统用户未锁定")
     for name in ("mnt/data/haos-manager/private/admin.json", "mnt/data/haos-manager/web/tls.key"):
         if checked_path(target, name).exists():
             raise ValueError("镜像不得携带管理器默认凭据")
@@ -272,9 +306,9 @@ def audit(target, user_root=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("target", type=Path)
-    parser.add_argument("user_root", type=Path, nargs="?")
+    parser.add_argument("users_table", type=Path, nargs="?")
     args = parser.parse_args()
-    print(json.dumps(audit(args.target, args.user_root), ensure_ascii=False))
+    print(json.dumps(audit(args.target, args.users_table), ensure_ascii=False))
 
 
 if __name__ == "__main__":

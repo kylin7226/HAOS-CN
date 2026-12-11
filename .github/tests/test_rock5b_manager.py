@@ -821,21 +821,26 @@ class ManagerArtifactAuditTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.audit_module.audit(target)
 
-    def test_users_come_from_generated_rootfs(self):
+    def test_users_come_from_buildroot_users_table(self):
         with self.fixture() as (_, target):
-            user_root = target.parent / "image-rootfs"
-            self.put(user_root, "etc/passwd", (target / "etc/passwd").read_bytes())
-            self.put(user_root, "etc/shadow", (target / "etc/shadow").read_bytes())
+            users_table = target.parent / "full_users_table.txt"
+            users_table.write_text("root -1 root -1 * /root /bin/sh - root\n"
+                                   "haos-manager -1 haos-manager -1 * - /sbin/nologin - Host manager\n")
             (target / "etc/passwd").write_bytes(b"root:x:0:0:root:/root:/bin/sh\n")
             (target / "etc/shadow").write_bytes(b"root:!:0:0:99999:7:::\n")
-            result = self.audit_module.audit(target, user_root)
+            result = self.audit_module.audit(target, users_table)
             self.assertEqual(result["manager"], "0.1.0")
-        with self.fixture() as (_, target):
-            user_root = target.parent / "image-rootfs"
-            self.put(user_root, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\n")
-            self.put(user_root, "etc/shadow", b"root:!:0:0:99999:7:::\n")
-            with self.assertRaisesRegex(ValueError, "专用非 root 用户"):
-                self.audit_module.audit(target, user_root)
+        invalid_tables = {
+            "missing": "root -1 root -1 * /root /bin/sh - root\n",
+            "root uid": "haos-manager 0 haos-manager 0 * - /sbin/nologin - Host manager\n",
+            "shell": "haos-manager -1 haos-manager -1 * - /bin/sh - Host manager\n",
+            "unlocked": "haos-manager -1 haos-manager -1 =password - /sbin/nologin - Host manager\n",
+        }
+        for name, table in invalid_tables.items():
+            with self.subTest(case=name), self.fixture() as (_, target):
+                (target.parent / "full_users_table.txt").write_text(table)
+                with self.assertRaisesRegex(ValueError, "专用非 root 用户"):
+                    self.audit_module.audit(target, target.parent / "full_users_table.txt")
 
     @contextmanager
     def disabled_fixture(self):
@@ -871,13 +876,17 @@ class ManagerArtifactAuditTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "专用用户"):
                     self.audit_module.audit(target)
 
-    def test_disabled_target_checks_generated_rootfs_user(self):
+    def test_disabled_target_checks_buildroot_users_table(self):
         with self.disabled_fixture() as (_, target):
-            user_root = target.parent / "image-rootfs"
-            self.put(user_root, "etc/passwd", b"root:x:0:0:root:/root:/bin/sh\nhaos-manager:x:123:123:fixture:/:/sbin/nologin\n")
-            self.put(user_root, "etc/shadow", b"root:!:0:0:99999:7:::\nhaos-manager:!:0:0:99999:7:::\n")
+            users_table = target.parent / "full_users_table.txt"
+            users_table.write_text("root -1 root -1 * /root /bin/sh - root\n")
+            self.assertEqual(self.audit_module.audit(target, users_table)["manager"], "disabled")
+        with self.disabled_fixture() as (_, target):
+            users_table = target.parent / "full_users_table.txt"
+            users_table.write_text("root -1 root -1 * /root /bin/sh - root\n"
+                                   "haos-manager -1 haos-manager -1 * - /sbin/nologin - Host manager\n")
             with self.assertRaisesRegex(ValueError, "专用用户"):
-                self.audit_module.audit(target, user_root)
+                self.audit_module.audit(target, users_table)
 
     def test_partial_install_is_not_treated_as_disabled(self):
         with self.fixture() as (_, target):
