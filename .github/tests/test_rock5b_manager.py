@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -375,10 +376,86 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("must-not-be-logged", text)
                 self.assertNotIn("fixture-only-password", text)
                 self.assertNotIn(grant["ticket"], text)
+                events = [(json.loads(line)["operation"], json.loads(line)["success"]) for line in text.splitlines()]
+                self.assertIn(("auth.login", True), events)
+                self.assertIn(("auth.login", False), events)
+                self.assertIn(("terminal.grant", True), events)
+                self.assertIn(("terminal.grant", False), events)
                 with self.assertRaises(ValueError):
                     await call("arbitrary.shell", {"command": "rm"})
                 with self.assertRaises(ValueError):
                     await call([], {})
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_stale_owned_socket_is_replaced_but_regular_file_rejected(self):
+        import socket
+        from haos_manager.broker import Broker
+        class Operations:
+            async def dispatch(self, operation, params):
+                return {"ok": True}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            atomic_json(root / "admin.json", password_record("admin", "fixture-only-password"))
+            path = root / "broker.sock"
+            stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            stale.bind(str(path))
+            stale.close()
+            self.assertTrue(stat.S_ISSOCK(path.lstat().st_mode))
+            broker = Broker(root, os.geteuid(), Operations(), fixture=True)
+            task = asyncio.create_task(broker.start(str(path)))
+            try:
+                for _ in range(100):
+                    if broker.server:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertTrue(stat.S_ISSOCK(path.lstat().st_mode))
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            path.unlink(missing_ok=True)
+            path.write_text("not a socket")
+            broker = Broker(root, os.geteuid(), Operations(), fixture=True)
+            with self.assertRaisesRegex(ValueError, "socket"):
+                await broker.start(str(path))
+            self.assertEqual(path.read_text(), "not a socket")
+
+
+    async def test_recent_audit_is_bounded_redacted_and_exposed_in_snapshot(self):
+        from haos_manager.broker import Broker
+        from haos_manager.protocol import rpc
+
+        class Operations:
+            async def dispatch(self, operation, params):
+                return {"host": {}, "settings": {"version": "0.1.0"}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            broker = Broker(root, os.geteuid(), Operations(), fixture=True)
+            path = str(root / "broker.sock")
+            task = asyncio.create_task(broker.start(path))
+            try:
+                for _ in range(100):
+                    if broker.server:
+                        break
+                    await asyncio.sleep(0.01)
+
+                async def call(operation, params=None):
+                    return await rpc(path, operation, params, uid=os.geteuid())
+
+                for index in range(60):
+                    broker.audit(f"op{index}", index % 2 == 0)
+                recent = broker.recent_audit()
+                self.assertEqual(len(recent), 50)
+                self.assertEqual(recent[0]["operation"], "op10")
+                self.assertEqual(recent[-1]["operation"], "op59")
+                self.assertEqual(recent[-1]["status"], "failure")
+                for record in recent:
+                    self.assertEqual(set(record), {"time", "operation", "status", "target", "reason"})
+                snapshot = await call("snapshot")
+                self.assertEqual(snapshot["settings"]["audit"], recent)
+                self.assertNotIn("password", json.dumps(snapshot))
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
@@ -424,6 +501,24 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
             entry = tasks.submit("config.apply", rejected)
             await asyncio.gather(*list(tasks.runners))
             self.assertEqual(tasks.get(entry["id"])["status"], "failure")
+
+    async def test_unexpected_exception_and_malformed_result_do_not_stay_running(self):
+        from haos_manager.tasks import Tasks
+        with tempfile.TemporaryDirectory() as directory:
+            audits = []
+            tasks = Tasks(directory, lambda op, success: audits.append((op, success)))
+            async def crash():
+                raise RuntimeError("private-unexpected-detail")
+            entry = tasks.submit("config.apply", crash)
+            await asyncio.gather(*list(tasks.runners))
+            self.assertEqual(tasks.get(entry["id"])["status"], "unknown")
+            self.assertNotIn("private-unexpected-detail", (Path(directory) / "tasks.json").read_text())
+            async def malformed():
+                return ["not", "a", "dict"]
+            entry = tasks.submit("container.rebuild", malformed)
+            await asyncio.gather(*list(tasks.runners))
+            self.assertEqual(tasks.get(entry["id"])["status"], "unknown")
+            self.assertEqual(audits, [("config.apply", False), ("container.rebuild", False)])
 
 
 class WebSessionResponseTests(unittest.IsolatedAsyncioTestCase):
@@ -485,6 +580,77 @@ class WebSessionResponseTests(unittest.IsolatedAsyncioTestCase):
             request.cookies = {COOKIE: token}
             request.headers = {"X-CSRF-Token": "invalid"}
             self.assertEqual((await boundary(request, handler)).status, 403)
+
+
+    async def test_terminal_grant_reserves_local_ticket_first_and_rolls_back(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+        from haos_manager.webapi import WebAPI, COOKIE
+        api = WebAPI({})
+        token, entry = api.sessions.create()
+        request = SimpleNamespace(cookies={COOKIE: token}, headers={"X-CSRF-Token": entry["csrf"]},
+                                  content_type="application/json",
+                                  json=AsyncMock(return_value={"target": "host", "confirm": True}))
+        web = SimpleNamespace(json_response=lambda data, status=200: SimpleNamespace(data=data, status=status))
+        aiohttp = SimpleNamespace(web=web)
+
+        calls = []
+
+        async def spy(operation, params=None):
+            calls.append(operation)
+            return {"ticket": "broker-ticket"}
+
+        api.call = spy
+        api.sessions.grant = Mock(side_effect=ValueError("授权会话无效或数量超限"))
+        with patch.dict(sys.modules, {"aiohttp": aiohttp}):
+            with self.assertRaises(ValueError):
+                await api.terminal_grant(request)
+        self.assertEqual(calls, [])  # local grant failed -> broker never issued a ticket
+        self.assertEqual(api.terminal_grants, {})
+
+        api.sessions.grant = Sessions.grant.__get__(api.sessions)
+
+        async def failing(operation, params=None):
+            raise ValueError("broker unavailable")
+
+        api.call = failing
+        with patch.dict(sys.modules, {"aiohttp": aiohttp}):
+            with self.assertRaises(ValueError):
+                await api.terminal_grant(request)
+        self.assertEqual(api.sessions.tickets, {})  # broker failed -> local ticket rolled back
+        self.assertEqual(api.terminal_grants, {})
+
+        api.call = spy
+        with patch.dict(sys.modules, {"aiohttp": aiohttp}):
+            response = await api.terminal_grant(request)
+        self.assertEqual(len(api.sessions.tickets), 1)
+        self.assertEqual(len(api.terminal_grants), 1)
+        self.assertEqual(response.data["ticket"], next(iter(api.terminal_grants)))
+        self.assertEqual(api.terminal_grants[response.data["ticket"]]["broker"], "broker-ticket")
+
+
+class CliPasswordTests(unittest.TestCase):
+    def test_passwd_verifies_old_updates_record_and_rejects_bad_input(self):
+        from haos_manager import cli
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "private").mkdir()
+            atomic_json(root / "private/admin.json", password_record("admin", "old-password-123"))
+            with patch.object(cli, "ROOT", root), \
+                    patch.object(cli.getpass, "getpass", side_effect=["old-password-123", "new-password-456", "new-password-456"]):
+                cli.change_password()
+            updated = private_json(root / "private/admin.json")
+            self.assertTrue(verify_password(updated, "admin", "new-password-456"))
+            self.assertFalse(verify_password(updated, "admin", "old-password-123"))
+            with patch.object(cli, "ROOT", root), \
+                    patch.object(cli.getpass, "getpass", side_effect=["wrong-password-xx", "new-password-789", "new-password-789"]):
+                with self.assertRaises(ValueError):
+                    cli.change_password()
+            self.assertTrue(verify_password(private_json(root / "private/admin.json"), "admin", "new-password-456"))
+            with patch.object(cli, "ROOT", root), \
+                    patch.object(cli.getpass, "getpass", side_effect=["new-password-456", "new-password-456", "new-password-456"]):
+                with self.assertRaises(ValueError):
+                    cli.change_password()
 
 
 class RuntimeDependencyTests(unittest.TestCase):
@@ -598,6 +764,41 @@ class ManagerArtifactAuditTests(unittest.TestCase):
             self.assertEqual(result["aiohttp"], "3.14.5")
             self.assertEqual(result["exporter_sha256"], hashlib.sha256(self.elf()).hexdigest())
             self.assertEqual(result["hardware"], "not board verified")
+
+    def test_unsafe_web_assets_and_unregistered_vendor_entries_rejected(self):
+        cases = [
+            ("assets/index.html", b'<script>alert(1)</script>', "外部资源、内联脚本或内联事件"),
+            ("assets/index.html", b'<a href="https://evil.invalid/">x</a>', "外部资源、内联脚本或内联事件"),
+            ("assets/index.html", b'<button onclick="alert(1)">x</button>', "外部资源、内联脚本或内联事件"),
+            ("assets/index.html", b'<div style="color:red">x</div>', "外部资源、内联脚本或内联事件"),
+            ("assets/app.js", b'\neval("x");\n', "动态执行或危险 DOM 写入"),
+            ("assets/app.js", b'\ndocument.body.innerHTML = "x";\n', "动态执行或危险 DOM 写入"),
+            ("assets/style.css", b'\n@import url("https://evil.invalid/x.css");\n', "样式存在外部资源引用"),
+        ]
+        for relative, payload, pattern in cases:
+            with self.subTest(relative=relative, payload=payload), self.fixture() as (root, target):
+                package = root / "buildroot-external/package/haos-rock5b-manager"
+                if relative.startswith("assets/"):
+                    name = relative.split("/", 1)[1]
+                    if payload.startswith(b"\n"):
+                        for base in (package / relative, target / "usr/share/haos-manager" / name):
+                            base.write_bytes(base.read_bytes() + payload)
+                    else:
+                        self.put(package, relative, payload)
+                        self.put(target, "usr/share/haos-manager/" + name, payload)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    self.audit_module.audit(target)
+        for operation in ("extra-file", "extra-dir", "hidden-file"):
+            with self.subTest(operation=operation), self.fixture() as (_, target):
+                vendor = target / "usr/share/haos-manager/vendor"
+                if operation == "extra-file":
+                    self.put(vendor, "extra.js", b"unexpected")
+                elif operation == "extra-dir":
+                    (vendor / "extra").mkdir()
+                else:
+                    self.put(vendor, ".hidden", b"unexpected")
+                with self.assertRaisesRegex(ValueError, "未登记"):
+                    self.audit_module.audit(target)
 
     def test_missing_source_module_and_empty_glob_are_rejected(self):
         for name in ("broker.py", "cli.py", None):

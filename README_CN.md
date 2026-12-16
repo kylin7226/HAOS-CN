@@ -121,18 +121,22 @@
 
 ## 🖥️ Radxa Rock 5B (RK3588)
 
-Rock 5B 的适配在分支 `rock5b-port` 上开发，镜像发布在
-[Releases](https://github.com/kylin7226/HAOS-CN/releases)（`rock5b-dev` 为开发版，
-`rock5b-stable` 为稳定版）。适配内容、构建方法、刷写步骤和当前验证状态见
-[Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
+Rock 5B 的适配在分支 `rock5b-port` 上开发，可选宿主管理界面在 `rock5b-manager`
+分支，镜像发布在 [Releases](https://github.com/kylin7226/HAOS-CN/releases)
+（`rock5b-dev` 为开发版，`rock5b-stable` 为稳定版）。适配内容、构建方法、刷写步骤
+和当前验证状态见 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
-> 实机已确认启动、有线网络、Home Assistant Core 和风扇转动；GPU 仅完成初始化，未验渲染。
-> 媒体实测仅限 Frigate 自带 FFmpeg 6.0：H.264 768×432@12fps（检测 5fps）、同尺寸 RGA
-> filter/session（**非真正缩放**）、NPU 推理约 33ms（Core0 25–59%，使用 `/dev/dri/card2`，
-> 无 `/dev/rknpu`）。宿主 FFmpeg/MPP/RGA、HEVC/VP9/AV1、编码、2K/4K、10bit 和 RAUC
-> 在线升级仍未实测。媒体升级与内核 RGA 1.3.13 定向回移尚未编译；签名已拆至独立 runner，
-> 滚动发布使用每次构建独立的资产和校验清单，新流程未运行 CI。fork 尚未接入 Supervisor 的
-> OS 自动更新索引。固定版本及必验的 1080p/2K/4K30 矩阵见板级说明，请谨慎使用。
+> 实机当前为正式 r3（18.5.0.3），已完成断电冷启动复核：jq 正则恢复、`/version` 返回 200、
+> `haos-rock5b-update` ready、槽位 mark-good；`rock5b-port` 的 r4（ELD 提示限速）源码尚未
+> 构建装板，实机 OTA 升级/回滚仍未验证。媒体实测证据来自 r2：宿主 FFmpeg 8.1.3 的
+> H.264/HEVC 三分辨率编解码、RGA 缩放和 MJPEG 共 28 条硬件链路、72 项检查通过；四个
+> VP9/AV1 8/10bit 小样本另通过 32 项检查，但 AV1 10bit 循环输入曾出现 MPP 断言，r3 的
+> AV1/解码边界修复尚未实机复验。GPU 渲染、AFBC、高分辨率 10bit、并发、长稳及实机
+> OTA/回滚仍未验证。媒体升级与内核 RGA 定向回移已随 r2 构建发布；签名使用独立 runner，
+> 滚动发布使用每次构建独立的资产和校验清单，CI 已实际运行；fork 尚未接入 Supervisor 的
+> OS 自动更新索引。可选宿主管理器外挂仅在选中 `BR2_PACKAGE_HAOS_ROCK5B_MANAGER` 时打包，
+> dev 镜像由 `rock5b-manager-build` 构建，尚未板端验证。固定版本及必验的 1080p/2K/4K30
+> 矩阵见板级说明，请谨慎使用。
 
 ---
 

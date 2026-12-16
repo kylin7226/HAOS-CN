@@ -59,6 +59,41 @@ class Broker:
             if fd >= 0:
                 os.close(fd)
 
+    def recent_audit(self, limit=50):
+        # Bounded read-only tail of the current audit log. Entries already contain
+        # only time/operation/success; no secret ever reaches the browser.
+        path = self.state_dir / "audit.jsonl"
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            return []
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or info.st_size > 2 * 1024 * 1024):
+                return []
+            with os.fdopen(fd, "rb") as stream:
+                fd = -1
+                stream.seek(max(0, info.st_size - 65536))
+                data = stream.read(65536)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        lines = data.decode("utf-8", "replace").splitlines()
+        if info.st_size > 65536:
+            lines = lines[1:]
+        entries = []
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and isinstance(record.get("operation"), str):
+                entries.append({"time": record.get("time"), "operation": record["operation"],
+                                "status": "success" if record.get("success") is True else "failure",
+                                "target": "host", "reason": ""})
+        return entries[-limit:]
+
     async def handle(self, reader, writer):
         if peer_uid(writer.get_extra_info("socket")) != self.client_uid or self.clients >= 12:
             writer.close()
@@ -76,6 +111,7 @@ class Broker:
                 result = {"initialized": (self.state_dir / "admin.json").is_file()}
             elif operation == "auth.login":
                 result = await self.authenticate(params)
+                self.audit("auth.login", True)
             elif operation == "terminal.grant":
                 if params.get("confirm") is not True:
                     raise ValueError("必须明确确认 ROOT 风险")
@@ -89,6 +125,7 @@ class Broker:
                     raise ValueError("终端目标无效")
                 ticket = secrets.token_urlsafe(32)
                 self.tickets[ticket] = {"target": target, "expires": time.monotonic() + 30}
+                self.audit("terminal.grant", True)
                 result = {"ticket": ticket}
             elif operation == "terminal.open":
                 grant = self.tickets.pop(params.get("ticket"), None)
@@ -121,13 +158,15 @@ class Broker:
                     result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
                     if operation == "snapshot":
                         result = {**result, "tasks": self.tasks.list()}
+                        if isinstance(result.get("settings"), dict):
+                            result["settings"] = {**result["settings"], "audit": self.recent_audit()}
                 else:
                     result = {"task": self.tasks.submit(operation, lambda: self.operations.dispatch(operation, params))}
             else:
                 raise ValueError("维护动作不受支持")
             await send_message(writer, {"result": result})
         except (ValueError, OSError, TimeoutError, KeyError, TypeError):
-            if isinstance(operation, str) and (operation in OPERATIONS or operation.startswith("terminal.")):
+            if isinstance(operation, str) and (operation == "auth.login" or operation in OPERATIONS or operation.startswith("terminal.")):
                 self.audit(operation, False)
             try:
                 await send_message(writer, {"error": "动作被拒绝、超时或服务不可用；请核对参数及宿主日志"})
@@ -144,6 +183,14 @@ class Broker:
         info = os.stat(self.state_dir, follow_symlinks=False)
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError("维护数据目录权限无效")
+        try:
+            stale = os.lstat(path)
+        except FileNotFoundError:
+            stale = None
+        if stale is not None:
+            if not stat.S_ISSOCK(stale.st_mode) or stale.st_uid != os.geteuid():
+                raise ValueError("维护 socket 路径被非 socket 或非所有者占用")
+            os.unlink(path)
         self.tasks = Tasks(self.state_dir, self.audit)
         self.server = await asyncio.start_unix_server(self.handle, path, limit=MAX_MESSAGE + 1)
         os.chmod(path, 0o660)

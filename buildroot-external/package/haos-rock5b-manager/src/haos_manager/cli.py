@@ -13,7 +13,7 @@ import socket
 import subprocess
 import sys
 
-from .auth import atomic_json, password_record
+from .auth import atomic_json, password_record, private_json, verify_password
 
 ROOT = Path("/mnt/data/haos-manager")
 
@@ -130,9 +130,25 @@ def initialize():
     print("初始化完成；请带外核对独立 TLS 指纹，然后在本地显式启动 haos-manager.socket。未自动启动或重启 HA。")
 
 
+def change_password():
+    path = ROOT / "private/admin.json"
+    record = private_json(path)
+    username = record["username"]
+    old = getpass.getpass(f"当前密码（{username}）：")
+    if not verify_password(record, username, old):
+        raise ValueError("当前密码无效")
+    new = getpass.getpass("新密码（至少 12 字符）：")
+    if new != getpass.getpass("再次输入新密码："):
+        raise ValueError("密码不一致")
+    if new == old:
+        raise ValueError("新密码不得与旧密码相同")
+    atomic_json(path, password_record(username, new))
+    print("密码已更新。现有网页会话在到期前仍有效，请主动退出登录；未重启任何服务。")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="haos-rock5b-manager")
-    parser.add_argument("command", choices=("init", "restore", "check-deps", "broker", "web", "demo"))
+    parser.add_argument("command", choices=("init", "restore", "check-deps", "broker", "web", "demo", "passwd"))
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--demo-vendor", type=Path, help="仅隔离演示使用的已核验本地终端资源目录")
     args = parser.parse_args()
@@ -153,6 +169,8 @@ def main():
         raise ValueError("此操作仅允许宿主本地 root")
     if args.command == "init":
         initialize()
+    elif args.command == "passwd":
+        change_password()
     elif args.command == "restore":
         if (ROOT / "web/config.json").exists():
             restore_listener(json.loads((ROOT / "web/config.json").read_text()))

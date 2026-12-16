@@ -4,7 +4,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import time
@@ -40,7 +39,7 @@ class Hardware:
                   "max_khz": int(self._read(path / "scaling_max_freq")),
                   "hardware_min_khz": int(self._read(path / "cpuinfo_min_freq")),
                   "hardware_max_khz": int(self._read(path / "cpuinfo_max_freq")),
-                  "readonly": os.geteuid() != 0, "reason": "volatile sysfs; board behavior not verified"}
+                  "readonly": True, "reason": "CPU runtime writes disabled in production until persistent recovery and board verification"}
         try:
             result["available_frequencies"] = [int(v) for v in self._read(path / "scaling_available_frequencies").split()]
         except FileNotFoundError:
@@ -123,10 +122,13 @@ class Hardware:
 
     def preview(self, service: str, changes: dict) -> dict:
         if service == "cpu":
+            if not self.fixture:
+                fields(changes, {"policy", "governor", "min_khz", "max_khz"}, {"policy"})
+                return readonly("CPU runtime writes are disabled in production until persistent recovery and board verification")
             policy, new = self._validate_cpu(changes)
             return {"ok": True, "service": service, "changes": {"policy": policy["id"], **new},
                     "revision": self.revision(policy), "readonly": False,
-                    "reason": "volatile; restores old limits if readback fails; not persistent"}
+                    "reason": "fixture only; volatile; restores old limits if readback fails; not persistent"}
         if service == "mpp":
             fields(changes, {"enabled", "authorized", "ttl"}, {"enabled", "authorized", "ttl"})
             if type(changes["enabled"]) is not bool or changes["authorized"] is not True:
@@ -139,20 +141,6 @@ class Hardware:
             return readonly("GPU/fan tuning not board verified")
         raise Rejected("unsupported hardware configuration")
 
-    def _write_cpu(self, name: str, values: dict):
-        path = self.CPU_ROOT / text(name, r"policy[0-9]{1,3}", 10)
-        if not path.resolve().is_relative_to(Path("/sys/devices/system/cpu")):
-            raise Rejected("unexpected sysfs policy path")
-        current = self._cpu(path)
-        # Raise max before min when moving the whole interval upward; otherwise min first.
-        order = ("max_khz", "min_khz") if values["min_khz"] > current["max_khz"] else ("min_khz", "max_khz")
-        files = {"min_khz": "scaling_min_freq", "max_khz": "scaling_max_freq", "governor": "scaling_governor"}
-        for key in (*order, "governor"):
-            (path / files[key]).write_text(str(values[key]))
-        actual = self._cpu(path)
-        if any(actual[key] != value for key, value in values.items()):
-            raise Rejected("CPU readback mismatch")
-
     def apply(self, service: str, changes: dict, revision=None) -> dict:
         preview = self.preview(service, changes)
         if preview.get("readonly"):
@@ -164,22 +152,11 @@ class Hardware:
             self._mpp = ({"deadline": self.clock() + changes["ttl"]} if changes["enabled"] else None)
             return {"ok": True, "fixture": True, "enabled": self._mpp is not None,
                     "restores_old_value": True}
+        if not self.fixture:
+            return readonly("CPU runtime writes are disabled in production until persistent recovery and board verification")
         policy, new = self._validate_cpu(changes)
         if revision != self.revision(policy):
             raise Rejected("stale CPU policy revision")
-        old = {key: policy[key] for key in new}
-        if self.fixture:
-            next(p for p in self._cpus if p["id"] == policy["id"]).update(new)
-        else:
-            if os.geteuid() != 0:
-                return readonly("CPU writes require the root broker")
-            try:
-                self._write_cpu(policy["id"], new)
-            except (OSError, Rejected):
-                try:
-                    self._write_cpu(policy["id"], old)
-                except (OSError, Rejected):
-                    return {"ok": False, "reason": "CPU write failed; old limits could not be verified", "restored": False}
-                return {"ok": False, "reason": "CPU write/readback failed; old limits restored", "restored": True}
-        return {"ok": True, "fixture": self.fixture, "policy": policy["id"], "values": new,
+        next(p for p in self._cpus if p["id"] == policy["id"]).update(new)
+        return {"ok": True, "fixture": True, "policy": policy["id"], "values": new,
                 "persistent": False}

@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import signal
+import subprocess
 
 from .containers import Containers, _gather
 from .hardware import Hardware
@@ -48,6 +50,8 @@ class Operations:
     OTA_VERSION = r"(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.[1-9][0-9]{0,5}"
     CORE_OPTIONS = {"boot", "watchdog", "backups_exclude_database", "duplicate_log_file"}
     OTA_BINARY = "/usr/sbin/haos-rock5b-update"
+    MANAGER_VERSION = "0.1.0"
+    TLS_CERT = "/mnt/data/haos-manager/web/tls.crt"
 
     def __init__(self, state_dir: Path, fixture: bool = False):
         if type(fixture) is not bool:
@@ -241,11 +245,13 @@ class Operations:
             output = await self.runner.run(["/usr/bin/ha", "core", "logs", f"--lines={lines}", "--no-progress"], timeout=15)
         else:
             output = await self.runner.run([*self.LOGS[source], f"--lines={lines}"], timeout=10)
-        safe = redact(output).splitlines()[-lines:]
+        raw = redact(output).splitlines()
+        truncated = len(raw) > lines
+        safe = raw[-lines:]
         # Literal local matching only; never interpolate the filter into argv or regex.
         safe = [row for row in safe if needle in row]
         return {"ok": True, "source": source, "lines": safe, "filter": needle,
-                "redacted": True, "truncated": len(safe) == lines}
+                "redacted": True, "truncated": truncated}
 
     async def _ha(self, params):
         fields(params, {"target", "action", "version", "slug", "options", "lines"}, {"target", "action"})
@@ -363,7 +369,7 @@ class Operations:
                 actual = await self._cli_data(info_argv)
                 state = await self._managed_state(target, actual, slug)
                 running = state.get("Running") is True and not state.get("Paused") and not state.get("Restarting")
-                healthy = state.get("Health", {}).get("Status") not in {"unhealthy", "starting"}
+                healthy = (state.get("Health") or {}).get("Status") not in {"unhealthy", "starting"}
                 proven = False
                 if action == "update":
                     proven = actual.get("version") == desired and running and healthy
@@ -452,8 +458,8 @@ class Operations:
         if action == "install":
             try:
                 await self._ota_install(version)
-            except TimeoutError:
-                return self._unknown("OTA install timed out; RAUC outcome unknown; inspect status, never auto-retry/reboot")
+            except (TimeoutError, Rejected, OSError, ValueError, subprocess.SubprocessError):
+                return self._unknown("OTA install outcome unknown; inspect RAUC/pending status, never auto-retry/reboot")
         try:
             output = await self.ota_runner.run([self.OTA_BINARY, "check" if action == "check" else "status"], timeout=60 if action == "check" else 5)
             data = json.loads(output)
@@ -482,6 +488,102 @@ class Operations:
             if action == "install":
                 return self._unknown("OTA install returned but status readback unavailable; inspect RAUC/pending state")
             raise Rejected("existing OTA status/check unavailable; no successful check/status evidence")
+
+    @staticmethod
+    def _uptime():
+        try:
+            with Path("/proc/uptime").open() as stream:
+                seconds = int(float(stream.read(64).split()[0]))
+        except (OSError, ValueError, IndexError):
+            return None
+        days, rest = divmod(seconds, 86400)
+        hours, rest = divmod(rest, 3600)
+        parts = ([f"{days} 天"] if days else []) + ([f"{hours} 小时"] if hours else []) + [f"{rest // 60} 分钟"]
+        return " ".join(parts)
+
+    @staticmethod
+    def _default_gateway():
+        try:
+            with Path("/proc/net/route").open() as stream:
+                lines = stream.read(4096).splitlines()
+        except OSError:
+            return None
+        for line in lines[1:]:
+            columns = line.split()
+            if len(columns) >= 3 and columns[1] == "00000000":
+                try:
+                    return str(ipaddress.IPv4Address(int(columns[2], 16).to_bytes(4, "little")))
+                except ValueError:
+                    return None
+        return None
+
+    @staticmethod
+    def _resolv_dns():
+        try:
+            with Path("/etc/resolv.conf").open() as stream:
+                content = stream.read(4096)
+        except OSError:
+            return None
+        servers = [parts[1] for line in content.splitlines()
+                   if (parts := line.split()) and parts[0] == "nameserver" and len(parts) >= 2]
+        return ", ".join(servers[:4]) or None
+
+    async def _network(self):
+        try:
+            data = json.loads(await self.runner.run(["/sbin/ip", "-json", "address", "show"], timeout=5))
+        except (Rejected, OSError, TimeoutError, ValueError, TypeError):
+            return []
+        if not isinstance(data, list):
+            return []
+        gateway, dns = self._default_gateway(), self._resolv_dns()
+        rows = []
+        for item in data[:64]:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("ifname")
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", name):
+                continue
+            addresses = [f"{entry['local']}/{entry.get('prefixlen')}" for entry in item.get("addr_info", [])
+                         if isinstance(entry, dict) and entry.get("local")]
+            rows.append({"name": name, "status": str(item.get("operstate") or "unknown").lower(),
+                         "addresses": ", ".join(addresses) or None, "gateway": gateway,
+                         "dns": dns, "source": "ip -json address"})
+        return rows
+
+    async def _slot(self):
+        # Read-only RAUC status; the booted slot schema is not board-verified, so
+        # any unexpected shape degrades to N/A rather than a guessed slot.
+        try:
+            data = json.loads(await self.runner.run(["/usr/bin/rauc", "status", "--output-format=json"], timeout=5))
+        except (Rejected, OSError, TimeoutError, ValueError, TypeError):
+            return None
+        slot = data.get("booted") if isinstance(data, dict) else None
+        return slot if isinstance(slot, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", slot) else None
+
+    async def _tls(self):
+        if self.fixture:
+            return {"fingerprint": "fixture", "expires_at": "fixture"}
+        try:
+            output = await self.runner.run(["/usr/bin/openssl", "x509", "-in", self.TLS_CERT,
+                                            "-noout", "-fingerprint", "-sha256", "-enddate"], timeout=5)
+            fingerprint = expires = None
+            for line in output.splitlines():
+                key, _, value = line.partition("=")
+                if key.strip().lower() == "sha256 fingerprint":
+                    fingerprint = value.strip()
+                elif key.strip() == "notAfter":
+                    expires = value.strip()
+            return {"fingerprint": fingerprint, "expires_at": expires}
+        except (Rejected, OSError, TimeoutError, ValueError, TypeError, AttributeError):
+            return None
+
+    async def _host_extras(self):
+        if self.fixture:
+            return {"uptime": "3 天 4 小时 5 分钟（fixture）", "slot": "A（fixture）",
+                    "network": [{"name": "eth0", "status": "up", "addresses": "192.168.1.50/24",
+                                 "gateway": "192.168.1.1", "dns": "192.168.1.1", "source": "fixture"}]}
+        slot, network = await _gather(self._slot(), self._network())
+        return {"uptime": self._uptime(), "slot": slot, "network": network}
 
     async def dispatch(self, operation: str, params: dict) -> dict:
         """Bounded structured errors; all mutations require a root production broker.
@@ -549,9 +651,16 @@ class Operations:
                         containers = [{"id": "docker", "status": "unavailable", "readonly": True,
                                        "reason": "Docker snapshot deadline exceeded; host snapshot remains available"}]
                 ssh = self.ssh.snapshot()
-                return {"host": {**self.host.snapshot(), "ssh": ssh}, "services": services,
+                try:
+                    async with asyncio.timeout(8):
+                        extras, tls = await _gather(self._host_extras(), self._tls())
+                except TimeoutError:
+                    extras, tls = {"uptime": self._uptime(), "slot": None, "network": []}, None
+                return {"host": {**self.host.snapshot(), **extras, "ssh": ssh}, "services": services,
                         "containers": containers, "hardware": self.hardware.snapshot(),
-                        "disks": self.containers.disks(), "settings": {**self.host.settings_snapshot(), "ssh": ssh}}
+                        "disks": self.containers.disks(),
+                        "settings": {**self.host.settings_snapshot(), "ssh": ssh,
+                                     "version": self.MANAGER_VERSION, "tls": tls}}
             if operation == "logs.read":
                 return await self._logs(params)
             if operation in {"config.preview", "config.apply"}:

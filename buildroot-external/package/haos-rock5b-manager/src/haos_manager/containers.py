@@ -67,7 +67,10 @@ class Engine:
                 await writer.drain()
                 header = await reader.readuntil(b"\r\n\r\n")
                 rows = header.decode("ascii").split("\r\n")
-                status = int(rows[0].split()[1])
+                status_parts = rows[0].split() if rows else []
+                if len(status_parts) < 2 or not status_parts[0].startswith("HTTP/") or not status_parts[1].isdigit():
+                    raise Rejected("invalid Docker status line")
+                status = int(status_parts[1])
                 headers = {}
                 for row in rows[1:]:
                     if row:
@@ -104,7 +107,7 @@ class Engine:
                 if status not in (200, 201, 204, 304):
                     raise Rejected("Docker operation failed")
                 return json.loads(result) if result else None
-        except (OSError, ValueError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError) as exc:
+        except (OSError, ValueError, IndexError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, TimeoutError) as exc:
             raise Rejected("Docker unavailable or invalid bounded response") from exc
         finally:
             if writer is not None:
@@ -509,8 +512,8 @@ class Containers:
         # Environment VALUES, label values, command arguments and raw inspect
         # are never returned to the browser, including after config backups.
         return {"id": item["Id"], "name": item.get("Name", "").lstrip("/"),
-                "status": item.get("State", {}).get("Status", "unknown"),
-                "health": item.get("State", {}).get("Health", {}).get("Status", "not_configured"),
+                "status": (item.get("State") or {}).get("Status", "unknown"),
+                "health": ((item.get("State") or {}).get("Health") or {}).get("Status", "not_configured"),
                 "restart_count": item.get("RestartCount"),
                 "image": item.get("Config", {}).get("Image"), "classification": kind,
                 "readonly": reason is not None, "reason": reason or "explicitly adopted independent container",
@@ -555,7 +558,7 @@ class Containers:
     async def _resources(self, item):
         identity = item["Id"]
         state = item["State"]
-        health = state.get("Health", {}).get("Status", "not_configured")
+        health = (state.get("Health") or {}).get("Status", "not_configured")
         if health not in {"healthy", "unhealthy", "starting", "not_configured"}:
             health = "unknown"
         base = {"health": health, "restarts": item.get("RestartCount"), "source": "docker-engine", "sample_time": None,

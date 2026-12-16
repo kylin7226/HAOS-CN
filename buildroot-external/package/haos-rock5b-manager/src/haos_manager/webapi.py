@@ -118,8 +118,14 @@ class WebAPI:
         self.terminal_grants = {key: value for key, value in self.terminal_grants.items() if value["expires"] > time.monotonic() and self.sessions.get(value["session"], touch=False)}
         if len(self.terminal_grants) >= 8:
             raise ValueError("终端授权数量超限")
-        result = await self.call("terminal.grant", data)
+        # Reserve the local one-time ticket first; if the broker grant fails the
+        # local ticket is rolled back so no half-issued authorization survives.
         ticket = self.sessions.grant(token, data.get("target"))
+        try:
+            result = await self.call("terminal.grant", data)
+        except BaseException:
+            self.sessions.tickets.pop(ticket, None)
+            raise
         self.terminal_grants[ticket] = {"session": token, "broker": result["ticket"], "expires": time.monotonic() + 30}
         return web.json_response({"ticket": ticket})
 

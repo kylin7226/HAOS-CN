@@ -158,6 +158,10 @@ def audit_vendor(target, lock):
     if (len(packages) != len(VENDOR_ASSETS) or {item["name"] for item in packages} != set(VENDOR_ASSETS)
             or lock.get("install_directory") != "/usr/share/haos-manager/vendor"):
         raise ValueError("本地终端资源锁不完整")
+    vendor = checked_path(target, "usr/share/haos-manager/vendor")
+    if not vendor.is_dir():
+        raise ValueError("本地终端资源目录缺失")
+    expected_files = set()
     for item in packages:
         version, prefix, assets = VENDOR_ASSETS[item["name"]]
         hashes = item.get("asset_sha256", {})
@@ -166,10 +170,18 @@ def audit_vendor(target, lock):
                 or set(item.get("assets", [])) != assets or set(hashes) != assets or set(licenses) != {"LICENSE"}):
             raise ValueError("本地终端资源摘要清单不完整")
         files = {**hashes, f"licenses/{prefix}-LICENSE": licenses["LICENSE"]}
+        expected_files.update(files)
         for name, expected in files.items():
             data = file_bytes(target, Path("usr/share/haos-manager/vendor") / name)
             if not data or not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected) or hashlib.sha256(data).hexdigest() != expected:
                 raise ValueError(f"本地终端资源摘要不符: {name}")
+    for path in vendor.rglob("*"):
+        relative = path.relative_to(vendor)
+        checked_path(vendor, relative)
+        if path.is_symlink() or path.is_dir() and relative.as_posix() != "licenses" or path.is_file() and relative.as_posix() not in expected_files:
+            raise ValueError(f"本地终端资源目录包含未登记条目: {relative}")
+        if not path.is_dir() and not path.is_file():
+            raise ValueError(f"本地终端资源条目类型无效: {relative}")
 
 
 def users_table_entries(users_table):
@@ -259,8 +271,21 @@ def audit(target, users_table=None):
         matching_file(package, target, f"assets/{name}", f"usr/share/haos-manager/{name}")
     scripts = file_bytes(package, "assets/app.js").decode()
     html = file_bytes(package, "assets/index.html").decode()
-    if re.search(r"(?:src|href)=[\"']https?://", html) or "eval(" in scripts:
-        raise ValueError("管理网页存在外部脚本或动态执行")
+    styles = file_bytes(package, "assets/style.css").decode()
+    if (re.search(r"(?:src|href)\s*=\s*[\"']\s*(?:https?:)?//", html, re.I)
+            or re.search(r"\bon[a-z]+\s*=", html, re.I)
+            or re.search(r"<\s*script(?![^>]*\bsrc\s*=)[^>]*>", html, re.I)
+            or re.search(r"<\s*style\b|\bstyle\s*=|javascript\s*:", html, re.I)):
+        raise ValueError("管理网页存在外部资源、内联脚本或内联事件")
+    if (re.search(r"(?:^|[^\w$])(?:eval|Function)\s*\(", scripts)
+            or re.search(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b", scripts)
+            or re.search(r"document\s*\.\s*write(?:ln)?\s*\(", scripts)
+            or re.search(r"document\s*\.\s*createElement\s*\(\s*[\"'](?:script|iframe|object|embed)[\"']", scripts, re.I)
+            or re.search(r"(?:setTimeout|setInterval)\s*\(\s*[\"']", scripts)
+            or re.search(r"\bimport\s*\(", scripts)):
+        raise ValueError("管理脚本存在动态执行或危险 DOM 写入")
+    if re.search(r"@import\b|url\s*\([^)]*(?:https?:)?//|url\s*\([^)]*data:", styles, re.I):
+        raise ValueError("管理样式存在外部资源引用")
     units = checked_path(package, "systemd")
     names = {source.name for source in units.glob("haos-manager*") if source.is_file()}
     if not REQUIRED_UNITS <= names:

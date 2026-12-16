@@ -60,6 +60,43 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("never-display", json.dumps(first))
             self.assertEqual(list(self.base.iterdir()), [])
 
+    async def test_snapshot_extras_contract_and_degrade_to_na(self):
+        ops = Operations(self.base / "prod", fixture=False)
+        ops._services = AsyncMock(return_value=[])
+        ops.containers.snapshot = AsyncMock(return_value=[])
+        ops.containers.disks = Mock(return_value=[])
+
+        async def run(argv, timeout=15):
+            if argv[0] == "/sbin/ip":
+                return json.dumps([{"ifname": "eth0", "operstate": "UP",
+                                    "addr_info": [{"local": "192.168.1.50", "prefixlen": 24}]}])
+            if argv[0] == "/usr/bin/rauc":
+                return json.dumps({"booted": "A"})
+            if argv[0] == "/usr/bin/openssl":
+                return "sha256 Fingerprint=AA:BB\nnotAfter=Dec 31 23:59:59 2027 GMT\n"
+            raise Rejected("unexpected binary")
+
+        ops.runner.run = run
+        result = await ops.dispatch("snapshot", {})
+        host = result["host"]
+        self.assertEqual(host["slot"], "A")
+        self.assertEqual(host["network"][0]["name"], "eth0")
+        self.assertEqual(host["network"][0]["addresses"], "192.168.1.50/24")
+        self.assertIn("uptime", host)
+        self.assertEqual(result["settings"]["version"], "0.1.0")
+        self.assertEqual(result["settings"]["tls"]["fingerprint"], "AA:BB")
+        self.assertEqual(result["settings"]["tls"]["expires_at"], "Dec 31 23:59:59 2027 GMT")
+
+        async def bad(argv, timeout=15):
+            return "not-json"
+
+        ops.runner.run = bad
+        result = await ops.dispatch("snapshot", {})
+        self.assertIsNone(result["host"]["slot"])
+        self.assertEqual(result["host"]["network"], [])
+        self.assertIsNone(result["settings"]["tls"]["fingerprint"])
+        self.assertIsNone(result["settings"]["tls"]["expires_at"])
+
     async def test_fixed_field_editor_preview_binding_and_production_readonly(self):
         result = await self.call("config.preview", key="host.hostname", value="fixture-new")
         self.assertTrue(result["supported"])
@@ -137,8 +174,15 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["lines"]), 1)
         self.assertNotIn("fixture-hidden", json.dumps(result))
         self.assertIn("***", result["lines"][0])
+        self.assertTrue(result["truncated"])
         result = await self.call("logs.read", source="host", filter=".*;$(id)")
         self.assertEqual(result["lines"], [])
+        filtered = await self.call("logs.read", source="host", lines=1, filter="does-not-match")
+        self.assertEqual(filtered["lines"], [])
+        self.assertTrue(filtered["truncated"])
+        complete = await self.call("logs.read", source="host", lines=2, filter="does-not-match")
+        self.assertEqual(complete["lines"], [])
+        self.assertFalse(complete["truncated"])
         for changes in ({"lines": 0}, {"lines": 501}, {"lines": True}, {"filter": "\n"}, {"filter": "x" * 129}):
             self.assertFalse((await self.call("logs.read", source="host", **changes))["ok"])
 
@@ -198,22 +242,14 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                       {"min_khz": 700000}, {"min_khz": 1800000, "max_khz": 408000}, {"policy": "../policy0"}):
             self.assertFalse((await self.call("config.preview", service="cpu", changes={**changes, **extra}))["ok"])
 
-    async def test_cpu_rollback_readback_and_restore_failure(self):
-        hardware = self.ops.hardware
-        policy = copy.deepcopy(hardware._cpus[0])
-        hardware.fixture = False
-        with patch.object(hardware, "snapshot", return_value=[policy]), \
-                patch("haos_manager.hardware.os.geteuid", return_value=0), \
-                patch.object(hardware, "_write_cpu", side_effect=[Rejected("readback"), None]) as writer:
-            result = hardware.apply("cpu", {"policy": "policy0", "governor": "schedutil"}, hardware.revision(policy))
-            self.assertFalse(result["ok"])
-            self.assertTrue(result["restored"])
-            self.assertEqual(writer.call_args_list[-1].args[1]["governor"], "performance")
-        with patch.object(hardware, "snapshot", return_value=[policy]), \
-                patch("haos_manager.hardware.os.geteuid", return_value=0), \
-                patch.object(hardware, "_write_cpu", side_effect=OSError("injected")):
-            result = hardware.apply("cpu", {"policy": "policy0", "governor": "schedutil"}, hardware.revision(policy))
-            self.assertFalse(result["restored"])
+    async def test_cpu_production_writes_are_readonly_even_as_root(self):
+        hardware = Hardware()
+        with patch.object(hardware, "snapshot", side_effect=AssertionError("production CPU must not inspect/write sysfs")):
+            preview = hardware.preview("cpu", {"policy": "policy0", "governor": "schedutil"})
+            self.assertTrue(preview["readonly"])
+            result = hardware.apply("cpu", {"policy": "policy0", "governor": "schedutil"}, "revision")
+            self.assertTrue(result["readonly"])
+            self.assertFalse(result.get("ok"))
 
     async def test_mpp_requires_separate_authorization_and_restores_old_fixture_value(self):
         denied = await self.call("config.apply", service="mpp", changes={"enabled": True, "authorized": False, "ttl": 10})
@@ -765,6 +801,16 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["restarts"], 3)
         self.assertEqual(self.engine.stats.await_count, 2)
 
+    async def test_null_health_does_not_degrade_whole_container_snapshot(self):
+        item = self.engine.containers[FIXTURE_ID]
+        item["State"]["Health"] = None
+        rows = await self.containers.snapshot()
+        row = next(row for row in rows if row.get("id") == FIXTURE_ID)
+        self.assertEqual(row["health"], "not_configured")
+        self.assertEqual(row["resources"]["health"], "not_configured")
+        inspected = await self.containers.inspect(FIXTURE_ID)
+        self.assertEqual(inspected["health"], "not_configured")
+
     async def test_resource_rates_use_monotonic_time_across_wall_clock_changes(self):
         item = self.engine.containers[FIXTURE_ID]
         item["State"].update(Running=True, Status="running")
@@ -1105,9 +1151,11 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
             self.ops.ota_runner.run.return_value = output
             result = await self.ops.dispatch("ota.check", {})
             self.assertFalse(result["ok"])
-        self.ops._ota_install.side_effect = Rejected("helper failure")
-        result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
-        self.assertFalse(result["ok"])
+        for failure in (Rejected("helper failure"), OSError("spawn failed"), ValueError("bad response")):
+            self.ops._ota_install.side_effect = failure
+            result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
+            self.assertEqual(result["status"], "unknown", result)
+            self.assertNotEqual(result.get("ok"), True)
 
 
 class PrimitiveTests(unittest.IsolatedAsyncioTestCase):
@@ -1211,7 +1259,10 @@ class PrimitiveTests(unittest.IsolatedAsyncioTestCase):
                 for bad in (b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n",
                             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
                             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n",
-                            b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n"):
+                            b"HTTP/1.1 500 Error\r\nContent-Length: 0\r\n\r\n",
+                            b"garbage\r\n\r\n",
+                            b"HTTP/1.1 nope OK\r\nContent-Length: 0\r\n\r\n",
+                            b"\r\n\r\n"):
                     response[0] = bad
                     with self.assertRaises(Rejected):
                         await engine.list()
@@ -1248,6 +1299,177 @@ class PrimitiveTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(stat.S_IMODE((path / "rebuilds.json").stat().st_mode), 0o600)
             self.assertEqual(json.loads((path / "rebuilds.json").read_text()), {"backup": {"Env": ["synthetic"]}})
             self.assertEqual(list(path.glob(".pending-*")), [])
+
+
+class FrontendBehaviorTests(unittest.TestCase):
+    def run_node(self, script):
+        result = subprocess.run(["node", "-e", script, str(ROOT / "buildroot-external/package/haos-rock5b-manager/assets/app.js")], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_expire_session_clears_state_and_discards_stale_snapshot(self):
+        self.run_node(r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const elements = {};
+const $ = (id) => elements[id] || (elements[id] = {hidden: false, textContent: '', open: false, replaceChildren() {}, close() { this.open = false; }});
+const S = {
+  authenticated: true, demo: false, csrf: 'csrf', state: {old: true}, sessionGeneration: 0,
+  metrics: {old: true}, stateError: '', metricError: '', stateAt: 123, stateBusy: false, metricsBusy: false,
+  tasks: [], taskSeq: 0, taskReads: 0, rollbackTokens: new Map(), rebuildTargets: new Map(), selectedContainer: '',
+  ota: {result: {}, at: 1, busy: false, reason: ''}, ssh: {needsRefresh: false},
+  logs: {source: 'host', lines: 200, filter: '', paused: false, follow: true, busy: false, text: 'old', at: 1, truncated: true},
+  terminal: {unavailable: ''}
+};
+let resolveState;
+let settled = null;
+const context = {
+  S, $, console, disposeSSH: null, confirmResolve: null,
+  api: () => new Promise((resolve) => { resolveState = resolve; }),
+  updateBackendTasks() {}, renderPage() {}, updateGlobal() {}, closeTerminal() {}, loginControls() {}, finishConfirm() {},
+  settleTask(task, result) { const resolve = task.resolve; task.resolve = null; if (resolve) resolve(result); settled = result; },
+  resetTerminalResources() {}
+};
+vm.createContext(context);
+vm.runInContext(source.slice(source.indexOf('  function expireSession()'), source.indexOf('  function taskOutcome(')), context);
+S.tasks = [{id: 1, status: 'running', resolve(result) { settled = result; }}];
+const pending = context.fetchState(false);
+context.expireSession();
+assert.equal(S.authenticated, false);
+assert.equal(S.state, null);
+assert.equal(S.metrics, null);
+assert.equal(S.logs.text, '');
+assert.equal(S.tasks.length, 0);
+assert.equal(S.stateBusy, false);
+assert.equal(S.taskReads, 0);
+assert.equal(S.rollbackTokens.size, 0);
+assert.ok(S.sessionGeneration >= 1);
+assert.equal(settled.status, 'unknown');
+resolveState({stale: true});
+pending.then(() => {
+  assert.equal(S.state, null, 'stale response must not repopulate state');
+  assert.equal(S.authenticated, false);
+  assert.equal(S.stateBusy, false);
+}).catch((error) => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_terminal_resources_demo_and_failed_load_can_retry(self):
+        self.run_node(r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const S = {demo: true, terminal: {unavailable: ''}};
+const window = {};
+let loads = 0;
+const node = (tag) => ({
+  tag, listeners: {},
+  addEventListener(type, fn) { this.listeners[type] = fn; },
+  set src(value) { this._src = value; }, set href(value) { this._href = value; }
+});
+const document = {head: {append(element) {
+  loads++;
+  setTimeout(() => {
+    if (typeof window.Terminal === 'function' && typeof window.FitAddon?.FitAddon === 'function') element.listeners.load?.();
+    else element.listeners.error?.();
+  }, 0);
+}}};
+const context = {S, window, document, node, setTimeout, clearTimeout, Promise, console};
+vm.createContext(context);
+vm.runInContext(source.slice(source.indexOf('  let terminalResources = null;'), source.indexOf('  function renderTerminal(')), context);
+(async () => {
+  assert.equal(await context.loadTerminalResources(), false);
+  assert.equal(loads, 0);
+  assert.match(S.terminal.unavailable, /隔离演示/);
+  S.demo = false;
+  assert.equal(await context.loadTerminalResources(), false);
+  assert.equal(loads, 1);
+  assert.match(S.terminal.unavailable, /可重试/);
+  window.Terminal = function Terminal() {};
+  window.FitAddon = {FitAddon: function FitAddon() {}};
+  assert.equal(await context.loadTerminalResources(), true);
+  assert.equal(loads, 2);
+  assert.equal(S.terminal.unavailable, '');
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_logout_without_csrf_still_expires_local_session(self):
+        self.run_node(r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const elements = {};
+const $ = (id) => elements[id] || (elements[id] = {hidden: false, disabled: false, textContent: '', addEventListener(type, fn) { this.listener = fn; }});
+let expired = false;
+const context = {$, console, api: async () => { throw new Error('未提供 CSRF 授权，写请求已禁用。'); }, expireSession() { expired = true; }};
+vm.createContext(context);
+vm.runInContext(source.slice(source.indexOf("  $('logout').addEventListener"), source.indexOf("  $('refresh').addEventListener")), context);
+(async () => {
+  await elements.logout.listener();
+  assert.equal(expired, true);
+  assert.equal(elements.logout.disabled, false);
+  assert.equal(elements['connection-banner'].hidden, false);
+  assert.match(elements['connection-banner'].textContent, /不能声称服务端会话已撤销/);
+  assert.match(elements['gate-status'].textContent, /本地会话已清理/);
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_mobile_sidebar_inert_aria_focus_and_escape(self):
+        self.run_node(r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+let focused = null;
+const make = (id) => {
+  const classes = new Set(); const attrs = {}; const listeners = {};
+  return {
+    id, attrs, listeners,
+    classList: {toggle(name, on) { if (on) classes.add(name); else classes.delete(name); }, contains(name) { return classes.has(name); }},
+    setAttribute(key, value) { attrs[key] = String(value); },
+    removeAttribute(key) { delete attrs[key]; },
+    addEventListener(type, fn) { listeners[type] = fn; },
+    focus() { focused = this; },
+    querySelector() { return pageLink; }
+  };
+};
+const sidebar = make('sidebar'); const toggle = make('nav-toggle'); const nav = make('navigation'); const close = make('nav-close');
+const pageLink = make('current-page');
+const elements = {sidebar, 'nav-toggle': toggle, navigation: nav, 'nav-close': close};
+const media = {matches: true, addEventListener() {}};
+const window = {matchMedia: () => media, addEventListener() {}};
+let keydown = null;
+const document = {addEventListener(type, fn) { if (type === 'keydown') keydown = fn; }};
+const context = {window, document, $: (id) => elements[id], console};
+vm.createContext(context);
+vm.runInContext(source.slice(source.indexOf('  const mobileNav ='), source.indexOf('  function text(')), context);
+vm.runInContext(source.slice(source.indexOf("  $('nav-toggle').addEventListener"), source.indexOf('  window.addEventListener(\'hashchange\'')), context);
+assert.equal(sidebar.attrs.inert, '');
+assert.equal(sidebar.attrs['aria-hidden'], 'true');
+assert.equal(toggle.attrs['aria-expanded'], 'false');
+toggle.listeners.click();
+assert.equal(sidebar.classList.contains('open'), true);
+assert.equal(sidebar.attrs.inert, undefined);
+assert.equal(sidebar.attrs['aria-hidden'], 'false');
+assert.equal(toggle.attrs['aria-expanded'], 'true');
+assert.equal(focused, pageLink);
+let prevented = false;
+keydown({key: 'Escape', preventDefault() { prevented = true; }});
+assert.equal(prevented, true);
+assert.equal(sidebar.classList.contains('open'), false);
+assert.equal(sidebar.attrs.inert, '');
+assert.equal(toggle.attrs['aria-expanded'], 'false');
+assert.equal(focused, toggle);
+close.listeners.click();
+assert.equal(focused, toggle);
+media.matches = false;
+context.setSidebarOpen(false);
+assert.equal(sidebar.attrs.inert, undefined);
+assert.equal(sidebar.attrs['aria-hidden'], undefined);
+assert.equal(toggle.attrs['aria-expanded'], 'false');
+""")
 
 
 class HardwareDisplayTests(unittest.TestCase):

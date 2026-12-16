@@ -46,7 +46,7 @@
   const LOG_SOURCES = [['host', '宿主 journal'], ['kernel', '内核'], ['core', 'Home Assistant Core'], ['supervisor', 'Supervisor'], ['docker', 'Docker 服务'], ['ssh', 'SSH'], ['journal', 'Journal'], ['manager', '管理器']];
   const validToken = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value);
   const S = {
-    authenticated: false, demo: false, csrf: '', page: 'overview', state: null,
+    authenticated: false, demo: false, csrf: '', page: 'overview', state: null, sessionGeneration: 0,
     metrics: null, stateError: '', metricError: '', stateAt: null,
     stateBusy: false, metricsBusy: false, bootstrapBusy: false,
     tasks: [], taskSeq: 0, taskReads: 0, renderSeq: 0, active: true, rollbackTokens: new Map(), rebuildTargets: new Map(),
@@ -60,6 +60,23 @@
   let confirmResolve = null;
   let confirmFocus = null;
   let disposeSSH = null;
+  const mobileNav = window.matchMedia ? window.matchMedia('(max-width: 800px)') : { matches: false };
+  function setSidebarOpen(open, focus = false) {
+    const sidebar = $('sidebar'); const toggle = $('nav-toggle');
+    const mobile = mobileNav.matches;
+    const expanded = mobile && open;
+    sidebar.classList.toggle('open', expanded);
+    toggle.setAttribute('aria-expanded', String(expanded));
+    if (mobile) {
+      if (expanded) sidebar.removeAttribute('inert'); else sidebar.setAttribute('inert', '');
+      sidebar.setAttribute('aria-hidden', String(!expanded));
+    } else {
+      sidebar.removeAttribute('inert');
+      sidebar.removeAttribute('aria-hidden');
+    }
+    if (expanded && focus) ($('navigation').querySelector('[aria-current="page"]') || $('nav-close')).focus();
+    else if (!expanded && focus && mobile) toggle.focus();
+  }
 
   function text(value, fallback = 'N/A') {
     if (value === null || value === undefined || value === '') return fallback;
@@ -250,11 +267,13 @@
   async function action(operation, params, title = operation) {
     if (!OPERATIONS.has(operation)) throw new Error('此操作未在前端固定合同中登记。');
     if (!S.authenticated) throw new Error('请先登录独立管理器。');
+    const generation = S.sessionGeneration;
     const task = { id: ++S.taskSeq, operation, params: safeJSON(params, 2048), title, page: S.page, at: Date.now(), status: 'submitting', result: null, containerId: operation === 'container.rebuild' ? S.rebuildTargets.get(params.token) : undefined };
     S.tasks.unshift(task);
     trimTasks(); renderTasks();
     try {
       const data = await api('/api/action', 'POST', { operation, params });
+      if (generation !== S.sessionGeneration || !S.authenticated) throw new Error('会话已失效；本次响应未写入当前会话。');
       if (!data.result || typeof data.result !== 'object' || Array.isArray(data.result)) throw new Error('接口缺少 result 对象，执行结果待确认。');
       task.result = data.result;
       if (ASYNC_OPERATIONS.has(operation) && (!S.demo || data.result.task)) {
@@ -273,10 +292,13 @@
       announce(`${title}：${task.status === 'completed' ? '服务端明确返回完成' : task.status === 'failed' ? '服务端返回失败' : '已收到结果，请核对详情'}`);
       return data.result;
     } catch (error) {
-      task.status = !S.demo && ASYNC_OPERATIONS.has(operation) ? 'unknown' : /超时|结果待确认|会话|Failed to fetch|NetworkError|fetch failed/i.test(error.message) ? 'unconfirmed' : 'failed';
-      task.result = { error: error.message, execution: ['unknown', 'unconfirmed'].includes(task.status) ? '执行结果未知；请核对宿主任务，不要自动重试' : '请求被拒绝或失败；未确认执行完成' };
-      announce(`${title}：${error.message}`); throw error;
-    } finally { renderTasks(); }
+      if (generation === S.sessionGeneration) {
+        task.status = !S.demo && ASYNC_OPERATIONS.has(operation) ? 'unknown' : /超时|结果待确认|会话|Failed to fetch|NetworkError|fetch failed/i.test(error.message) ? 'unconfirmed' : 'failed';
+        task.result = { error: error.message, execution: ['unknown', 'unconfirmed'].includes(task.status) ? '执行结果未知；请核对宿主任务，不要自动重试' : '请求被拒绝或失败；未确认执行完成' };
+        announce(`${title}：${error.message}`);
+      }
+      throw error;
+    } finally { if (generation === S.sessionGeneration) renderTasks(); }
   }
   async function runAt(destination, operation, params, title, dangerousMessage) {
     if (dangerousMessage && !await confirmAction(title, dangerousMessage, params)) return null;
@@ -334,7 +356,9 @@
     try {
       const b = obj(await api('/api/bootstrap'));
       if (typeof b.initialized !== 'boolean' || typeof b.demo !== 'boolean' || typeof b.authenticated !== 'boolean') throw new Error('bootstrap 会话合同不完整。');
+      const previousDemo = S.demo;
       S.demo = b.demo; S.csrf = typeof b.csrf === 'string' ? b.csrf : '';
+      if (previousDemo !== S.demo) resetTerminalResources();
       if (b.initialized && b.authenticated) { loginControls(S.demo); enterConsole(); return; }
       if (S.authenticated) expireSession();
       S.authenticated = false;
@@ -354,15 +378,24 @@
     navigate(false); fetchState(true); fetchMetrics(); updateGlobal();
   }
   function expireSession() {
+    S.sessionGeneration++;
     disposeSSH?.(); disposeSSH = null; S.ssh.needsRefresh = true;
     S.authenticated = false; S.csrf = ''; closeTerminal('会话失效；终端连接已关闭，宿主 PTY 回收结果需由后端确认。');
     S.rollbackTokens.clear(); S.rebuildTargets.clear();
-    S.ota.result = null; S.ota.at = null; S.ota.reason = '会话已失效，须重新读取 OTA 状态';
+    S.ota.result = null; S.ota.at = null; S.ota.busy = false; S.ota.reason = '会话已失效，须重新读取 OTA 状态';
     S.tasks.forEach((t) => {
       if (!t.resolve) return;
       t.status = 'unknown'; t.result = { status: 'unknown', reason: '会话失效不代表任务取消；重新登录后核对宿主任务。' };
       settleTask(t, t.result);
     });
+    S.tasks = []; S.taskSeq = 0; S.taskReads = 0;
+    S.state = null; S.stateAt = null; S.stateError = ''; S.stateBusy = false;
+    S.metrics = null; S.metricError = ''; S.metricsBusy = false;
+    S.selectedContainer = '';
+    S.logs = { source: 'host', lines: 200, filter: '', paused: false, follow: true, busy: false, text: '', at: null, truncated: false };
+    resetTerminalResources();
+    $('page-content')?.replaceChildren(); $('tasks-list')?.replaceChildren();
+    if ($('task-count')) $('task-count').textContent = '0';
     if (confirmResolve) finishConfirm(false);
     if ($('task-dialog').open) $('task-dialog').close();
     $('console').hidden = true; $('gate').hidden = false; $('init-guide').hidden = true; $('login-form').hidden = false;
@@ -372,16 +405,21 @@
   }
   async function fetchState(render = false) {
     if (!S.authenticated || S.stateBusy) return; S.stateBusy = true;
+    const generation = S.sessionGeneration;
     try {
       const data = await api('/api/state');
+      if (generation !== S.sessionGeneration || !S.authenticated) return;
       if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('状态快照格式不正确。');
       S.state = data; S.stateAt = Date.now(); S.stateError = '';
       updateBackendTasks(data);
       // Background snapshots update global status only; never replace focused controls,
       // expanded details or dirty forms. Page objects refresh on explicit navigation.
-      if (render && S.authenticated) renderPage();
-    } catch (error) { S.stateError = error.message; if (render && S.authenticated) renderPage(); }
-    finally { S.stateBusy = false; updateGlobal(); }
+      if (render) renderPage();
+    } catch (error) {
+      if (generation !== S.sessionGeneration || !S.authenticated) return;
+      S.stateError = error.message; if (render) renderPage();
+    }
+    finally { if (generation === S.sessionGeneration) { S.stateBusy = false; updateGlobal(); } }
   }
   function taskOutcome(remote) {
     return { submitted: 'submitted', running: 'running', success: 'completed', failure: 'failed', unknown: 'unknown' }[remote.status] || 'unknown';
@@ -406,9 +444,11 @@
   }
   async function readTask(task, manual = false) {
     if (!S.authenticated || !S.csrf || S.taskReads >= 2 || task.reading || !task.serverId || (!manual && task.resultRead)) return;
+    const generation = S.sessionGeneration;
     task.reading = true; S.taskReads++; renderTasks();
     try {
       const response = await api('/api/action', 'POST', { operation: 'tasks.read', params: { id: task.serverId } });
+      if (generation !== S.sessionGeneration || !S.authenticated) return;
       const remote = obj(response.result);
       if (remote.id !== task.serverId || !['submitted', 'running', 'success', 'failure', 'unknown'].includes(remote.status)) throw new Error('任务结果合同不完整，执行结果待确认。');
       task.status = taskOutcome(remote); task.result = remote; task.remoteStatus = remote.status;
@@ -423,13 +463,16 @@
         if (remote.status === 'success') fetchState(false);
       }
     } catch (error) {
+      if (generation !== S.sessionGeneration || !S.authenticated) return;
       task.status = 'unknown'; task.result = { status: 'unknown', reason: error.message, execution: '任务结果未知；只可查询，不自动重复维护动作' };
       // Stop automatic detail retries; a user can explicitly read again.
       task.resultRead = true; settleTask(task, task.result);
     } finally {
-      task.reading = false; S.taskReads--; renderTasks();
-      const next = S.tasks.find((t) => t.serverId && !t.reading && !t.resultRead && ['success', 'failure', 'unknown'].includes(t.remoteStatus));
-      if (next) readTask(next);
+      if (generation === S.sessionGeneration) {
+        task.reading = false; S.taskReads = Math.max(0, S.taskReads - 1); renderTasks();
+        const next = S.tasks.find((t) => t.serverId && !t.reading && !t.resultRead && ['success', 'failure', 'unknown'].includes(t.remoteStatus));
+        if (next) readTask(next);
+      }
     }
   }
   function updateBackendTasks(data) {
@@ -458,13 +501,18 @@
   }
   async function fetchMetrics() {
     if (!S.authenticated || S.metricsBusy || document.hidden) return; S.metricsBusy = true;
+    const generation = S.sessionGeneration;
     try {
       const data = await api('/api/metrics');
+      if (generation !== S.sessionGeneration || !S.authenticated) return;
       if (data.version !== 1 || !Array.isArray(data.metrics)) throw new Error('指标协议不兼容，要求 version:1 与 metrics 数组。');
       S.metrics = { ...data, metrics: data.metrics.slice(0, 4096), history: Array.isArray(data.history) ? data.history.slice(-450) : [] };
       S.metricError = ''; updateMetricNodes();
-    } catch (error) { S.metricError = error.message; updateMetricNodes(); }
-    finally { S.metricsBusy = false; updateGlobal(); }
+    } catch (error) {
+      if (generation !== S.sessionGeneration || !S.authenticated) return;
+      S.metricError = error.message; updateMetricNodes();
+    }
+    finally { if (generation === S.sessionGeneration) { S.metricsBusy = false; updateGlobal(); } }
   }
   function fresh() {
     const t = timestamp(S.metrics?.sample_time);
@@ -568,7 +616,7 @@
     S.page = page;
     if (!S.authenticated) return;
     document.querySelectorAll('nav [data-page]').forEach((a) => { if (a.dataset.page === page) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
-    $('sidebar').classList.remove('open'); $('nav-toggle').setAttribute('aria-expanded', 'false');
+    setSidebarOpen(false);
     renderPage(); if (focus) $('main').focus({ preventScroll: true });
   }
   function renderPage() {
@@ -599,7 +647,8 @@
     else components.append(table(['组件', '状态', '版本', '原因 / 最近错误', '检查'], services.map((s) => [text(s.id), statusBadge(serviceStatus(s)), text(s.version), text(s.reason, '未提供异常原因'), button(LOG_SOURCES.some(([id]) => id === s.id) ? '查看日志' : '日志来源未支持', () => openLogs(s.id), 'small-button', !LOG_SOURCES.some(([id]) => id === s.id))]), '状态来自最近一次宿主快照；不是自动维修建议'));
     root.append(components);
     const events = panel('近期事件');
-    const records = list(S.state?.events || obj(S.state?.settings).events);
+    const auditEvents = list(obj(S.state?.settings).audit).map((a) => ({ time: a.time, target: a.target || 'host', message: `${text(a.operation)} · ${text(a.status)}` }));
+    const records = list(S.state?.events || obj(S.state?.settings).events || auditEvents);
     events.append(records.length ? table(['时间', '对象', '事件'], records.slice(0, 20).map((e) => [time(e.time || e.sample_time), text(e.target || e.source), text(e.message || e.reason)])) : empty('后端未提供近期事件；前端不生成虚构的运行记录。'));
     root.append(events);
   }
@@ -1121,7 +1170,7 @@
     devices.append(visible.length ? table(['设备身份', '类型', 'governor', '当前频率', '频率范围 / 可用值', '状态 / 原因'], visible.map((d) => [d.id, text(d.kind), text(d.governor), d.kind === 'cpu' ? `${number(d.current_khz, 0)} kHz` : d.kind === 'devfreq' ? `${number(metricReading({ value: d.current_hz, unit: 'Hz' }).value)} MHz` : 'N/A', d.kind === 'cpu' ? `${number(d.min_khz, 0)}–${number(d.max_khz, 0)} kHz · 可用 ${text(d.available_frequencies)} · ${text(d.available_governors)}` : text(d.available_frequencies), `${d.readonly === false ? '运行时能力' : '只读'} · ${text(d.reason)}`])) : empty('N/A · 未提供该类参数设备清单；不代表监控节点不存在。'));
     root.append(devices);
     const tuning = panel('参数与统计开关 · 与监控隔离');
-    append(tuning, note('两线风扇没有 RPM 传感器，PWM 不证明转动；NPU 各核心、MPP 各引擎、RGA 各调度器分别展示。GPU 没有整设备 busy 来源时利用率 N/A。'), note('CPU 已有 config.preview / config.apply 运行时写入与回读，但未完成持久恢复与生产板端验收，生产入口保持禁用。GPU / devfreq / 风扇 / MPP interval / Panthor profiling 写入仍只读，不更改热保护。', 'warning'), button('GPU / 风扇 / MPP 写入 · 只读', null, '', true));
+    append(tuning, note('两线风扇没有 RPM 传感器，PWM 不证明转动；NPU 各核心、MPP 各引擎、RGA 各调度器分别展示。GPU 没有整设备 busy 来源时利用率 N/A。'), note('CPU 运行时写入仅在隔离 fixture 中可用；生产后端已在边界禁用 CPU 写入（持久恢复与板端验收未完成），网页不暴露生产 CPU 写入口。GPU / devfreq / 风扇 / MPP interval / Panthor profiling 写入仍只读，不更改热保护。', 'warning'), button('GPU / 风扇 / MPP 写入 · 只读', null, '', true));
     root.append(tuning);
     if (['全部', 'CPU'].includes(S.hardwareTab)) root.append(cpuEditor(entries));
   }
@@ -1498,9 +1547,11 @@
   async function readLogs(manual = false) {
     if (!S.authenticated || !S.csrf || !logSourceAllowed(S.logs.source) || S.page !== 'logs' || S.logs.busy || (!manual && (S.logs.paused || document.hidden))) return;
     S.logs.busy = true; const params = { source: S.logs.source, lines: S.logs.lines, filter: S.logs.filter };
+    const generation = S.sessionGeneration;
     try {
       // Background read-only log polls use the action endpoint, but do not flood the task list.
       const response = await api('/api/action', 'POST', { operation: 'logs.read', params });
+      if (generation !== S.sessionGeneration || !S.authenticated) return;
       const r = obj(response.result);
       if (!response.result || outcome(r) === 'failed') throw new Error(text(r.error || r.reason, '日志读取失败，未返回有效 result。'));
       if (params.source !== S.logs.source || params.filter !== S.logs.filter || params.lines !== S.logs.lines || (S.logs.paused && !manual)) return;
@@ -1511,11 +1562,12 @@
       S.logs.truncated = r.truncated === true || encoded.byteLength > MAX_TEXT || split.length > MAX_LOG_LINES;
       S.logs.text = new TextDecoder().decode(encoded.slice(-MAX_TEXT)); S.logs.at = Date.now(); updateLogDisplay();
     } catch (error) {
+      if (generation !== S.sessionGeneration || !S.authenticated) return;
       if (params.source === S.logs.source && $('log-output')) {
         $('log-meta').textContent = `读取失败：${error.message}。${S.logs.at ? `保留的旧日志读取于 ${time(S.logs.at)}` : '尚无日志'}`;
         if (!S.logs.text) $('log-output').textContent = `N/A · ${error.message}`;
       }
-    } finally { S.logs.busy = false; }
+    } finally { if (generation === S.sessionGeneration) S.logs.busy = false; }
   }
   function updateLogDisplay(replace = true) {
     const out = $('log-output'); if (!out) return;
@@ -1529,31 +1581,41 @@
   }
 
   let terminalResources = null;
+  function resetTerminalResources() {
+    terminalResources = null;
+    S.terminal.unavailable = '';
+  }
   function loadTerminalResources() {
+    if (S.demo) {
+      terminalResources = null;
+      S.terminal.unavailable = '隔离演示不开放真实 PTY；本地 xterm 资源未加载，不请求缺失的 vendor 文件。';
+      return Promise.resolve(false);
+    }
     if (terminalResources) return terminalResources;
-    // Load only on the terminal page and memoize failure: no repeated vendor 404s on navigation/polls.
-    terminalResources = (async () => {
-      const load = (tag, path) => new Promise((resolve, reject) => {
-        const resource = node(tag);
-        const timer = setTimeout(() => reject(new Error('本地终端资源加载超时')), 10000);
-        resource.addEventListener('load', () => { clearTimeout(timer); resolve(); }, { once: true });
-        resource.addEventListener('error', () => { clearTimeout(timer); reject(new Error('本地 xterm / addon-fit 资源未打包或加载失败')); }, { once: true });
-        if (tag === 'script') resource.src = path;
-        else { resource.rel = 'stylesheet'; resource.href = path; }
-        document.head.append(resource);
-      });
+    // Load only on the terminal page; failed loads are not memoized so retry/re-entry can recover.
+    const load = (tag, path) => new Promise((resolve, reject) => {
+      const resource = node(tag);
+      const timer = setTimeout(() => reject(new Error('本地终端资源加载超时')), 10000);
+      resource.addEventListener('load', () => { clearTimeout(timer); resolve(); }, { once: true });
+      resource.addEventListener('error', () => { clearTimeout(timer); reject(new Error('本地 xterm / addon-fit 资源未打包或加载失败')); }, { once: true });
+      if (tag === 'script') resource.src = path;
+      else { resource.rel = 'stylesheet'; resource.href = path; }
+      document.head.append(resource);
+    });
+    const promise = (async () => {
       try {
-        if (S.demo) throw new Error('隔离演示不开放真实 PTY；本地 xterm 资源未加载，不请求缺失的 vendor 文件');
         if (typeof window.Terminal !== 'function') await load('script', '/vendor/xterm.js');
         if (typeof window.FitAddon?.FitAddon !== 'function') await load('script', '/vendor/addon-fit.js');
         await load('link', '/vendor/xterm.css');
         if (typeof window.Terminal !== 'function' || typeof window.FitAddon?.FitAddon !== 'function') throw new Error('本地终端资源未提供要求的 Terminal / FitAddon 接口');
         S.terminal.unavailable = ''; return true;
       } catch (error) {
-        S.terminal.unavailable = `${error.message}。终端禁用，不模拟、不自动重试资源加载。`; return false;
+        S.terminal.unavailable = `${error.message}。终端禁用，不模拟；可重试加载资源。`; return false;
       }
     })();
-    return terminalResources;
+    terminalResources = promise;
+    promise.then((ok) => { if (!ok && terminalResources === promise) terminalResources = null; }, () => { if (terminalResources === promise) terminalResources = null; });
+    return promise;
   }
   function renderTerminal(root) {
     const t = S.terminal; const p = panel('授权终端会话');
@@ -1570,6 +1632,7 @@
     const viewport = node('div', 'terminal-viewport'); viewport.id = 'terminal-viewport';
     const exitFocus = button('移出终端焦点', () => $('terminal-close').focus()); exitFocus.id = 'terminal-focus-exit';
     const close = button('关闭会话', () => closeTerminal('用户关闭连接；已请求关闭 WebSocket，等待后端 PTY 回收结果。')); close.id = 'terminal-close';
+    const retry = button('重试加载终端资源', () => { resetTerminalResources(); renderPage(); }); retry.id = 'terminal-retry'; retry.hidden = !t.unavailable || S.demo;
     const int = button('发送 INT', () => sendTerminal({ type: 'signal', signal: 'INT' })); int.id = 'terminal-int';
     const term = button('发送 TERM', async () => {
       if (await confirmAction('发送 TERM', '终止当前目标 PTY 进程组可能中断前台维护操作；不保证终止脱离会话的作业。', { target: t.target })) sendTerminal({ type: 'signal', signal: 'TERM' });
@@ -1582,6 +1645,7 @@
       const blocked = target.value !== 'host' && (dockerAvailable() !== true || c?.status !== 'running' || !['managed', 'independent'].includes(c?.category));
       const available = typeof window.Terminal === 'function' && typeof window.FitAddon?.FitAddon === 'function';
       connect.disabled = blocked || !available || !!t.unavailable || !S.csrf || t.connecting || !!t.ws;
+      if ($('terminal-retry')) $('terminal-retry').hidden = !t.unavailable || S.demo;
       if (!available || t.unavailable) {
         const reason = t.unavailable || '正在核验本地 xterm / addon-fit 资源；完成前终端不可用，不创建 PTY。';
         viewport.replaceChildren(empty(reason)); status.textContent = reason;
@@ -1605,7 +1669,7 @@
       finally { password.value = ''; check.checked = false; }
     });
     append(form, append(node('div', 'form-grid'), field('明确选择目标', target), S.demo ? note('隔离演示无需输入凭据；PTY 是否可用由演示后端明确返回。') : field('重新输入管理员密码（不自动填写）', password)), label, connect);
-    append(p, permission, form, status, append(node('div', 'toolbar'), exitFocus, close, int, term), viewport, note('终端不自动录制输入输出。Shift+Tab 可离开终端输入，或使用上方“移出终端焦点”；无全局快捷键抢占 PTY 按键。离开此页会关闭当前连接，不自动重放命令。'));
+    append(p, permission, form, status, append(node('div', 'toolbar'), exitFocus, close, retry, int, term), viewport, note('终端不自动录制输入输出。Shift+Tab 可离开终端输入，或使用上方“移出终端焦点”；无全局快捷键抢占 PTY 按键。离开此页会关闭当前连接，不自动重放命令。'));
     root.append(p); updateTarget(); updateTerminalControls();
     loadTerminalResources().then(() => { if (S.page === 'terminal' && target.isConnected && !t.ws && !t.connecting) { updateTarget(); updateTerminalControls(); } });
   }
@@ -1701,7 +1765,7 @@
   function renderSettings(root) {
     const settings = obj(S.state?.settings); const p = panel('管理器与会话');
     p.append(kv([['管理器版本', settings.version || settings.manager_version], ['登录身份', settings.username || settings.account || (S.demo ? '隔离演示账号' : '独立管理员 · 未提供名称')], ['会话期限', settings.session_expires || settings.session_timeout], ['监听', settings.listen || settings.listen_address], ['TLS 证书指纹', obj(settings.tls).fingerprint], ['证书有效期', obj(settings.tls).expires_at], ['日志保留', settings.log_retention_days]]));
-    p.append(note('仅显示证书元信息。单管理员账号初始化 / 密码变更不在本 API 固定合同中，使用正式本地工具；不导出凭据、私钥或 HA token。'));
+    p.append(note('仅显示证书元信息。单管理员账号初始化与密码变更不在本网页 API 合同中，使用宿主本地 root 工具 haos-rock5b-manager init / passwd；不导出凭据、私钥或 HA token。'));
     root.append(p, configEditor(CONFIG.filter(([, , g]) => g === '管理器').map(([key]) => key), '管理器固定设置'));
     const audit = panel('操作审计'); const records = list(settings.audit || settings.audit_events);
     audit.append(records.length ? table(['时间', '对象 / 动作', '实际结果', '说明'], records.slice(0, 50).map((r) => [time(r.time || r.timestamp), `${text(r.target)} / ${text(r.operation)}`, statusBadge(r.status), text(r.reason || r.message)])) : empty('N/A · 后端未提供审计。顶部任务仅是本次会话的响应记录，不冒充持久审计。'));
@@ -1743,11 +1807,21 @@
   });
   $('logout').addEventListener('click', async () => {
     $('logout').disabled = true;
+    let revoked = false; let failure = '';
     try {
-      await api('/api/logout', 'POST', {}); expireSession();
-      $('gate-status').textContent = '已退出独立会话。终端连接已关闭，维护任务结果仍须核对。';
-    } catch (error) { $('connection-banner').hidden = false; $('connection-banner').textContent = `退出未确认：${error.message}。不能声称服务端会话已撤销。`; }
-    finally { $('logout').disabled = false; }
+      await api('/api/logout', 'POST', {}); revoked = true;
+    } catch (error) {
+      failure = error.message;
+    } finally {
+      expireSession();
+      if (revoked) {
+        $('gate-status').textContent = '已退出独立会话。终端连接已关闭，维护任务结果仍须核对。';
+      } else {
+        $('connection-banner').hidden = false; $('connection-banner').textContent = `退出未确认：${failure}。不能声称服务端会话已撤销。`;
+        $('gate-status').textContent = `本地会话已清理；退出未确认：${failure}。不能声称服务端会话已撤销。`;
+      }
+      $('logout').disabled = false;
+    }
   });
   $('refresh').addEventListener('click', async () => {
     if ($('page-content').querySelector('form') && !['logs', 'terminal'].includes(S.page)) {
@@ -1759,11 +1833,16 @@
     $('refresh').disabled = false;
   });
   $('nav-toggle').addEventListener('click', () => {
-    const open = $('sidebar').classList.toggle('open'); $('nav-toggle').setAttribute('aria-expanded', String(open));
-    if (open) $('navigation').querySelector('[aria-current="page"]')?.focus();
+    setSidebarOpen(!$('sidebar').classList.contains('open'), true);
   });
-  $('nav-close').addEventListener('click', () => { $('sidebar').classList.remove('open'); $('nav-toggle').setAttribute('aria-expanded', 'false'); $('nav-toggle').focus(); });
-  $('sidebar').addEventListener('keydown', (event) => { if (event.key === 'Escape') $('nav-close').click(); });
+  $('nav-close').addEventListener('click', () => setSidebarOpen(false, true));
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && mobileNav.matches && $('sidebar').classList.contains('open')) {
+      event.preventDefault(); setSidebarOpen(false, true);
+    }
+  });
+  if (mobileNav.addEventListener) mobileNav.addEventListener('change', () => setSidebarOpen(false));
+  setSidebarOpen(false);
   window.addEventListener('hashchange', () => navigate());
   window.addEventListener('pagehide', () => { disposeSSH?.(); disposeSSH = null; S.active = false; closeTerminal('页面已关闭。'); });
   window.addEventListener('pageshow', () => { if (!S.active) { S.active = true; bootstrap(); } });

@@ -73,6 +73,8 @@ class Tasks:
                     entry.update(status="unknown", reason="动作超时；外部系统结果须人工确认，禁止自动重复提交")
                 except (ValueError, OSError, KeyError, TypeError):
                     entry.update(status="failure", reason="动作被拒绝或服务不可用；检查宿主日志")
+                except Exception:
+                    entry.update(status="unknown", reason="动作执行出现未预期异常；结果须人工确认，检查宿主日志")
                 finally:
                     try:
                         self.audit(entry["operation"], entry["status"] == "success")
