@@ -115,8 +115,10 @@ CI 审计对关闭变体执行零残留检查，并拒绝板级 overlay 携带�
 两轮评审修复已完成：会话代际防陈旧响应、终端授权本地预留与 broker 失败回滚、登录/终端
 授权成功审计、审计有界只读尾部随快照下发、快照身份字段与 N/A 降级、本地 root `passwd`
 改密、CPU 写入仅 fixture（生产后端禁用）、任务未预期异常降级 unknown、Docker 响应解析
-加固、容器 null Health 兼容、vendor 未登记条目审计、移动端侧栏无障碍及本地 xterm 重试；
-2026-12-16 本地全仓 432 项通过（3 项跳过），其中管理器 213 项。
+加固、容器 null Health 兼容、vendor 未登记条目审计、移动端侧栏无障碍及本地 xterm 重试。
+容器页已补加载项列表、受控 start/stop/restart/update/logs（均走官方 HA CLI，options 仍禁用，
+嵌套 options 统一脱敏），运行中的受管 addon 容器显示「进入容器」按钮并预选终端目标；
+2026-12-17 本地全仓 435 项通过（3 项跳过），其中管理器 216 项。
 完整 AArch64 打包、私有依赖原生导入、systemd 启动和板端故障救援均未验证；本机没有
 完整 Buildroot/AArch64 交叉环境（Go 1.27.3 已本地核验，仅用于 vendor 摘要生成），
 未运行真实 HTTPS/WSS 服务。不要把 fixture 或旧镜像硬件结果
@@ -139,7 +141,7 @@ Python 3.12.15/AArch64、全部十个分发包版本、加载路径和原生扩�
 | --- | --- |
 | 宿主/网络/逐服务环境 | 基础参数只在 fixture 内存中可改；正式写入、计时回退、新连接验证与环境消费者未实现，生产全部禁用，不是假称已验证失败 |
 | SSH/TTY | 严格公钥校验、独立差异预览和事务接口已接入；启停、双端口迁移、公钥替换、CONFIG 冲突、确认和恢复仅在隔离内存 fixture 验证。真实 Dropbear 写入、宿主 systemd 回退守护及认证连接关联尚未接入，生产禁写；救援 TTY 保持只读 |
-| HA/Core/Supervisor/addon | 经现有公开 CLI，指定 Core 版本须帮助能力确认；stable Supervisor/仓库 addon 更新，动作回读无法证明完成则 unknown；CLI 5.6.0 不提供 addon options 写命令，明确禁用 |
+| HA/Core/Supervisor/addon | 经现有公开 CLI，指定 Core 版本须帮助能力确认；stable Supervisor/仓库 addon 更新，动作回读无法证明完成则 unknown；加载项列表、info/status/logs 与 start/stop/restart/update 已接入并脱敏嵌套 options，运行中的受管 addon 容器可直接进入终端并预选；CLI 5.6.0 不提供 addon options 写命令，明确禁用 |
 | 独立容器 | 新接管须完整且当前 boot/TTL 有效的受管清单；仅本地已批准 ARM64 digest 的镜像替换，不自动 pull，不支持任意配置/env/端口/卷/设备编辑；失败恢复旧容器，不回退共享数据 |
 | 监控 | rkmon 用户态补丁复用解析器，不调用会写 MPP 的原 Snapshot；CPU/内存/NPU/MPP/RGA/devfreq/温控与网络磁盘计数，缺失保留 N/A；容器资源由双样本固定引擎接口采集；Go 模块测试与离线 AArch64 交叉构建已在本地通过，未在 Buildroot 镜像构建或板端对照 |
 | CPU/风扇/GPU/MPP 参数 | CPU 固定 policy 仅隔离 fixture 支持临时写入/回读/失败恢复，生产后端已禁用（持久恢复与板端验收未完成），网页不暴露生产写入口；风扇、GPU/NPU 调节、MPP interval 与 profiling 未验证恢复安全，生产只读 |
@@ -196,8 +198,10 @@ ROOT 终端须重新认证和明确风险确认，授权短时一次性且不出
 一次性票再向 broker 申请，broker 失败时回滚本地票，不残留半签发授权。断线关闭 PTY
 和关联进程组，但不保证收回人为脱离会话的作业。终端拥有真实 root 权限，普通参数
 白名单不能限制其中的任意命令；仅审计会话生命周期，不录制输入输出。
-受管 Core/addon 的正常操作经官方 HA CLI，CLI/Supervisor 不可达时禁用对应操作，
-不获取 token 绕过鉴权、不通过 Docker 直接重建受管容器。独立容器可能触发 HAOS
+受管 Core/addon 的正常操作经官方 HA CLI，加载项面板提供列表、受控启停/重启/更新与脱敏日志，
+不读取或修改 addon options；CLI/Supervisor 不可达时禁用对应操作，不获取 token 绕过鉴权、
+不通过 Docker 直接重建受管容器。addon 列表中仅当对应受管容器运行中且 Docker 可用时显示
+「进入容器」，点击后跳转终端页并预选该容器，终端仍执行固定 `/usr/bin/docker exec -it <ID> /bin/sh`。独立容器可能触发 HAOS
 unsupported/unhealthy；不得关闭或隐藏检测。配置/镜像恢复不回退共享数据或数据库。
 磁盘不提供格式化、分区、卷删除、system prune 或活动日志截断；清理先预览再重查。
 
@@ -212,7 +216,8 @@ PYTHONPATH=buildroot-external/package/haos-rock5b-manager/src \
 目录；已有安装资源时可省略该参数。演示仅监听本机回环，固定数据不是实机监控，
 不接受真实登录凭据、不启动真实 PTY。未初始化/登录场景只展示指引或禁用的演示表单。
 本地浏览器已检查指标/趋势、基础参数及 CPU 临时 fixture 保存、日志过滤/暂停/恢复跟随、
-HA/CLI/Supervisor/Docker 独立故障、容器接管/重建失败恢复、初始化指引与禁用的登录布局，
+加载项列表/日志与运行中 addon 的「进入容器」预选、HA/CLI/Supervisor/Docker 独立故障、
+容器接管/重建失败恢复、初始化指引与禁用的登录布局，
 并确认 OTA 无合格候选时禁用安装；新增 GPU 600MHz/温度、NPU 三核 0%/12%/持续100%
 及 800MHz/温度样本，实际检查缺核 N/A、最忙核心口径、趋势暂停/恢复、断流曲线缺口、
 采集不可达仍保留宿主状态及恢复后总览温度；正常页面未见 console 错误。上述均为合成
@@ -229,10 +234,11 @@ OS 更新仅复用现有宿主更新工具，安装与重启分开，不改变�
 python3 -m unittest discover -s .github/tests -v
 ```
 
-2026-12-16 全仓（含管理器）共 432 项回归通过，3 项跳过；其中管理器 213 项通过，
+2026-12-17 全仓（含管理器）共 435 项回归通过，3 项跳过；其中管理器 216 项通过，
 私有依赖另有 14 项合同测试通过。管理器覆盖真实隔离 PTY、Unix broker、认证/会话、
 WebSocket 并发握手名额、终端授权本地预留与失败回滚、操作审计有界只读、快照身份字段
-与 N/A 降级、本地 root 改密校验、标准库 HTTP 演示、容器失败恢复与完整合成 rootfs 正反审计；
+与 N/A 降级、本地 root 改密校验、标准库 HTTP 演示、容器失败恢复、加载项列表/生命周期/日志
+与嵌套 options 脱敏、运行中 addon 容器「进入容器」前端预选及完整合成 rootfs 正反审计；
 前端另有会话代际防陈旧响应、移动端侧栏无障碍、本地 xterm 加载重试及 vendor 未登记条目审计。
 HTTP 演示不等于真实 HTTPS/WSS，合成 AArch64 ELF 不等于交叉构建或原生导入；
 56 项 SSH 专项覆盖严格公钥解析、内存两阶段事务、超时恢复及损坏记录拒绝。
@@ -440,7 +446,7 @@ Core/Supervisor 仍健康；该阶段未执行真实 HA 按钮或安装。
 `JQ_CONF_OPTS=--with-oniguruma`；host-jq 不参与宿主运行，仍可不带正则库。
 CI 同时检查最终配置以及目标 jq/libjq 的 libonig ELF 依赖、匹配 SONAME 的非空库与链接。
 回归运行真实门禁，包含缺 jq、缺依赖、断库链接、非 ELF 库及直接/间接依赖正对照。
-加入 AV1/FFmpeg 解码回归后，管理器分支全仓含管理器测试共 432 项通过（3 项跳过）；
+加入 AV1/FFmpeg 解码回归后，管理器分支全仓含管理器测试共 435 项通过（3 项跳过）；
 计数随并行改动增长，以实际运行结果为准。真实配置通过实际工作流门禁，
 删去 Oniguruma 的负对照被拒绝。
 r3 已完成断电冷启动复核：jq 正则恢复、`/version` 返回 200、`haos-rock5b-update` ready、
@@ -868,7 +874,7 @@ r3 工作区新增固定 MPP 的 `0002-av1d-fix-reference-lifetime-after-reset.p
 MPP 36 项与 FFmpeg 解码 3 项专项通过，真实完整函数及固定 public wrappers 经 ASan/UBSan
 执行，原源码负对照会失败。完整固定源码的两组 0001/0002 系列以 git/patch 零 fuzz/offset
 应用，生产媒体审计正对照通过，撤去任一 0002 均被拒绝；本次正式发行树 219 项通过，
-无失败或跳过，不混用并行管理器分支的回归计数（管理器分支全仓 432 项另见上文）。
+无失败或跳过，不混用并行管理器分支的回归计数（管理器分支全仓 435 项另见上文）。
 OBU 解析、当前帧分配、语法打包及 MPP/格式边界含替身，不能当作硬件解码验证；
 r3 已构建装板，但 r2 的循环断言仍待以下实机复验闭环。
 
@@ -986,6 +992,8 @@ r4 的提交、推送和构建以实际授权与 CI 结果为准，本轮不执�
 - HEVC Main10、高分辨率 10bit、P010、AFBC、4K60、多路并发、长稳及 RGA 逐像素正确性。
   VP9/AV1 10bit 小样本单次解码已通过；AV1 10bit 循环输入已发现断言，未解决。
 - 在线升级（RAUC）能否成功。
+- 管理器容器页的加载项列表/受控生命周期/日志、运行中 addon 容器的「进入容器」预选及终端连接；
+  目前仅通过隔离 fixture 与本地演示浏览器检查，未在实机 HA/Supervisor 与真实容器上验证。
 - 「刷写」一节中的步骤。
 
 ### 在设备上确认各项功能

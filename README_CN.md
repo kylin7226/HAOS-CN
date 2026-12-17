@@ -135,7 +135,8 @@ Rock 5B 的适配在分支 `rock5b-port` 上开发，可选宿主管理界面在
 > OTA/回滚仍未验证。媒体升级与内核 RGA 定向回移已随 r2 构建发布；签名使用独立 runner，
 > 滚动发布使用每次构建独立的资产和校验清单，CI 已实际运行；fork 尚未接入 Supervisor 的
 > OS 自动更新索引。可选宿主管理器外挂仅在选中 `BR2_PACKAGE_HAOS_ROCK5B_MANAGER` 时打包，
-> dev 镜像由 `rock5b-manager-build` 构建，尚未板端验证。固定版本及必验的 1080p/2K/4K30
+> dev 镜像由 `rock5b-manager-build` 构建，尚未板端验证；容器页提供加载项列表、经官方 HA CLI 的
+> 受控启停/重启/更新/日志入口，以及运行中受管 addon 容器进入终端的快捷入口。固定版本及必验的 1080p/2K/4K30
 > 矩阵见板级说明，请谨慎使用。
 
 ---

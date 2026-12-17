@@ -1002,6 +1002,45 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("no addons options", result["reason"])
         self.ops.runner.run.assert_not_awaited()
 
+    async def test_addon_list_and_lifecycle_use_public_cli_and_verify_engine(self):
+        self.production()
+        self.ops.runner.run = AsyncMock(return_value=json.dumps({"result": "ok", "data": {"addons": [
+            {"name": "SSH", "slug": "core_ssh", "version": "17.0.0", "state": "started", "options": {"secret_key": "synthetic-private"}}]}}))
+        result = await self.ops.dispatch("ha.action", {"target": "addon", "action": "list"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["data"]["addons"][0]["options"], "***")
+        self.assertNotIn("synthetic-private", json.dumps(result))
+        self.assertEqual(self.ops.runner.run.call_args.args[0],
+                         ["/usr/bin/ha", "addons", "--no-progress", "--raw-json"])
+        cases = {
+            "start": ({"version": "17.0.0"}, {"Running": False}, {"Running": True, "Status": "running"}),
+            "stop": ({"version": "17.0.0"}, {"Running": True}, {"Running": False, "Status": "exited"}),
+            "restart": ({"version": "17.0.0"}, {"Running": True, "StartedAt": "old"},
+                        {"Running": True, "Status": "running", "StartedAt": "new"}),
+            "update": ({"version": "17.0.0", "version_latest": "17.1.0"}, {"Running": True, "StartedAt": "old"},
+                       {"Running": True, "Status": "running", "StartedAt": "new"}),
+        }
+        for action, (before, old_state, new_state) in cases.items():
+            with self.subTest(action=action):
+                after = {**before, "version": "17.1.0"} if action == "update" else before
+                self.ops._managed_state = AsyncMock(side_effect=[old_state, new_state])
+                self.ops.runner.run = AsyncMock(side_effect=[json.dumps({"result": "ok", "data": before}),
+                                                             json.dumps({"result": "ok", "data": {}}),
+                                                             json.dumps({"result": "ok", "data": after})])
+                result = await self.ops.dispatch("ha.action", {"target": "addon", "action": action, "slug": "core_ssh"})
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(self.ops.runner.run.await_args_list[1].args[0],
+                                 ["/usr/bin/ha", "addons", action, "core_ssh", "--no-progress", "--raw-json"])
+        self.ops.runner.run.reset_mock()
+        result = await self.ops.dispatch("ha.action", {"target": "addon", "action": "remove", "slug": "core_ssh"})
+        self.assertTrue(result["readonly"])
+        self.ops.runner.run.assert_not_awaited()
+
+    async def test_fixture_addon_list_exposes_known_slugs_without_host_commands(self):
+        result = await self.ops.dispatch("ha.action", {"target": "addon", "action": "list"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([item["slug"] for item in result["data"]["addons"]], ["core_ssh", "core_configurator"])
+
     async def test_core_fixed_boolean_options_followup_matches_exact_schema(self):
         self.ha_mutation()
         self.ops._cli_data = AsyncMock(side_effect=[{"version": "2026.12.0"}, {},
@@ -1352,6 +1391,51 @@ pending.then(() => {
   assert.equal(S.authenticated, false);
   assert.equal(S.stateBusy, false);
 }).catch((error) => { console.error(error); process.exitCode = 1; });
+""")
+
+    def test_addon_enter_container_only_for_running_matching_container(self):
+        self.run_node(r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const S = {state: {containers: [
+  {id: 'a'.repeat(64), name: 'addon_core_ssh', status: 'running', category: 'managed'},
+  {id: 'b'.repeat(64), name: 'app_core_configurator', status: 'exited', category: 'managed'},
+  {id: 'c'.repeat(64), name: 'app_core_other', status: 'running', category: 'managed'},
+  {id: 'd'.repeat(64), name: 'addon_core_unknown', status: 'running', category: 'unknown'}
+]}, terminal: {target: ''}};
+let hash = '';
+const location = {set hash(value) { hash = value; }};
+let docker = true;
+const list = (value) => Array.isArray(value) ? value.slice(0, 512) : [];
+const table = (headers, rows) => ({headers, rows});
+const button = (label, handler, cls) => ({label, handler, cls, tag: 'button'});
+const node = (tag, cls, value) => ({tag, cls, value, textContent: value});
+const statusBadge = (value) => ({tag: 'span', value});
+const empty = (value) => ({tag: 'div', value});
+const addonTable = {replaceChildren(child) { this.child = child; }};
+const addonRows = [
+  {name: 'SSH', slug: 'core_ssh', version: '1', state: 'started', update_available: false},
+  {name: 'Editor', slug: 'core_configurator', version: '2', state: 'stopped', update_available: false},
+  {name: 'Other', slug: 'core_other', version: '3', state: 'started', update_available: false},
+  {name: 'Unknown', slug: 'core_unknown', version: '4', state: 'started', update_available: false}
+];
+const context = {S, location, list, dockerAvailable: () => docker, table, button, node, statusBadge, empty, addonTable, addonRows, console};
+vm.createContext(context);
+vm.runInContext(source.slice(source.indexOf('    function addonTerminalContainer('), source.indexOf('    function requestAddonParams(')), context);
+context.drawAddons();
+const rows = context.addonTable.child.rows;
+assert.equal(rows[0][5].label, '进入容器');
+assert.equal(rows[1][5].tag, 'span');
+assert.equal(rows[2][5].label, '进入容器');
+assert.equal(rows[3][5].tag, 'span');
+rows[0][5].handler();
+assert.equal(S.terminal.target, 'a'.repeat(64));
+assert.equal(hash, '#terminal');
+docker = false;
+context.drawAddons();
+assert.equal(context.addonTable.child.rows[0][5].tag, 'span');
 """)
 
     def test_terminal_resources_demo_and_failed_load_can_retry(self):

@@ -117,7 +117,9 @@ instructions, flashing steps and current verification status are documented in t
 > separate runner with build-specific rolling-release assets/checksums and has run in CI.
 > The fork is not connected to Supervisor's OS update index. The optional host manager
 > add-on is packaged only when `BR2_PACKAGE_HAOS_ROCK5B_MANAGER=y`; its dev image is built
-> by `rock5b-manager-build` and has not been verified on hardware. See the port notes for
+> by `rock5b-manager-build` and has not been verified on hardware. Its container page provides
+> add-on listing, controlled start/stop/restart/update/logs via the official HA CLI, and an
+> "enter container" shortcut to the terminal for running managed add-on containers. See the port notes for
 > pinned versions and the 1080p/2K/4K30 validation matrix.
 
 ---

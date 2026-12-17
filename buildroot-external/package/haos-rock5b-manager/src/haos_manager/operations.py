@@ -145,10 +145,13 @@ class Operations:
     @staticmethod
     def _safe_ha(data):
         # Addon options can contain arbitrary secret key names; mask all values.
-        safe = copy.deepcopy(data)
-        if "options" in safe:
-            safe["options"] = "***"
-        return redact(safe)
+        def mask(value):
+            if isinstance(value, dict):
+                return {key: ("***" if key == "options" else mask(item)) for key, item in value.items()}
+            if isinstance(value, list):
+                return [mask(item) for item in value]
+            return value
+        return redact(mask(copy.deepcopy(data)))
 
     @classmethod
     def _ota_version(cls, value, stable=False):
@@ -308,6 +311,10 @@ class Operations:
         if self.fixture:
             if action == "logs":
                 return {"ok": True, "lines": ["fixture public HA CLI logs"], "redacted": True}
+            if target == "addons" and action == "list":
+                return {"ok": True, "fixture": True, "target": target, "action": action, "data": {"addons": [
+                    {"name": "SSH & Web Terminal", "slug": "core_ssh", "version": "17.0.0", "state": "started", "update_available": False},
+                    {"name": "File editor", "slug": "core_configurator", "version": "5.8.0", "state": "stopped", "update_available": True}]}}
             return {"ok": True, "fixture": True, "target": target, "action": action,
                     "data": {"state": "running" if action != "stop" else "stopped", **({"version": version} if version else {})}}
         async with self._ha_lock:

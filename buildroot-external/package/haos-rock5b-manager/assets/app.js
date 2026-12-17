@@ -55,6 +55,7 @@
     // Non-secret mutation uncertainty survives navigation; only ssh.snapshot clears it.
     ssh: { needsRefresh: false },
     logs: { source: 'host', lines: 200, filter: '', paused: false, follow: true, busy: false, text: '', at: null, truncated: false },
+    addons: { rows: [], at: null, busy: false },
     terminal: { term: null, fit: null, ws: null, target: '', ready: false, connecting: false, observer: null, disposables: [], outputPending: 0, generation: 0, unavailable: '' }
   };
   let confirmResolve = null;
@@ -393,6 +394,7 @@
     S.metrics = null; S.metricError = ''; S.metricsBusy = false;
     S.selectedContainer = '';
     S.logs = { source: 'host', lines: 200, filter: '', paused: false, follow: true, busy: false, text: '', at: null, truncated: false };
+    S.addons = { rows: [], at: null, busy: false };
     resetTerminalResources();
     $('page-content')?.replaceChildren(); $('tasks-list')?.replaceChildren();
     if ($('task-count')) $('task-count').textContent = '0';
@@ -1345,6 +1347,110 @@
     target.addEventListener('change', sync); act.addEventListener('change', sync); version.addEventListener('input', sync);
     optionControls.forEach(({ control }) => control.addEventListener('change', sync));
     append(ha, append(node('div', 'toolbar'), field('目标', target), field('操作', act), field('Core 版本（可选）', version)), options, reason, submit, output, note('addon options 明确禁用：CLI 5.6.0 缺少此命令，不能绕过 CLI 注入 token / API。受管 addon / plugin 未发现正式身份与能力时仅只读，不凭容器名字推断操作。'), button('addon options · 后端未支持', null, '', true)); sync(); root.append(ha);
+
+    const addons = panel('加载项（Add-ons）· 官方 HA CLI');
+    const addonOut = node('div'); const addonTable = node('div'); const addonResult = node('div');
+    let addonRows = Array.isArray(S.addons.rows) ? S.addons.rows.slice(0, 128) : [];
+    let addonBusy = false;
+    const addonSelect = select([]);
+    const addonAct = select([['info', '读取信息'], ['status', '读取实际状态'], ['logs', '日志'], ['start', '启动'], ['stop', '停止'], ['restart', '重启'], ['update', '官方渠道更新']]);
+    const addonLines = input('number', 100); addonLines.min = '1'; addonLines.max = '500';
+    const addonReason = node('p', 'small muted');
+    const addonAvailable = () => {
+      const service = serviceMatch('supervisor');
+      return !!service && !S.stateError && service.disabled !== true && service.readonly !== true && Array.isArray(service.actions) && service.actions.includes('info') && !!S.csrf && S.authenticated;
+    };
+    const addonLoad = button('刷新加载项列表', () => { loadAddons(); });
+    function addonTerminalContainer(slug) {
+      const matches = list(S.state?.containers).filter((c) => {
+        const name = String(c.name || '').replace(/^\/+/, '');
+        return (name === `addon_${slug}` || name === `app_${slug}`) && c.category === 'managed';
+      });
+      return matches.length === 1 && matches[0].status === 'running' && dockerAvailable() === true ? matches[0] : null;
+    }
+    function drawAddons() {
+      addonTable.replaceChildren(addonRows.length ? table(['名称', 'Slug', '版本', '状态', '更新', '容器'], addonRows.map((r) => {
+        const state = r.state === 'started' ? 'running' : r.state;
+        const container = addonTerminalContainer(r.slug);
+        const enter = container
+          ? button('进入容器', () => { S.terminal.target = String(container.id); location.hash = '#terminal'; }, 'small-button')
+          : node('span', 'muted', '—');
+        return [r.name, r.slug, r.version, statusBadge(state), r.update_available === true ? '有可用更新' : r.update_available === false ? '无' : '未提供', enter];
+      })) : empty('尚未读取加载项列表，或未安装任何加载项。不会用示例填充。'));
+    }
+    function requestAddonParams() {
+      if (!addonAvailable()) return null;
+      const slug = addonSelect.value;
+      if (!/^[a-z0-9][a-z0-9_-]{0,79}$/.test(slug) || slug === 'self') return null;
+      const params = { target: 'addon', action: addonAct.value, slug };
+      if (params.action === 'logs') {
+        const lines = Number(addonLines.value);
+        if (!Number.isInteger(lines) || lines < 1 || lines > 500) return null;
+        params.lines = lines;
+      }
+      return params;
+    }
+    function syncAddon() {
+      const busy = addonBusy || S.addons.busy; const available = addonAvailable(); const current = addonSelect.value;
+      addonSelect.replaceChildren(...addonRows.map((r) => { const o = node('option', '', `${r.name} · ${r.slug}`); o.value = r.slug; return o; }));
+      if (addonRows.some((r) => r.slug === current)) addonSelect.value = current;
+      addonSelect.disabled = busy || !available || !addonRows.length;
+      addonAct.disabled = busy || !available || !addonRows.length;
+      const logging = addonAct.value === 'logs';
+      addonLines.disabled = !logging || busy || !available || !addonRows.length || !S.csrf;
+      addonLoad.disabled = busy || !available;
+      addonSubmit.disabled = busy || !requestAddonParams();
+      addonReason.textContent = !available ? '不可用：Supervisor 未声明可用信息，或会话缺少 CSRF；不绕过 HA CLI 直接操作受管容器。' : !addonRows.length ? '尚无加载项清单，请刷新列表；不凭容器名称推断 addon。' : logging && !requestAddonParams() ? '日志行数必须为 1–500 的整数。' : '仅经官方 HA CLI 执行固定动作；启动 / 停止 / 重启 / 更新会再次确认并回读实际引擎状态。addon 更新只走官方默认渠道，不接受任意版本 pin；options 明确禁用。';
+    }
+    async function loadAddons() {
+      if (S.addons.busy || !addonAvailable()) return;
+      S.addons.busy = true; syncAddon();
+      addonOut.replaceChildren(note('正在读取加载项列表；等待宿主任务结果，不会自动重试。'));
+      try {
+        const result = await action('ha.action', { target: 'addon', action: 'list' }, '加载项列表');
+        if (result?.ok === true) {
+          const raw = obj(result.data).addons;
+          if (!Array.isArray(raw)) throw new Error('加载项列表响应缺少 addons 数组，未更新清单。');
+          const seen = new Set(); const rows = [];
+          raw.slice(0, 128).forEach((item) => {
+            const r = obj(item); const slug = text(r.slug, '');
+            if (!/^[a-z0-9][a-z0-9_-]{0,79}$/.test(slug) || slug === 'self' || seen.has(slug)) return;
+            seen.add(slug);
+            rows.push({ name: text(r.name, slug), slug, version: text(r.version, 'N/A'), state: text(r.state, 'unknown'), update_available: typeof r.update_available === 'boolean' ? r.update_available : null });
+          });
+          addonRows = rows; S.addons.rows = rows; S.addons.at = Date.now();
+          addonOut.replaceChildren(note(`已读取 ${rows.length} 个已安装加载项；仅显示名称、Slug、版本、状态与更新标记，不展示 options 或凭据。`));
+        } else addonOut.replaceChildren(resultBlock(result));
+      } catch (error) { addonOut.replaceChildren(note(error.message, 'danger')); }
+      finally {
+        if (S.addons.at === null) S.addons.at = Date.now();
+        S.addons.busy = false;
+        if (addons.isConnected) { drawAddons(); syncAddon(); }
+        else if (S.page === 'containers' && S.authenticated) renderPage();
+      }
+    }
+    const addonSubmit = button('执行加载项操作', async () => {
+      const params = requestAddonParams(); if (!params || addonBusy) return;
+      addonBusy = true; syncAddon();
+      try {
+        if (params.action === 'logs') {
+          addonResult.replaceChildren(note('请求已提交，等待服务端结果；不会自动重试。'));
+          try {
+            const result = await action('ha.action', params, `加载项日志 · ${params.slug}`);
+            if (result?.ok === true && Array.isArray(result.lines)) {
+              addonResult.replaceChildren(node('h3', '', `加载项日志 · ${params.slug}`), node('pre', 'result-code', result.lines.map((line) => text(line, '')).join('\n') || '（无日志行）'), note('日志已由后端脱敏；仍可能包含应用自行输出的敏感信息，分享前人工核对。', 'warning'));
+            } else addonResult.replaceChildren(resultBlock(result));
+          } catch (error) { addonResult.replaceChildren(note(error.message, 'danger')); }
+        } else {
+          const mutation = ['start', 'stop', 'restart', 'update'].includes(params.action);
+          await runAt(addonResult, 'ha.action', params, `加载项操作 · ${params.slug} ${params.action}`, mutation ? `目标加载项 ${params.slug}。启动 / 停止 / 重启 / 官方更新可能中断加载项或 HA；仅走官方 HA CLI，不接受任意版本 pin 或 options 写入。请先备份并等待后台任务实际结果。` : null);
+        }
+      } finally { addonBusy = false; syncAddon(); }
+    }, 'primary');
+    addonSelect.addEventListener('change', syncAddon); addonAct.addEventListener('change', syncAddon); addonLines.addEventListener('input', syncAddon);
+    append(addons, note('加载项清单与操作仅通过官方 HA CLI；运行中的对应容器可直接进入终端并预选，不读取或修改 addon options，不通过 Docker 启停受管容器。'), append(node('div', 'toolbar'), addonLoad), addonOut, addonTable, append(node('div', 'toolbar'), field('加载项', addonSelect), field('操作', addonAct), field('日志行数（1–500）', addonLines, 'compact')), addonReason, addonSubmit, addonResult);
+    drawAddons(); syncAddon(); root.append(addons);
+    if (!S.addons.at && addonAvailable()) loadAddons();
   }
   function renderContainerDetail(destination, c) {
     const kind = containerClass(c); const id = text(c.id, '');
