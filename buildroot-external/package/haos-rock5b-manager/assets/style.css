@@ -165,6 +165,8 @@ summary { cursor: pointer; color: var(--blue); padding: 6px 0; }
 dialog { width: min(700px, calc(100% - 32px)); max-height: 85vh; padding: 28px; background: var(--panel); color: var(--text); border: 1px solid #516173; border-radius: 10px; }
 dialog::backdrop { background: rgb(0 0 0 / 70%); }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+.row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+textarea.file-editor { min-height: 320px; }
 footer { display: flex; flex-wrap: wrap; gap: 12px 24px; padding: 20px 32px; border-top: 1px solid var(--line); color: #97a6b8; font: 11px var(--mono); }
 footer span:last-child { margin-left: auto; }
 .mobile-only { display: none; }

@@ -11,7 +11,7 @@ import struct
 ROOT = Path(__file__).resolve().parents[2]
 REQUIRED_MODULES = {
     "__init__.py", "__main__.py", "auth.py", "broker.py", "cli.py",
-    "containers.py", "demo.py", "hardware.py", "host.py", "metrics.py",
+    "containers.py", "demo.py", "files.py", "hardware.py", "host.py", "metrics.py",
     "operations.py", "protocol.py", "ssh.py", "ssh_keys.py", "tasks.py", "terminal.py", "webapi.py",
 }
 REQUIRED_UNITS = {

@@ -119,7 +119,12 @@ instructions, flashing steps and current verification status are documented in t
 > add-on is packaged only when `BR2_PACKAGE_HAOS_ROCK5B_MANAGER=y`; its dev image is built
 > by `rock5b-manager-build` and has not been verified on hardware. Its container page provides
 > add-on listing, controlled start/stop/restart/update/logs via the official HA CLI, and an
-> "enter container" shortcut to the terminal for running managed add-on containers. See the port notes for
+> "enter container" shortcut to the terminal for running managed add-on containers. Its files
+> page provides browsing, text editing, create/rename/delete (no recursion), chunked upload and
+> streaming download inside named roots (data/overlay/boot writable, etc/root read-only views),
+> with symlink/`..`/special-file rejection, optimistic-concurrency atomic saves and extra
+> confirmation for boot (vfat) writes; this is verified only in isolated fixtures/temp dirs, not
+> on hardware. See the port notes for
 > pinned versions and the 1080p/2K/4K30 validation matrix.
 
 ---

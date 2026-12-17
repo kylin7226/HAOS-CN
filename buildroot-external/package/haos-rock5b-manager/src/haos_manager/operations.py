@@ -18,6 +18,7 @@ import signal
 import subprocess
 
 from .containers import Containers, _gather
+from .files import FILE_MUTATIONS, FILE_OPERATIONS, Files
 from .hardware import Hardware
 from .ssh import SSH
 from .host import Host, Rejected, Runner, Store, fields, integer, readonly, redact, text
@@ -45,7 +46,7 @@ class Operations:
             "journal": ["/usr/bin/journalctl", "--no-pager", "--output=short-iso"],
             "manager": ["/usr/bin/journalctl", "--no-pager", "--output=short-iso", "--unit=haos-manager.service", "--unit=haos-manager-broker.service"]}
     MUTATIONS = {"config.apply", "ssh.apply", "ssh.rollback", "container.adopt", "container.action", "container.rebuild",
-                 "container.rollback", "disk.clean", "inventory.refresh", "ota.check", "ota.install"}
+                 "container.rollback", "disk.clean", "inventory.refresh", "ota.check", "ota.install"} | FILE_MUTATIONS
     CORE_VERSION = r"[0-9]{4}\.(?:0|[1-9][0-9]?)\.(?:0|[1-9][0-9]{0,2})(?:b[0-9]{1,3})?"
     OTA_VERSION = r"(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.[1-9][0-9]{0,5}"
     CORE_OPTIONS = {"boot", "watchdog", "backups_exclude_database", "duplicate_log_file"}
@@ -65,6 +66,7 @@ class Operations:
         self.hardware = Hardware(fixture)
         self.containers = Containers(self.store, fixture)
         self.containers.inventory_source = self._inventory_sources
+        self.files = Files(self.state_dir, fixture, store=self.store)
         self.ota_runner = Runner(fixture)
         self.ota_runner.BINARIES = {self.OTA_BINARY}
         self._cli_capabilities = {}
@@ -608,6 +610,7 @@ class Operations:
         container.adopt: {id, confirm:true}; container.action: {id, action}
         container.preview: {id, image:approved digest}; rebuild/rollback: {token}
         disk.preview: {ids:[full IDs]}; disk.clean: {token}
+        files.*: named-root file management; see files.Files.handle for per-operation fields
         """
         try:
             text(operation, r"[a-z]+(?:\.[a-z]+)?", 64)
@@ -615,6 +618,8 @@ class Operations:
                 raise Rejected("params must be an object")
             if not self.fixture and operation in self.MUTATIONS and os.geteuid() != 0:
                 return readonly("mutations require the root broker")
+            if operation in FILE_OPERATIONS:
+                return await asyncio.to_thread(self.files.handle, operation, params)
             if operation == "ssh.snapshot":
                 fields(params, set())
                 return self.ssh.snapshot()

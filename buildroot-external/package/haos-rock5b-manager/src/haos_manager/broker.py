@@ -8,6 +8,7 @@ import stat
 import time
 
 from .auth import Throttle, private_json, verify_password
+from .files import FILE_MUTATIONS, FILE_OPERATIONS
 from .metrics import Metrics
 from .protocol import MAX_MESSAGE, peer_uid, read_message, send_message
 from .terminal import Terminal
@@ -153,6 +154,13 @@ class Broker:
                 result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
                 if operation in {"ssh.apply", "ssh.rollback"}:
                     self.audit(operation, result.get("ok") is True)
+            elif operation in FILE_OPERATIONS:
+                # Synchronous: the task queue only keeps a generic failure reason,
+                # which would hide file conflict/readonly details from the editor.
+                result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
+                if operation in FILE_MUTATIONS and not (
+                        operation == "files.upload" and params.get("phase") != "finish"):
+                    self.audit(operation, result.get("ok") is True)
             elif operation in OPERATIONS:
                 if operation in {"snapshot", "logs.read", "container.inspect", "config.preview", "container.preview", "disk.preview", "ota.status", "ssh.preview", "settings.preview"}:
                     result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
@@ -166,7 +174,7 @@ class Broker:
                 raise ValueError("维护动作不受支持")
             await send_message(writer, {"result": result})
         except (ValueError, OSError, TimeoutError, KeyError, TypeError):
-            if isinstance(operation, str) and (operation == "auth.login" or operation in OPERATIONS or operation.startswith("terminal.")):
+            if isinstance(operation, str) and (operation == "auth.login" or operation in OPERATIONS or operation in FILE_OPERATIONS or operation.startswith("terminal.")):
                 self.audit(operation, False)
             try:
                 await send_message(writer, {"error": "动作被拒绝、超时或服务不可用；请核对参数及宿主日志"})

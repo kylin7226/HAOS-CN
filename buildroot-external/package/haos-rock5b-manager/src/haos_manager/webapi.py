@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hmac
 import ipaddress
 import json
@@ -12,6 +13,7 @@ from .broker import OPERATIONS
 from .protocol import connect, read_message, rpc, send_message
 
 COOKIE = "haos_manager_session"
+FILE_BODY_LIMIT = 512 * 1024
 
 
 class AuthenticationRequired(ValueError):
@@ -25,6 +27,7 @@ class WebAPI:
         self.sessions = Sessions()
         self.terminal_grants = {}
         self.sockets = {}
+        self.file_uploads = {}
         self.assets = Path("/usr/share/haos-manager")
 
     async def call(self, operation, params=None):
@@ -110,6 +113,106 @@ class WebAPI:
         if operation not in OPERATIONS or operation == "snapshot" or not isinstance(params, dict):
             raise ValueError("动作不受支持")
         return web.json_response({"result": await self.call(operation, params)})
+
+    async def read_json(self, request, limit):
+        # File payloads exceed the global 64 KiB client_max_size, so they are
+        # streamed with an explicit per-route cap instead of request.json().
+        if request.content_type != "application/json":
+            raise ValueError("请求必须为 JSON")
+        length = request.content_length
+        if length is not None and length > limit:
+            raise ValueError("请求体超过限额")
+        chunks, size = [], 0
+        async for chunk in request.content.iter_chunked(65536):
+            size += len(chunk)
+            if size > limit:
+                raise ValueError("请求体超过限额")
+            chunks.append(chunk)
+        try:
+            value = json.loads(b"".join(chunks))
+        except (ValueError, UnicodeError) as exc:
+            raise ValueError("请求 JSON 无效") from exc
+        if not isinstance(value, dict):
+            raise ValueError("请求参数必须为对象")
+        return value
+
+    async def file_roots(self, request):
+        from aiohttp import web
+        self.session(request)
+        return web.json_response({"result": await self.call("files.roots", {})})
+
+    def _file_handler(self, operation):
+        async def handler(request):
+            from aiohttp import web
+            self.session(request, csrf=True)
+            data = await self.read_json(request, FILE_BODY_LIMIT)
+            return web.json_response({"result": await self.call(operation, data)})
+        return handler
+
+    async def file_upload(self, request):
+        from aiohttp import web
+        token, _ = self.session(request, csrf=True)
+        data = await self.read_json(request, FILE_BODY_LIMIT)
+        now = time.monotonic()
+        self.file_uploads = {key: expires for key, expires in self.file_uploads.items()
+                             if expires > now and self.sessions.get(key, touch=False)}
+        phase = data.get("phase")
+        if phase == "begin" and token in self.file_uploads:
+            raise ValueError("每个会话同时只能进行一个上传")
+        result = await self.call("files.upload", data)
+        if phase == "begin" and result.get("ok") is True:
+            self.file_uploads[token] = now + 130
+        elif phase in ("finish", "abort"):
+            self.file_uploads.pop(token, None)
+        return web.json_response({"result": result})
+
+    async def file_download(self, request):
+        from aiohttp import web
+        token, _ = self.session(request, csrf=True)
+        data = await self.read_json(request, FILE_BODY_LIMIT)
+        root, path = data.get("root"), data.get("path")
+        first = await self.call("files.download", {"root": root, "path": path})
+        if first.get("ok") is not True:
+            return web.json_response({"result": first})
+        identity, size = first["identity"], first["size"]
+        name = path.rsplit("/", 1)[-1] if isinstance(path, str) else ""
+        name = "".join(ch if ch.isascii() and (ch.isalnum() or ch in "._-") else "_" for ch in name) or "download"
+        response = web.StreamResponse(headers={
+            "Content-Type": "application/octet-stream",
+            "Content-Disposition": f'attachment; filename="{name}"',
+            "Content-Length": str(size),
+            "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "no-store",
+            "Strict-Transport-Security": "max-age=31536000",
+        })
+        await response.prepare(request)
+        # Headers are already sent; a mid-stream failure can only truncate the
+        # body. Content-Length then lets the client detect the incomplete file.
+        try:
+            chunk = base64.b64decode(first["data"])
+            await response.write(chunk)
+            offset = len(chunk)
+            while offset < size:
+                if not self.sessions.get(token, touch=False):
+                    break
+                result = await self.call("files.download",
+                                         {"root": root, "path": path, "offset": offset, "identity": identity})
+                if result.get("ok") is not True:
+                    break
+                chunk = base64.b64decode(result["data"])
+                if not chunk:
+                    break
+                await response.write(chunk)
+                offset += len(chunk)
+                if result.get("eof"):
+                    break
+        except (ValueError, OSError, TimeoutError, KeyError, TypeError):
+            pass
+        finally:
+            await response.write_eof()
+        return response
 
     async def terminal_grant(self, request):
         from aiohttp import web
@@ -227,6 +330,11 @@ class WebAPI:
         app.router.add_get("/api/state", self.state)
         app.router.add_get("/api/metrics", self.metrics)
         app.router.add_post("/api/action", self.action)
+        app.router.add_get("/api/files/roots", self.file_roots)
+        for name in ("list", "read", "save", "mkdir", "rename", "delete"):
+            app.router.add_post("/api/files/" + name, self._file_handler("files." + name))
+        app.router.add_post("/api/files/upload", self.file_upload)
+        app.router.add_post("/api/files/download", self.file_download)
         app.router.add_post("/api/terminal/grant", self.terminal_grant)
         app.router.add_get("/api/terminal", self.terminal)
         app.router.add_get("/", lambda request: web.FileResponse(self.assets / "index.html"))

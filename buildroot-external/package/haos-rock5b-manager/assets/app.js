@@ -13,6 +13,7 @@
     hardware: ['硬件', 'HOST / HARDWARE', '按实际设备与指标源展示；驱动存在不等于加速任务通过。'],
     containers: ['容器', 'WORKLOAD / CONTAINERS', '区分 HA 受管、独立与未知对象，不绕过 Supervisor。'],
     disks: ['磁盘', 'STORAGE / DISKS', '先预览，后确认。HA 数据、卷、备份与回退资产受保护。'],
+    files: ['文件', 'HOST / FILES', '命名 root 内的浏览、编辑与受限传输；不跟随符号链接，不递归删除。'],
     logs: ['日志与诊断', 'DIAGNOSTICS / LOGS', '限量读取，故障按组件降级；原始日志可能包含敏感信息。'],
     terminal: ['终端', 'MAINTENANCE / TERMINAL', '真实 PTY · 默认不连接 · 不自动重连或重放输入。'],
     settings: ['管理设置', 'MANAGER / SETTINGS', '独立会话、监听、证书元信息与审计，不显示私钥。']
@@ -56,6 +57,7 @@
     ssh: { needsRefresh: false },
     logs: { source: 'host', lines: 200, filter: '', paused: false, follow: true, busy: false, text: '', at: null, truncated: false },
     addons: { rows: [], at: null, busy: false },
+    files: { roots: [], rootsLoaded: false, root: 'data', path: '', entries: [], total: 0, nextCursor: null, showHidden: false, busy: false, error: '', editor: null, renaming: null, upload: null, message: '', messageKind: '' },
     terminal: { term: null, fit: null, ws: null, target: '', ready: false, connecting: false, observer: null, disposables: [], outputPending: 0, generation: 0, unavailable: '' }
   };
   let confirmResolve = null;
@@ -630,9 +632,310 @@
     disposeSSH?.(); disposeSSH = null;
     const root = $('page-content'); root.replaceChildren(); root.setAttribute('aria-busy', 'false');
     root.append(node('p', 'small muted', `页面对象快照：${S.stateAt ? time(S.stateAt) : '尚未获取'} · 顶部状态与指标自动更新；详情 / 编辑通过刷新或重新进入更新，不重置正在操作的表单。`));
-    if (!S.state && !['terminal', 'logs'].includes(S.page)) root.append(note(S.stateError || '正在获取状态；以下 N/A 不是零值。', S.stateError ? 'warning' : ''));
-    const renderers = { overview: renderOverview, system: renderSystem, access: renderAccess, hardware: renderHardware, containers: renderContainers, disks: renderDisks, logs: renderLogs, terminal: renderTerminal, settings: renderSettings };
+    if (!S.state && !['terminal', 'logs', 'files'].includes(S.page)) root.append(note(S.stateError || '正在获取状态；以下 N/A 不是零值。', S.stateError ? 'warning' : ''));
+    const renderers = { overview: renderOverview, system: renderSystem, access: renderAccess, hardware: renderHardware, containers: renderContainers, disks: renderDisks, files: renderFiles, logs: renderLogs, terminal: renderTerminal, settings: renderSettings };
     renderers[S.page](root);
+  }
+
+  const FILE_TRANSFER_LIMIT = 8 * 1024 * 1024;
+  function bytesLabel(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return 'N/A';
+    const units = ['B', 'KiB', 'MiB']; let n = value; let i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i += 1; }
+    return `${n.toLocaleString('zh-CN', { maximumFractionDigits: i ? 1 : 0 })} ${units[i]}`;
+  }
+  function b64ToBytes(value) {
+    const raw = atob(value); const out = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i += 1) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+  function bytesToB64(bytes) {
+    let raw = ''; const step = 32768;
+    for (let i = 0; i < bytes.length; i += step) raw += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+    return btoa(raw);
+  }
+  function hexDigest(buffer) { return Array.from(new Uint8Array(buffer)).map((b) => b.toString(16).padStart(2, '0')).join(''); }
+  function joinPath(dir, name) { return dir ? `${dir}/${name}` : name; }
+  function filesRootInfo(id) { return S.files.roots.find((r) => r.id === id) || {}; }
+  function filesMessage(message, kind = '') { S.files.message = message; S.files.messageKind = kind; }
+
+  async function fileRequest(name, params) {
+    if (!S.authenticated) throw new Error('请先登录独立管理器。');
+    const data = await api(`/api/files/${name}`, 'POST', params);
+    const result = obj(data.result);
+    if (!Object.keys(result).length) throw new Error('接口缺少 result 对象，文件操作结果待确认。');
+    return result;
+  }
+  async function filesLoadRoots() {
+    const f = S.files;
+    try {
+      const data = await api('/api/files/roots', 'GET');
+      f.roots = list(obj(data.result).roots);
+      if (f.roots.length && !f.roots.some((r) => r.id === f.root)) f.root = f.roots[0].id;
+      f.error = '';
+    } catch (error) { f.error = error.message; }
+  }
+  async function filesList(cursor = 0, append = false) {
+    const f = S.files; f.busy = true; f.error = ''; renderPage();
+    try {
+      const result = await fileRequest('list', { root: f.root, path: f.path, cursor, limit: 200, show_hidden: f.showHidden });
+      if (result.ok !== true) throw new Error(text(result.reason, '目录读取失败'));
+      const entries = list(result.entries);
+      f.entries = append ? f.entries.concat(entries) : entries;
+      f.total = typeof result.total === 'number' ? result.total : f.entries.length;
+      f.nextCursor = typeof result.next_cursor === 'number' ? result.next_cursor : null;
+    } catch (error) { f.error = error.message; if (!append) f.entries = []; }
+    finally { f.busy = false; renderPage(); }
+  }
+  async function filesOpen(root, path) {
+    const f = S.files; f.busy = true; renderPage();
+    try {
+      const r = await fileRequest('read', { root, path });
+      if (r.ok !== true) throw new Error(text(r.reason, '读取失败'));
+      if (r.text !== true) {
+        f.editor = { root, path, readOnlyView: true, reason: text(r.reason, '该文件不可编辑，仅可下载'), size: r.size };
+      } else {
+        const decoded = new TextDecoder('utf-8', { fatal: true }).decode(b64ToBytes(r.content));
+        const content = (r.bom ? '﻿' : '') + decoded;
+        f.editor = { root, path, content, original: content, sha256: r.sha256, mtime_ns: r.mtime_ns, newline: r.newline, dirty: false, create: false, editable: r.editable === true && r.readonly !== true, size: r.size, readOnlyView: false };
+      }
+      filesMessage('');
+    } catch (error) { filesMessage(error.message, 'danger'); f.editor = null; }
+    finally { f.busy = false; renderPage(); }
+  }
+  async function filesSave() {
+    const f = S.files; const ed = f.editor;
+    if (!ed || ed.readOnlyView || !ed.editable) return;
+    const bytes = new TextEncoder().encode(ed.content);
+    if (bytes.length > MAX_TEXT) { filesMessage('文本超过 256 KiB 编辑上限，未保存', 'danger'); renderPage(); return; }
+    const info = filesRootInfo(ed.root);
+    const params = { root: ed.root, path: ed.path, content: bytesToB64(bytes) };
+    if (info.vfat) {
+      if (!await confirmAction('写入 boot 分区', 'boot 为 vfat 引导分区，写入可能影响启动。确认已备份并核对目标文件。', { path: ed.path })) return;
+      params.confirm = true;
+    }
+    if (ed.create) params.create = true;
+    else { params.expected_sha256 = ed.sha256; if (typeof ed.mtime_ns === 'number') params.expected_mtime_ns = ed.mtime_ns; }
+    f.busy = true; renderPage();
+    try {
+      const r = await fileRequest('save', params);
+      if (r.ok === true) {
+        ed.sha256 = r.sha256; ed.mtime_ns = r.mtime_ns; ed.original = ed.content; ed.dirty = false; ed.create = false; ed.size = r.size;
+        filesMessage('已保存'); announce('文件已保存');
+        await filesList();
+      } else if (r.conflict) { filesMessage(text(r.reason, '文件已被其他进程修改；请重新加载后再保存'), 'danger'); }
+      else { filesMessage(text(r.reason, '保存被拒绝'), 'danger'); }
+    } catch (error) { filesMessage(error.message, 'danger'); }
+    finally { f.busy = false; renderPage(); }
+  }
+  async function filesDownload(root, path) {
+    const f = S.files;
+    if (!S.demo && location.protocol !== 'https:') { filesMessage('下载仅通过 HTTPS 发送', 'danger'); renderPage(); return; }
+    if (!S.csrf) { filesMessage('会话未提供 CSRF，下载不可用', 'danger'); renderPage(); return; }
+    filesMessage('正在下载…'); renderPage();
+    try {
+      const response = await fetch('/api/files/download', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': S.csrf, Accept: 'application/octet-stream' }, body: JSON.stringify({ root, path }), credentials: 'same-origin', cache: 'no-store', redirect: 'error' });
+      if (response.status === 401) { expireSession(); throw new Error('会话已过期，请重新登录'); }
+      if (!response.ok) {
+        let message = `下载失败：HTTP ${response.status}`;
+        try { message = text(obj(await response.json()).error, message); } catch { /* 非 JSON 错误体 */ }
+        throw new Error(message);
+      }
+      const expected = Number(response.headers.get('Content-Length'));
+      const reader = response.body.getReader(); const chunks = []; let bytes = 0;
+      for (;;) {
+        const part = await reader.read(); if (part.done) break;
+        bytes += part.value.byteLength;
+        if (bytes > FILE_TRANSFER_LIMIT) { await reader.cancel(); throw new Error('下载超过 8 MiB 限额，已停止'); }
+        chunks.push(part.value);
+      }
+      if (Number.isFinite(expected) && bytes !== expected) throw new Error('下载不完整（长度与服务端声明不符）；文件可能已变化，请重试');
+      const name = path.split('/').pop() || 'download';
+      const url = URL.createObjectURL(new Blob(chunks, { type: 'application/octet-stream' }));
+      const a = node('a'); a.href = url; a.download = name; document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      filesMessage(`已下载 ${name}（${bytesLabel(bytes)}）`);
+    } catch (error) { filesMessage(error.message, 'danger'); }
+    renderPage();
+  }
+  async function filesUpload(file) {
+    const f = S.files;
+    if (!file) return;
+    const name = file.name;
+    if (!name || name.length > 255 || name === '.' || name === '..' || /[/\\\u0000-\u001f]/.test(name)) { filesMessage('文件名无效', 'danger'); renderPage(); return; }
+    if (file.size > FILE_TRANSFER_LIMIT) { filesMessage('文件超过 8 MiB 上传上限', 'danger'); renderPage(); return; }
+    if (f.entries.some((e) => e.name === name)) { filesMessage('目标已存在；上传不覆盖，请先重命名或删除', 'danger'); renderPage(); return; }
+    const info = filesRootInfo(f.root);
+    if (info.readonly) { filesMessage('该 root 只读', 'danger'); renderPage(); return; }
+    const path = joinPath(f.path, name);
+    if (info.vfat && !await confirmAction('上传到 boot 分区', 'boot 为 vfat 引导分区，写入可能影响启动。确认已备份并核对目标文件。', { path })) return;
+    f.upload = { name, progress: 0 }; renderPage();
+    try {
+      const buffer = await file.arrayBuffer();
+      const digest = hexDigest(await crypto.subtle.digest('SHA-256', buffer));
+      const begin = await fileRequest('upload', { phase: 'begin', root: f.root, path, size: file.size, sha256: digest, ...(info.vfat ? { confirm: true } : {}) });
+      if (begin.ok !== true) throw new Error(text(begin.reason, '上传开始被拒绝'));
+      const token = begin.token;
+      const chunkLimit = typeof begin.chunk_limit === 'number' && begin.chunk_limit > 0 ? begin.chunk_limit : 262144;
+      let offset = 0;
+      while (offset < buffer.byteLength) {
+        const slice = new Uint8Array(buffer.slice(offset, offset + chunkLimit));
+        const r = await fileRequest('upload', { phase: 'chunk', token, offset, data: bytesToB64(slice) });
+        if (r.ok !== true || typeof r.offset !== 'number') throw new Error(text(r.reason, '上传分块失败'));
+        offset = r.offset; f.upload.progress = offset; renderPage();
+      }
+      const fin = await fileRequest('upload', { phase: 'finish', token });
+      if (fin.ok !== true) throw new Error(text(fin.reason, '上传完成被拒绝'));
+      filesMessage(`已上传 ${name}`); announce(`已上传 ${name}`);
+      await filesList();
+    } catch (error) { filesMessage(error.message, 'danger'); }
+    finally { f.upload = null; renderPage(); }
+  }
+  async function filesMutate(name, params, title, danger) {
+    if (danger && !await confirmAction(title, danger, params)) return;
+    const f = S.files; f.busy = true; renderPage();
+    try {
+      const r = await fileRequest(name, params);
+      if (r.ok === true) {
+        filesMessage(`${title}：完成`); announce(`${title}：完成`);
+        if (f.editor && (f.editor.path === params.path || f.editor.path === params.new_path)) f.editor = null;
+        await filesList();
+      } else { filesMessage(text(r.reason, `${title}被拒绝`), 'danger'); }
+    } catch (error) { filesMessage(error.message, 'danger'); }
+    finally { f.busy = false; renderPage(); }
+  }
+  function filesVfatConfirm(info, params, title) {
+    if (!info.vfat) return Promise.resolve(true);
+    return confirmAction(title, 'boot 为 vfat 引导分区，写入可能影响启动。确认已备份并核对目标。', params).then((ok) => { if (ok) params.confirm = true; return ok; });
+  }
+
+  function renderFiles(root) {
+    const f = S.files;
+    if (!f.rootsLoaded) { f.rootsLoaded = true; filesLoadRoots().then(() => { if (S.page === 'files') filesList(); }); }
+    const info = filesRootInfo(f.root);
+    const writable = info.readonly !== true;
+    const toolbar = node('div', 'toolbar');
+    const rootSelect = select(f.roots.map((r) => [r.id, `${r.id} · ${r.path}${r.readonly ? '（只读）' : ''}`]), f.root);
+    rootSelect.addEventListener('change', () => { f.root = rootSelect.value; f.path = ''; f.editor = null; f.renaming = null; filesMessage(''); filesList(); });
+    toolbar.append(field('Root', rootSelect));
+    const hidden = input('checkbox'); hidden.checked = f.showHidden;
+    hidden.addEventListener('change', () => { f.showHidden = hidden.checked; filesList(); });
+    toolbar.append(field('显示隐藏项', hidden, 'compact'));
+    toolbar.append(button('刷新目录', () => filesList(), '', f.busy));
+    root.append(toolbar);
+    if (info.description) root.append(node('p', 'small muted', info.description));
+    const crumbs = node('div', 'toolbar');
+    crumbs.append(button(f.root || 'root', () => { f.path = ''; f.editor = null; filesList(); }, 'small-button'));
+    let acc = '';
+    f.path.split('/').filter(Boolean).forEach((part) => {
+      acc = joinPath(acc, part);
+      const target = acc;
+      crumbs.append(node('span', 'muted', '/'), button(part, () => { f.path = target; f.editor = null; filesList(); }, 'small-button'));
+    });
+    root.append(crumbs);
+    if (f.error) root.append(note(f.error, 'danger'));
+    if (f.message) root.append(note(f.message, f.messageKind));
+    if (f.upload) root.append(note(`正在上传 ${f.upload.name}：${bytesLabel(f.upload.progress)} / 已发送分块；请勿关闭页面。`));
+
+    const listing = panel('目录内容', statusBadge(f.busy ? 'running' : 'ok', f.busy ? '读取中 · ' : `${f.total} 项 · `));
+    if (f.busy && !f.entries.length) listing.append(empty('正在读取目录…'));
+    else if (!f.entries.length) listing.append(empty(f.error ? '目录不可用' : '空目录'));
+    else {
+      const rows = f.entries.map((e) => {
+        const path = joinPath(f.path, e.name);
+        const nameCell = e.type === 'dir' ? button(e.name, () => { f.path = path; f.editor = null; f.renaming = null; filesList(); }, 'small-button') : node('span', 'mono', e.name);
+        const typeLabel = { dir: '目录', file: '文件', symlink: '符号链接', other: '特殊文件' }[e.type] || e.type;
+        const actions = [];
+        if (e.type === 'file') {
+          actions.push(button('编辑', () => filesOpen(f.root, path), 'small-button'));
+          actions.push(button('下载', () => filesDownload(f.root, path), 'small-button'));
+        } else if (e.type === 'dir') {
+          actions.push(button('进入', () => { f.path = path; f.editor = null; f.renaming = null; filesList(); }, 'small-button'));
+        } else if (e.type === 'symlink') {
+          actions.push(node('span', 'small muted', `→ ${text(e.target, '未知')}（不跟随）`));
+        }
+        if (writable && (e.type === 'file' || e.type === 'dir')) {
+          actions.push(button('重命名', () => { f.renaming = { path, value: e.name }; renderPage(); }, 'small-button'));
+          actions.push(button('删除', () => filesMutate('delete', { root: f.root, path, confirm: true }, `删除 ${e.name}`, e.type === 'dir' ? '仅删除空目录；不会递归删除内容。确认目标正确。' : '删除后无法通过网页恢复；确认已备份。'), 'small-button'));
+        }
+        return [nameCell, typeLabel, e.type === 'dir' ? '—' : bytesLabel(e.size), time(typeof e.mtime_ns === 'number' ? e.mtime_ns / 1e9 : null), append(node('div', 'row-actions'), actions)];
+      });
+      listing.append(table(['名称', '类型', '大小', '修改时间', '操作'], rows, '目录条目；符号链接与特殊文件不可编辑'));
+      if (f.nextCursor !== null) listing.append(button('加载更多', () => filesList(f.nextCursor, true), '', f.busy));
+    }
+    root.append(listing);
+
+    if (f.renaming) {
+      const renamePanel = panel('重命名');
+      const nameInput = input('text', f.renaming.value, 255);
+      renamePanel.append(field('新名称（同一 root 内相对路径）', nameInput));
+      const target = f.renaming.path;
+      renamePanel.append(append(node('div', 'dialog-actions'),
+        button('取消', () => { f.renaming = null; renderPage(); }),
+        button('确认重命名', async () => {
+          const value = nameInput.value.trim();
+          if (!value || value === '.' || value === '..' || value.startsWith('/') || value.split('/').some((p) => !p || p === '.' || p === '..')) { filesMessage('新名称无效', 'danger'); renderPage(); return; }
+          const new_path = joinPath(f.path, value);
+          const params = { root: f.root, path: target, new_path };
+          if (!await filesVfatConfirm(info, params, '重命名 boot 分区条目')) return;
+          f.renaming = null;
+          await filesMutate('rename', params, '重命名');
+        }, 'primary')));
+      root.append(renamePanel);
+    }
+
+    if (writable) {
+      const createPanel = panel('新建与上传');
+      const folderInput = input('text', '', 255);
+      const fileInput = input('text', '', 255);
+      createPanel.append(append(node('div', 'toolbar'), field('新建文件夹', folderInput), button('创建文件夹', async () => {
+        const value = folderInput.value.trim();
+        if (!value || value === '.' || value === '..' || value.startsWith('/') || value.split('/').some((p) => !p || p === '.' || p === '..')) { filesMessage('文件夹名无效', 'danger'); renderPage(); return; }
+        const params = { root: f.root, path: joinPath(f.path, value) };
+        if (!await filesVfatConfirm(info, params, '在 boot 分区创建文件夹')) return;
+        await filesMutate('mkdir', params, '创建文件夹');
+      }, '', f.busy)));
+      createPanel.append(append(node('div', 'toolbar'), field('新建文本文件', fileInput), button('创建并编辑', () => {
+        const value = fileInput.value.trim();
+        if (!value || value === '.' || value === '..' || value.startsWith('/') || value.includes('/') || /[\u0000-\u001f]/.test(value)) { filesMessage('文件名无效', 'danger'); renderPage(); return; }
+        if (f.entries.some((e) => e.name === value)) { filesMessage('目标已存在', 'danger'); renderPage(); return; }
+        f.editor = { root: f.root, path: joinPath(f.path, value), content: '', original: null, dirty: true, create: true, editable: true, readOnlyView: false, size: 0 };
+        filesMessage(''); renderPage();
+      }, '', f.busy)));
+      const uploadInput = input('file'); uploadInput.accept = '*/*';
+      uploadInput.addEventListener('change', () => { const file = uploadInput.files && uploadInput.files[0]; uploadInput.value = ''; filesUpload(file); });
+      createPanel.append(field('上传文件（≤ 8 MiB，不覆盖已有文件）', uploadInput));
+      createPanel.append(node('p', 'small muted', '上传按 256 KiB 分块并校验 SHA-256；boot 分区写入需额外确认。大文件请使用终端。'));
+      root.append(createPanel);
+    }
+
+    const ed = f.editor;
+    if (ed) {
+      const editorPanel = panel(ed.create ? `新建文件 · ${ed.path}` : `编辑 · ${ed.path}`, button('关闭', async () => {
+        if (ed.dirty && !await confirmAction('放弃未保存修改', '关闭将丢弃当前编辑内容，不会写入宿主。', { path: ed.path })) return;
+        f.editor = null; renderPage();
+      }, 'small-button'));
+      if (ed.readOnlyView) {
+        editorPanel.append(note(ed.reason, 'warning'));
+        editorPanel.append(button('下载该文件', () => filesDownload(ed.root, ed.path)));
+      } else {
+        const meta = kv([['大小', bytesLabel(ed.size)], ['换行', text(ed.newline, 'N/A')], ['SHA-256', ed.sha256 ? `${ed.sha256.slice(0, 16)}…` : '新文件'], ['状态', ed.dirty ? '未保存' : '已同步']]);
+        const statusValue = meta.lastElementChild;
+        editorPanel.append(meta);
+        if (!ed.editable) editorPanel.append(note('该文件不可编辑（只读 root 或硬链接）；可下载查看。', 'warning'));
+        const area = node('textarea', 'file-editor'); area.value = ed.content; area.spellcheck = false;
+        area.setAttribute('aria-label', `文件内容 ${ed.path}`);
+        const saveButton = button(ed.create ? '创建文件' : '保存', () => filesSave(), 'primary', !ed.editable || (!ed.dirty && !ed.create) || f.busy);
+        area.addEventListener('input', () => {
+          ed.content = area.value; ed.dirty = ed.create || area.value !== ed.original;
+          if (statusValue) statusValue.textContent = ed.dirty ? '未保存' : '已同步';
+          saveButton.disabled = !ed.editable || (!ed.dirty && !ed.create) || f.busy;
+        });
+        editorPanel.append(area, append(node('div', 'dialog-actions'), saveButton));
+        editorPanel.append(node('p', 'small muted', '保存使用乐观并发校验：若文件已被其他进程修改，服务端拒绝覆盖并提示重新加载。文本上限 256 KiB，UTF-8。'));
+      }
+      root.append(editorPanel);
+    }
   }
 
   function renderOverview(root) {

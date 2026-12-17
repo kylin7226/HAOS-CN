@@ -90,7 +90,7 @@ def serve(port=8765, vendor=None):
             def log_message(self, format, *args):
                 return
 
-            def respond(self, code, data, mime="application/json"):
+            def respond(self, code, data, mime="application/json", extra=None):
                 content = json.dumps(data, ensure_ascii=False, allow_nan=False).encode() if mime == "application/json" else data
                 self.send_response(code)
                 self.send_header("Content-Type", mime)
@@ -98,6 +98,8 @@ def serve(port=8765, vendor=None):
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+                for key, value in (extra or {}).items():
+                    self.send_header(key, value)
                 self.end_headers()
                 self.wfile.write(content)
 
@@ -107,6 +109,31 @@ def serve(port=8765, vendor=None):
             def dispatch(self, operation, params):
                 with lock:
                     return asyncio.run(operations.dispatch(operation, params))
+
+            def file_download(self, data):
+                import base64
+                root, path = data.get("root"), data.get("path")
+                first = self.dispatch("files.download", {"root": root, "path": path})
+                if first.get("ok") is not True:
+                    self.respond(200, {"result": first})
+                    return
+                chunks = [base64.b64decode(first["data"])]
+                offset, identity = len(chunks[0]), first["identity"]
+                while offset < first["size"]:
+                    result = self.dispatch("files.download", {"root": root, "path": path,
+                                                              "offset": offset, "identity": identity})
+                    if result.get("ok") is not True:
+                        self.respond(200, {"result": result})
+                        return
+                    chunk = base64.b64decode(result["data"])
+                    chunks.append(chunk)
+                    offset += len(chunk)
+                    if result.get("eof"):
+                        break
+                name = path.rsplit("/", 1)[-1] if isinstance(path, str) else ""
+                name = "".join(ch if ch.isascii() and (ch.isalnum() or ch in "._-") else "_" for ch in name) or "download"
+                self.respond(200, b"".join(chunks), "application/octet-stream",
+                             {"Content-Disposition": f'attachment; filename="{name}"'})
 
             def do_GET(self):
                 if not self.valid():
@@ -126,6 +153,11 @@ def serve(port=8765, vendor=None):
                     self.respond(200, _metrics_snapshot(scenario["name"]))
                 elif path == "/api/terminal":
                     self.respond(503, {"error": "演示不开放宿主 PTY；真实 PTY 已由隔离测试验证"})
+                elif path == "/api/files/roots":
+                    if scenario["name"] in ("uninitialized", "login"):
+                        self.respond(401, {"error": "隔离演示当前未授权"})
+                    else:
+                        self.respond(200, {"result": self.dispatch("files.roots", {})})
                 else:
                     allowed = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css", "/vendor/xterm.js": "vendor/xterm.js", "/vendor/xterm.css": "vendor/xterm.css", "/vendor/addon-fit.js": "vendor/addon-fit.js"}
                     file = assets / allowed[path] if path in allowed else None
@@ -143,12 +175,25 @@ def serve(port=8765, vendor=None):
                     return
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < length <= 65536:
+                    file_route = self.path.startswith("/api/files/")
+                    limit = 524288 if file_route else 65536
+                    if not 0 < length <= limit:
                         raise ValueError("输入超限")
                     data = json.loads(self.rfile.read(length))
                     if not isinstance(data, dict):
                         raise ValueError("输入必须为对象")
-                    if self.path == "/api/action":
+                    if file_route:
+                        if scenario["name"] in ("uninitialized", "login"):
+                            self.respond(401, {"error": "隔离演示当前未授权"})
+                            return
+                        name = self.path[len("/api/files/"):]
+                        if name == "download":
+                            self.file_download(data)
+                        elif name in ("list", "read", "save", "upload", "mkdir", "rename", "delete"):
+                            self.respond(200, {"result": self.dispatch("files." + name, data)})
+                        else:
+                            raise ValueError("演示文件操作无效")
+                    elif self.path == "/api/action":
                         operation, params = data.get("operation"), data.get("params", {})
                         if not isinstance(operation, str) or type(params) is not dict:
                             raise ValueError("演示操作与参数格式无效")
