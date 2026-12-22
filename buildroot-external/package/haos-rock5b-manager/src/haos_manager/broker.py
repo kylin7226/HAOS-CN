@@ -14,7 +14,7 @@ from .protocol import MAX_MESSAGE, peer_uid, read_message, send_message
 from .terminal import Terminal
 from .tasks import Tasks
 
-OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "hardware.apply", "network.confirm", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ota.status", "ota.check", "ota.install", "settings.preview", "settings.apply"))
+OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.images", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "hardware.apply", "network.confirm", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ota.status", "ota.check", "ota.install", "ota.url_install", "backups.list", "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "diagnostics.read", "settings.preview", "settings.apply", "manager.credentials", "manager.listener"))
 
 
 class Broker:
@@ -146,6 +146,9 @@ class Broker:
                 await Terminal(argv).run(reader, writer)
                 self.audit("terminal.close", True)
                 return
+            elif operation in {"manager.credentials", "manager.listener"}:
+                result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
+                self.audit(operation, result.get("ok") is True)
             elif operation == "metrics":
                 result = self.metrics.snapshot()
             elif operation == "tasks.read":
@@ -162,7 +165,7 @@ class Broker:
                         operation == "files.upload" and params.get("phase") != "finish"):
                     self.audit(operation, result.get("ok") is True)
             elif operation in OPERATIONS:
-                if operation in {"snapshot", "logs.read", "container.inspect", "config.preview", "container.preview", "disk.preview", "ota.status", "ssh.preview", "settings.preview"}:
+                if operation in {"snapshot", "logs.read", "container.inspect", "container.images", "config.preview", "container.preview", "disk.preview", "ota.status", "ssh.preview", "settings.preview", "backups.list", "diagnostics.read"}:
                     result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
                     if operation == "snapshot":
                         result = {**result, "tasks": self.tasks.list()}

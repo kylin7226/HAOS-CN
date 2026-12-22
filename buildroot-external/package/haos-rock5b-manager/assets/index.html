@@ -20,8 +20,8 @@
       <p id="gate-status" role="status">正在检查初始化与会话…</p>
       <div id="init-guide" hidden>
         <h2>请先在本地初始化</h2>
-        <p>管理员尚未创建。请通过本地或串口控制台，使用管理器提供的初始化工具创建独立账号并配置 TLS。</p>
-        <p>没有默认密码。请带外核对证书指纹；不要将密码、私钥或 HA token 粘贴到日志中。</p>
+        <p>管理器尚未完成自动初始化。请确认 haos-manager-restore.service 正常并重启设备；正常首次启动会自动创建账号与监听配置。</p>
+        <p>默认监听所有网卡和 IP、端口 58765（HTTP），默认账号 admin。请登录后及时修改默认密码，不要将密码或 HA token 粘贴到日志中。</p>
       </div>
       <form id="login-form" hidden>
         <label for="username">独立管理员账号</label>
@@ -29,7 +29,7 @@
         <label for="password">密码</label>
         <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="1024">
         <button class="primary" type="submit">登录控制台</button>
-        <p id="login-notice" class="muted small">凭据仅在你提交时发送。不使用 HA 账号，不自动填写敏感输入。</p>
+        <p id="login-notice" class="muted small">凭据仅在你提交时通过 HTTP 发送到本机管理器。不使用 HA 账号，不自动填写敏感输入。</p>
       </form>
       <button id="bootstrap-retry" type="button" hidden>重新检查</button>
     </div>
@@ -45,12 +45,13 @@
         <a href="#hardware" data-page="hardware"><span aria-hidden="true">▦</span>硬件</a>
         <a href="#containers" data-page="containers"><span aria-hidden="true">▣</span>容器</a>
         <a href="#disks" data-page="disks"><span aria-hidden="true">▱</span>磁盘</a>
+        <a href="#backups" data-page="backups"><span aria-hidden="true">⇩</span>备份与恢复</a>
         <a href="#files" data-page="files"><span aria-hidden="true">▥</span>文件</a>
         <a href="#logs" data-page="logs"><span aria-hidden="true">≡</span>日志与诊断</a>
         <a href="#terminal" data-page="terminal"><span aria-hidden="true">›_</span>终端</a>
         <a href="#settings" data-page="settings"><span aria-hidden="true">⊞</span>管理设置</a>
       </nav>
-      <div class="sidebar-foot"><span class="status-dot" aria-hidden="true"></span>宿主直连<p>监控只读 · 维护需明确授权</p><button id="nav-close" type="button" class="mobile-only">收起导航</button></div>
+      <div class="sidebar-foot"><span class="status-dot" aria-hidden="true"></span>宿主直连<p>状态监控 · 维护操作需确认并记录</p><button id="nav-close" type="button" class="mobile-only">收起导航</button></div>
     </aside>
     <div class="workspace">
       <header class="topbar">

@@ -13,10 +13,11 @@
     hardware: ['硬件', 'HOST / HARDWARE', '按实际设备与指标源展示；驱动存在不等于加速任务通过。'],
     containers: ['容器', 'WORKLOAD / CONTAINERS', '区分 HA 受管、独立与未知对象，不绕过 Supervisor。'],
     disks: ['磁盘', 'STORAGE / DISKS', '先预览，后确认。HA 数据、卷、备份与回退资产受保护。'],
+    backups: ['备份与恢复', 'STORAGE / BACKUPS', '通过官方 HA CLI 创建、恢复与删除备份；恢复前请确认当前数据已保留。'],
     files: ['文件', 'HOST / FILES', '命名 root 内的浏览、编辑与受限传输；不跟随符号链接，不递归删除。'],
     logs: ['日志与诊断', 'DIAGNOSTICS / LOGS', '限量读取，故障按组件降级；原始日志可能包含敏感信息。'],
     terminal: ['终端', 'MAINTENANCE / TERMINAL', '真实 PTY · 默认不连接 · 不自动重连或重放输入。'],
-    settings: ['管理设置', 'MANAGER / SETTINGS', '独立会话、监听、证书元信息与审计，不显示私钥。']
+    settings: ['管理设置', 'MANAGER / SETTINGS', '独立会话、HTTP 监听、账号与审计；不显示凭据。']
   };
   const CONFIG = [
     ['host.hostname', '主机名', '基础参数', '主机名；由后端核验范围'],
@@ -31,17 +32,19 @@
     ['ssh.port', 'SSH 端口', 'SSH', '1024–65535；不得与其他监听冲突'],
     ['ssh.public_key', 'SSH 公钥', 'SSH', '公钥文本；保护最后救援密钥及 CONFIG 来源'],
     ['manager.session_timeout', '会话空闲期限', '管理器', '以服务端允许范围与单位为准'],
-    ['manager.listen_address', '监听地址', '管理器', '明确局域网接口；变更须宿主回退保护'],
-    ['manager.listen_port', '监听端口', '管理器', 'HTTPS 监听端口'],
+    ['manager.listen_address', '监听地址', '管理器', '全部网卡和 IP（0.0.0.0 / ::）'],
+    ['manager.listen_port', '监听端口', '管理器', 'HTTP 监听端口；默认 58765'],
     ['manager.log_retention_days', '日志保留天数', '管理器', '仅管理器已关闭的归档日志']
   ];
   const OPERATIONS = new Set([
     'logs.read', 'config.preview', 'config.apply', 'ha.action',
-    'container.inspect', 'container.adopt', 'container.action', 'container.preview',
+    'container.inspect', 'container.images', 'container.adopt', 'container.action', 'container.preview',
     'container.rebuild', 'container.rollback', 'disk.preview', 'disk.clean', 'tasks.read', 'demo.scenario',
-    'ota.status', 'ota.check', 'ota.install'
+    'ota.status', 'ota.check', 'ota.install', 'ota.url_install',
+    'backups.list', 'backups.create', 'backups.restore', 'backups.remove',
+    'service.action', 'host.power', 'diagnostics.read'
   ]);
-  const ASYNC_OPERATIONS = new Set(['config.apply', 'ha.action', 'container.adopt', 'container.action', 'container.rebuild', 'container.rollback', 'disk.clean', 'ota.check', 'ota.install']);
+  const ASYNC_OPERATIONS = new Set(['config.apply', 'ha.action', 'container.adopt', 'container.action', 'container.rebuild', 'container.rollback', 'disk.clean', 'ota.check', 'ota.install', 'ota.url_install', 'backups.create', 'backups.restore', 'backups.remove', 'service.action', 'host.power']);
   const CORE_VERSION = /^[0-9]{4}\.(?:0|[1-9][0-9]?)\.(?:0|[1-9][0-9]{0,2})(?:b[0-9]{1,3})?$/;
   const OTA_VERSION = /^(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.[1-9][0-9]{0,5}$/;
   const LOG_SOURCES = [['host', '宿主 journal'], ['kernel', '内核'], ['core', 'Home Assistant Core'], ['supervisor', 'Supervisor'], ['docker', 'Docker 服务'], ['ssh', 'SSH'], ['journal', 'Journal'], ['manager', '管理器']];
@@ -57,6 +60,8 @@
     ssh: { needsRefresh: false },
     logs: { source: 'host', lines: 200, filter: '', paused: false, follow: true, busy: false, text: '', at: null, truncated: false },
     addons: { rows: [], at: null, busy: false },
+    backups: { rows: [], at: null, busy: false },
+    diagnostics: { section: 'overview', data: null, at: null, busy: false },
     files: { roots: [], rootsLoaded: false, root: 'data', path: '', entries: [], total: 0, nextCursor: null, showHidden: false, busy: false, error: '', editor: null, renaming: null, upload: null, message: '', messageKind: '' },
     terminal: { term: null, fit: null, ws: null, target: '', ready: false, connecting: false, observer: null, disposables: [], outputPending: 0, generation: 0, unavailable: '' }
   };
@@ -229,7 +234,6 @@
   }
 
   async function api(path, method = 'GET', payload) {
-    if (method !== 'GET' && !S.demo && location.protocol !== 'https:') throw new Error('真实凭据与维护请求仅通过 HTTPS 发送；请检查管理器 TLS。');
     if (method !== 'GET' && path !== '/api/login' && !S.csrf) throw new Error('未提供 CSRF 授权，写请求已禁用。请重新登录或检查后端会话。');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 20000);
@@ -633,7 +637,7 @@
     const root = $('page-content'); root.replaceChildren(); root.setAttribute('aria-busy', 'false');
     root.append(node('p', 'small muted', `页面对象快照：${S.stateAt ? time(S.stateAt) : '尚未获取'} · 顶部状态与指标自动更新；详情 / 编辑通过刷新或重新进入更新，不重置正在操作的表单。`));
     if (!S.state && !['terminal', 'logs', 'files'].includes(S.page)) root.append(note(S.stateError || '正在获取状态；以下 N/A 不是零值。', S.stateError ? 'warning' : ''));
-    const renderers = { overview: renderOverview, system: renderSystem, access: renderAccess, hardware: renderHardware, containers: renderContainers, disks: renderDisks, files: renderFiles, logs: renderLogs, terminal: renderTerminal, settings: renderSettings };
+    const renderers = { overview: renderOverview, system: renderSystem, access: renderAccess, hardware: renderHardware, containers: renderContainers, disks: renderDisks, backups: renderBackups, files: renderFiles, logs: renderLogs, terminal: renderTerminal, settings: renderSettings };
     renderers[S.page](root);
   }
 
@@ -730,7 +734,6 @@
   }
   async function filesDownload(root, path) {
     const f = S.files;
-    if (!S.demo && location.protocol !== 'https:') { filesMessage('下载仅通过 HTTPS 发送', 'danger'); renderPage(); return; }
     if (!S.csrf) { filesMessage('会话未提供 CSRF，下载不可用', 'danger'); renderPage(); return; }
     filesMessage('正在下载…'); renderPage();
     try {
@@ -938,6 +941,77 @@
     }
   }
 
+  function repairPanel() {
+    const supervisor = serviceMatch('supervisor');
+    const core = serviceMatch('core');
+    const output = node('div');
+    const p = panel('故障修复 · Supervisor / Core');
+    p.append(kv([
+      ['Supervisor', `${serviceStatus(supervisor)} · ${text(supervisor?.reason, '未提供原因')}`],
+      ['Core', `${serviceStatus(core)} · ${text(core?.reason, '未提供原因')}`]
+    ]));
+    const supervisorStatus = serviceStatus(supervisor);
+    if (supervisor && !['active', 'running'].includes(supervisorStatus)) {
+      p.append(note(`Supervisor 当前为 ${supervisorStatus}。先执行“修复 / 重启 Supervisor”：后端会清除 failed / start-limit 状态并重启 haos-supervisor.service；恢复后再处理 Core。`, 'warning'));
+    }
+    const canSupervisorRestart = haAllowed(supervisor, 'supervisor', 'restart') && !!S.csrf && S.authenticated;
+    const canCoreStart = haAllowed(core, 'core', 'start') && !!S.csrf && S.authenticated;
+    const canCoreRestart = haAllowed(core, 'core', 'restart') && !!S.csrf && S.authenticated;
+    const actions = node('div', 'toolbar');
+    actions.append(
+      button('修复 / 重启 Supervisor', async () => {
+        await runAt(output, 'ha.action', { target: 'supervisor', action: 'restart' }, '修复 Supervisor',
+          '先清除 haos-supervisor.service 的 failed / start-limit 状态，再重启 Supervisor 服务。会中断 Supervisor 管理的容器；若容器或镜像损坏，启动脚本可能重新拉取镜像。结果未知时不要连续重复提交，先刷新状态并查看 Supervisor 日志。');
+      }, 'primary', !canSupervisorRestart),
+      button('启动 Core', async () => {
+        await runAt(output, 'ha.action', { target: 'core', action: 'start' }, '启动 Home Assistant Core',
+          '仅在 Supervisor 与 HA CLI 可用时执行；会启动 Core 容器并等待实际状态回读。');
+      }, '', !canCoreStart),
+      button('重启 Core', async () => {
+        await runAt(output, 'ha.action', { target: 'core', action: 'restart' }, '重启 Home Assistant Core',
+          '会中断 Home Assistant Core 服务并等待实际状态回读；请先确认配置与备份。');
+      }, '', !canCoreRestart),
+      button('刷新状态', async () => { await fetchState(true); }, 'small-button')
+    );
+    p.append(actions, output, note('修复顺序：先修复 / 重启 Supervisor；Supervisor 恢复且 HA CLI 可用后，再启动或重启 Core。后端只调用现有 haos-supervisor.service 与官方 HA CLI，不直接操作受管容器。结果状态为 unknown 表示命令已返回但尚未证明就绪，请刷新状态与日志，不要自动重复。'));
+    return p;
+  }
+  function hostPowerPanel() {
+    const p = panel('宿主电源控制'); const output = node('div'); let busy = false;
+    const act = async (action) => {
+      if (busy || !S.csrf || !S.authenticated) return;
+      const label = action === 'reboot' ? '重启宿主' : '关闭宿主';
+      if (!await confirmAction(`${label} · 高风险确认`, `将调用官方 HA CLI 请求${label}。所有服务、容器和当前网页连接都会中断；请确认已备份并保留串口/本地救援。结果未知时不要连续提交，待重新上线后核对启动状态。`, { action, confirm: true })) return;
+      busy = true; sync();
+      try { await runAt(output, 'host.power', { action, confirm: true }, label); }
+      finally { busy = false; sync(); }
+    };
+    const reboot = button('重启宿主', () => act('reboot'), 'danger-button', !S.csrf || !S.authenticated);
+    const shutdown = button('关闭宿主', () => act('shutdown'), 'danger-button', !S.csrf || !S.authenticated);
+    const sync = () => { reboot.disabled = shutdown.disabled = busy || !S.csrf || !S.authenticated; };
+    append(p, note('重启 / 关机通过公开 HA CLI 提交，不等同于断电冷启动；操作会中断管理页面。', 'warning'), append(node('div', 'actions'), reboot, shutdown), output);
+    return p;
+  }
+  function serviceControlPanel() {
+    const p = panel('宿主服务控制'); const output = node('div');
+    const names = { docker: 'Docker', ssh: 'SSH / Dropbear', ntp: 'NTP / timesyncd' };
+    const services = list(S.state?.services).filter((s) => names[s.id]);
+    if (!services.length) { p.append(empty('后端未提供可控制的宿主服务。')); return p; }
+    const rows = services.map((s) => {
+      const actions = Array.isArray(s.actions) ? s.actions : [];
+      const controls = node('div', 'actions');
+      [['start', '启动'], ['restart', '重启'], ['stop', '停止']].forEach(([action, label]) => {
+        const allowed = actions.includes(action) && !!S.csrf && S.authenticated && !s.disabled && !s.readonly;
+        controls.append(button(label, async () => {
+          if (!await confirmAction(`${names[s.id]} · ${label}`, `将调用 systemctl ${action} ${s.id === 'ssh' ? 'dropbear' : s.id === 'ntp' ? 'systemd-timesyncd' : 'docker'}.service，可能中断对应服务。请确认影响范围，结果未知时不要自动重试。`, { service: s.id, action })) return;
+          await runAt(output, 'service.action', { name: s.id, action, confirm: true }, `${names[s.id]} ${label}`);
+        }, action === 'stop' ? 'danger-button' : 'small-button', !allowed));
+      });
+      return [text(s.id), statusBadge(serviceStatus(s)), text(s.reason), controls];
+    });
+    p.append(table(['服务', '状态', '原因', '允许操作'], rows), output);
+    return p;
+  }
   function renderOverview(root) {
     const host = obj(S.state?.host);
     const id = panel('宿主身份', statusBadge(S.stateError ? 'unavailable' : S.state ? 'available' : 'unknown', '快照 API · '));
@@ -950,7 +1024,7 @@
     const services = list(S.state?.services);
     if (!services.length) components.append(empty('N/A · 后端未提供组件状态。宿主与应用故障应分别核对。'));
     else components.append(table(['组件', '状态', '版本', '原因 / 最近错误', '检查'], services.map((s) => [text(s.id), statusBadge(serviceStatus(s)), text(s.version), text(s.reason, '未提供异常原因'), button(LOG_SOURCES.some(([id]) => id === s.id) ? '查看日志' : '日志来源未支持', () => openLogs(s.id), 'small-button', !LOG_SOURCES.some(([id]) => id === s.id))]), '状态来自最近一次宿主快照；不是自动维修建议'));
-    root.append(components);
+    root.append(components, repairPanel(), serviceControlPanel(), hostPowerPanel());
     const events = panel('近期事件');
     const auditEvents = list(obj(S.state?.settings).audit).map((a) => ({ time: a.time, target: a.target || 'host', message: `${text(a.operation)} · ${text(a.status)}` }));
     const records = list(S.state?.events || obj(S.state?.settings).events || auditEvents);
@@ -1025,7 +1099,9 @@
     return obj(obj(obj(S.state?.settings).fields)[key]);
   }
   function configEditor(keys, title = '固定参数编辑与预览') {
-    const p = panel(title); const choices = CONFIG.filter(([key]) => keys.includes(key));
+    const p = panel(title);
+    const choices = CONFIG.filter(([key]) => keys.includes(key)).filter(([key]) => { const d = configDescriptor(key); return d.supported === true && d.editable === true && d.readonly === false; });
+    if (!choices.length) { p.append(note('当前没有可修改的参数：后端未声明可写能力，因此不提供编辑控件。只读值见上方参数表。')); return p; }
     const form = node('form'); const key = select(choices.map(([id, label]) => [id, `${label} · ${id}`]));
     const value = input('text', '', 4096); value.autocomplete = 'off';
     const reason = note(''); const previewOutput = node('div'); const applyOutput = node('div');
@@ -1038,10 +1114,10 @@
       const d = configDescriptor(key.value); const choice = choices.find(([id]) => id === key.value);
       value.type = d.sensitive === true ? 'password' : 'text';
       value.value = d.sensitive ? '' : Array.isArray(d.current) ? d.current.join(' ') : text(d.current, '');
-      const readonly = !S.demo || d.supported !== true || d.editable !== true || d.readonly === true;
+      const readonly = d.supported !== true || d.editable !== true || d.readonly === true;
       value.readOnly = readonly; value.disabled = readonly; preview.disabled = readonly || !S.csrf;
-      current.textContent = `当前：${d.sensitive ? '[已遮蔽；留空不回传]' : text(d.current ?? d.value)} · 持久配置：${d.sensitive ? '[已遮蔽]' : text(d.persistent)} · 生效：${text(d.effect || d.apply_mode, '以预览结果为准')}`;
-      reason.textContent = readonly ? `只读 / 未支持：${text(d.reason, '后端未开放此字段写入')}` : `${choice?.[3] || ''}。${d.supported === true || d.editable === true ? '仍须预览；保存不等于已经生效。' : '后端未声明可写能力，仅允许请求预览；明确支持之前不能保存。'}`;
+      current.textContent = `当前：${d.sensitive ? '[已遮蔽；留空不回传]' : Array.isArray(d.current) ? d.current.join(' ') : text(d.current ?? d.value)} · 持久配置：${d.sensitive ? '[已遮蔽]' : text(d.persistent)} · 生效：${text(d.effect || d.apply_mode, '以预览结果为准')}`;
+      reason.textContent = readonly ? `只读：${text(d.reason, '后端未开放此字段写入')}` : `${choice?.[3] || ''}。${d.supported === true || d.editable === true ? '仍须预览；保存不等于已经生效。' : '后端未声明可写能力，仅允许请求预览；明确支持之前不能保存。'}`;
     };
     key.addEventListener('change', sync);
     value.addEventListener('input', () => { approved = null; apply.disabled = true; previewOutput.replaceChildren(note('值已变更，需要重新预览。')); });
@@ -1055,15 +1131,15 @@
       previewBusy = false; preview.disabled = !S.csrf;
       if (!result || key.value !== params.key || value.value !== params.value) return;
       const r = obj(result);
-      const writable = S.demo && r.ok === true && r.supported === true && r.readonly === false;
-      previewOutput.prepend(note(writable ? `允许保存 · 生效方式：${text(r.effect || r.apply_mode, '后端未声明；需核对实际结果')}。${text(r.reason, '没有提供额外原因')}` : `只读 / 未支持 / 能力未确认：${text(r.reason || result.reason, '后端未明确声明此字段可写，保存已禁用')}`, writable ? '' : 'warning'));
+      const writable = r.ok === true && r.supported === true && r.readonly === false;
+      previewOutput.prepend(note(writable ? `允许保存 · 生效方式：${text(r.effect || r.apply_mode, '后端未声明；需核对实际结果')}。${text(r.reason, '没有提供额外原因')}` : `只读：${text(r.reason || result.reason, '后端未明确声明此字段可写，保存已禁用')}`, writable ? '' : 'warning'));
       approved = writable ? params : null; apply.disabled = !approved || !S.csrf;
     });
     async function save() {
       if (!approved || key.value !== approved.key || value.value !== approved.value) return;
       const params = { ...approved };
       const risky = /^(network\.|ssh\.|manager\.listen_)/.test(params.key);
-      if (!await confirmAction('保存参数修改', risky ? '此修改可能中断连接。必须核对预览中宿主自动回退、旧/新地址和确认路径；原连接在线不代表新配置可达。没有后端防失联能力时不要执行。' : '只提交此字段。保存不会自动重启服务或宿主，请核对返回中的持久化与生效结论。', params)) return;
+      if (!await confirmAction('保存参数修改', risky ? '此修改可能中断连接。必须核对预览中宿主自动回退、旧/新地址和确认路径；原连接在线不代表新配置可达。没有后端防失联能力时不要执行。' : '保存会写入持久化文件并回读；NTP 会重启 systemd-timesyncd，主机名/时区对常驻服务可能需重启；请核对返回中的持久化与生效结论。', params)) return;
       apply.disabled = true;
       const result = await runAt(applyOutput, 'config.apply', params, '保存参数');
       approved = null;
@@ -1079,8 +1155,8 @@
   function parameterTable(keys) {
     return table(['参数 / 所属对象', '当前值', '持久配置', '范围 / 状态 / 原因', '生效方式'], CONFIG.filter(([key]) => keys.includes(key)).map(([key, label, , range]) => {
       const d = configDescriptor(key);
-      const writable = S.demo && d.supported === true && d.editable === true && d.readonly === false;
-      return [append(node('div'), node('strong', '', label), node('span', 'muted mono', key)), d.sensitive ? '[已遮蔽]' : text(d.current ?? d.value), d.sensitive ? '[已遮蔽]' : text(d.persistent), append(node('div'), statusBadge(writable ? 'available' : 'readonly'), node('span', 'muted', text(d.reason, writable ? text(d.range, range) : '后端未确认此字段可写'))), text(d.effect || d.apply_mode, 'N/A · 未提供')];
+      const writable = d.supported === true && d.editable === true && d.readonly === false;
+      return [append(node('div'), node('strong', '', label), node('span', 'muted mono', key)), d.sensitive ? '[已遮蔽]' : Array.isArray(d.current) ? d.current.join(' ') : text(d.current ?? d.value), d.sensitive ? '[已遮蔽]' : text(d.persistent), append(node('div'), statusBadge(writable ? 'available' : 'readonly'), node('span', 'muted', text(d.reason, writable ? text(d.range, range) : '后端未确认此字段可写'))), text(d.effect || d.apply_mode, 'N/A · 未提供')];
     }));
   }
   function renderSystem(root) {
@@ -1150,7 +1226,26 @@
       } finally { S.ota.busy = false; sync(); }
     }
     append(p, summary, note('状态读取不触发远程检查；检查与安装分别提交。HTTP 受理不是任务完成，须核对后台任务实际结果。仅使用既有 OTA 信任与共享锁；不走 ha.action os，不自动重启。', 'warning'), append(node('div', 'actions'), read, check, install), reason, output);
-    sync(); return p;
+    const urlPanel = node('div'); const urlForm = node('form');
+    const urlInput = input('url', '', 2048); urlInput.placeholder = 'https://github.com/…/haos_rock5b_…raucb';
+    const shaInput = input('text', '', 64); shaInput.placeholder = '64 位 SHA256（必填）'; shaInput.autocomplete = 'off';
+    const verInput = input('text', '', 64); verInput.placeholder = '例如 18.5.0.4 或 18.5.dev20261222'; verInput.autocomplete = 'off';
+    const urlOut = node('div'); let urlBusy = false;
+    const urlSubmit = button('从 HTTPS 地址下载并安装', async () => {
+      if (urlBusy || !S.csrf || !S.authenticated) return;
+      const url = urlInput.value.trim(); const sha256 = shaInput.value.trim().toLowerCase(); const version = verInput.value.trim();
+      if (!/^https:\/\//i.test(url) || url.length > 2048) { urlOut.replaceChildren(note('仅接受 HTTPS 地址，最长 2048 字符。', 'danger')); return; }
+      if (!/^[0-9a-f]{64}$/.test(sha256)) { urlOut.replaceChildren(note('SHA256 必须是 64 位十六进制摘要。', 'danger')); return; }
+      if (!/^(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){1,3}(?:\.dev[0-9]{1,30})?$/.test(version)) { urlOut.replaceChildren(note('版本格式无效（例如 18.5.0.4 或 18.5.dev20261222）。', 'danger')); return; }
+      if (!await confirmAction('URL OTA 安装 · 高风险确认', '管理器将以 root 权限从该 HTTPS 地址下载 .raucb，拒绝私有/回环地址与重定向，校验 SHA256 后直接调用 RAUC 安装。该路径绕过标准 stable OTA 索引与 pending 记录；共享 boot/SPL 与数据不在 A/B 保护范围内，dev 包仅供测试。安装后不会自动重启，请自行确认 RAUC 状态与槽位。', { url, sha256, version })) return;
+      urlBusy = true; syncUrl();
+      try { await runAt(urlOut, 'ota.url_install', { url, sha256, version, confirm: true }, 'URL OTA 安装'); }
+      finally { urlBusy = false; syncUrl(); }
+    }, 'danger-button');
+    const syncUrl = () => { urlSubmit.disabled = urlBusy || !S.csrf || !S.authenticated; };
+    urlForm.append(append(node('div', 'form-grid'), field('OTA 包 HTTPS 地址', urlInput, 'full'), field('SHA256', shaInput), field('目标版本（可含 dev 后缀）', verInput)), append(node('div', 'form-actions'), urlSubmit), urlOut);
+    urlPanel.append(node('h3', '', '指定地址 OTA（开发包 / 手动包）'), note('该入口仅用于你明确提供 URL 与 SHA256 的 .raucb；私有/回环地址、重定向、超限文件和摘要不符会被拒绝。安装不会自动重启。', 'warning'), urlForm);
+    p.append(urlPanel); sync(); syncUrl(); return p;
   }
 
   function sshEditor() {
@@ -1176,7 +1271,7 @@
     const latest = () => obj(obj(S.state?.host).ssh || obj(S.state?.settings).ssh);
     const writable = (s) => s.ok === true && s.supported === true && s.readonly === false && s.fixture === S.demo;
     const transactionId = (value) => typeof value === 'string' && value.length > 0 && value.length <= 256;
-    const phaseLabel = (phase) => ({ armed: '已保存恢复记录', trial: '等待新 SSH 连接确认', final: '等待收口后的第二次新连接确认', disable: '等待独立 HTTPS 重新认证确认', recovery_required: '需人工恢复', committed: '已提交', rolled_back: '已回退' }[phase] || text(phase, '阶段未提供'));
+    const phaseLabel = (phase) => ({ armed: '已保存恢复记录', trial: '等待新 SSH 连接确认', final: '等待收口后的第二次新连接确认', disable: '等待独立重新认证确认', recovery_required: '需人工恢复', committed: '已提交', rolled_back: '已回退' }[phase] || text(phase, '阶段未提供'));
     function clearCode() { confirmationCode = ''; codeTransaction = ''; codePhase = ''; codeView.replaceChildren(); }
     disposeSSH = () => { disposed = true; approved = null; clearCode(); addKeys.value = ''; };
     function editReason() {
@@ -1185,7 +1280,7 @@
       if (pending || latest().pending) return '已有 SSH 事务；禁止新预览 / 应用，仍可显式回退。';
       if (S.ssh.needsRefresh) return '事务结果尚需核对。请手动“刷新SSH状态”，不重复应用。';
       if (S.stateError) return '宿主快照不可达；先恢复连接并刷新状态。';
-      if (!writable(snapshot) || !writable(latest())) return `只读 / 生产门禁未通过：${text(snapshot.reason, '后端未同时声明 supported:true 与 readonly:false')}。`;
+      if (!writable(snapshot) || !writable(latest())) return `只读：${text(snapshot.reason, '后端未声明此 SSH 写入可用')}。`;
       if (typeof snapshot.configured?.enabled !== 'boolean' || !Number.isSafeInteger(snapshot.configured?.port)) return '配置快照不完整；修改已禁用。';
       return '';
     }
@@ -1224,7 +1319,7 @@
       refresh.disabled = !authorized() || busy;
       rollback.disabled = !authorized() || busy || rollbackAttempted || !transactionId(pending?.id);
       if (proof) proof.disabled = !authorized() || busy || rollbackAttempted || snapshot.fixture !== true || !confirmationCode || pending?.id !== codeTransaction || pending?.phase !== codePhase;
-      reason.textContent = blocked || (S.demo ? '隔离 fixture 可编辑；模拟结果不改变本机或实机 SSH。' : '仅按宿主明确开放的能力编辑；生产写入门禁由后端再次核验。');
+      reason.textContent = blocked || (S.demo ? '隔离 fixture 可编辑；模拟结果不改变本机或实机 SSH。' : '仅按宿主明确开放的能力编辑；后端会再次核验写入条件。');
     }
     function invalidate() {
       inputRevision++; approved = null;
@@ -1299,7 +1394,7 @@
     const apply = button('应用已预览 SSH 事务', async () => {
       if (editReason() || !approved) return;
       const evidence = approved; const revision = inputRevision;
-      if (!await confirmAction('SSH 事务 · 显式风险确认', enabled.value === 'false' ? '停用 SSH 会失去 SSH 救援连接，仅提交 enabled:false。必须保留可用串口救援。生产门禁未通过时宿主拒绝；未知结果不自动重试。' : '端口或密钥变更可能断开救援访问。请核对差异、保留旧救援钥与串口；原网页在线不是新 SSH 连接证明。应用后须核对宿主回退保护，并从真实新 SSH 连接运行固定确认工具。fixture 仅模拟，不代表实机生效。', evidence.diff)) return;
+      if (!await confirmAction('SSH 事务 · 显式风险确认', enabled.value === 'false' ? '停用 SSH 会失去 SSH 救援连接，仅提交 enabled:false。必须保留可用串口救援。只读或暂不支持时宿主拒绝；未知结果不自动重试。' : '端口或密钥变更可能断开救援访问。请核对差异、保留旧救援钥与串口；原网页在线不是新 SSH 连接证明。应用后须核对宿主回退保护，并从真实新 SSH 连接运行固定确认工具。fixture 仅模拟，不代表实机生效。', evidence.diff)) return;
       if (!live() || editReason() || approved !== evidence || inputRevision !== revision) return;
       approved = null; busy = true; S.ssh.needsRefresh = true; clearCode(); syncButtons();
       try {
@@ -1310,7 +1405,7 @@
           execution.replaceChildren(note(`${S.demo ? '隔离 fixture' : '宿主'}返回等待确认；不宣称 SSH 已安全生效。${text(result.reason, '')}`, 'warning'));
           showCode(result);
           if (!confirmationCode) execution.append(note('未收到有效一次性确认码；只能刷新状态或回退，不自动重新应用。', 'warning'));
-        } else execution.replaceChildren(note(`未确认应用生效 / 只读 / 生产禁用：${text(result.reason, '未得到完整待确认事务合同')}。请刷新 SSH 状态。`, 'warning'));
+        } else execution.replaceChildren(note(`未确认应用生效 / 只读：${text(result.reason, '未得到完整待确认事务合同')}。请刷新 SSH 状态。`, 'warning'));
         renderEvidence(); announce('SSH 应用响应已收到；请核对待确认阶段，未自动确认。');
       } catch { if (live()) execution.replaceChildren(note('SSH 应用被拒绝或响应未知。请手动刷新SSH状态核对 pending / 恢复结果，不重复应用。', 'danger')); }
       finally { busy = false; if (live()) syncButtons(); }
@@ -1380,9 +1475,15 @@
     append(form, append(node('div', 'form-grid'), field('SSH 启用 / 停用', enabled), field('SSH 端口（1024–65535）', port), field('添加公钥（仅 public key，每行一条；不接收私钥或密码）', addKeys, 'full')), keysView,
       note('readonly / protected 公钥不能直接勾选删除。救援钥替换必须先添加新公钥并完成新连接确认，再另起事务删除可删除的旧钥；CONFIG 等来源冲突由宿主拒绝，不能用混合增删绕过保护。', 'warning'), validation, reason,
       append(node('div', 'form-actions'), preview, apply), previewOutput);
-    append(p, summary, form, node('h3', '', '事务 / 宿主回退状态'), transactions,
-      note(S.demo ? '模拟按钮仅调用 fixture 的内部新会话证明，不接收 SSH 密码或真实凭据；每阶段均需手动确认，非实机。' : '生产没有网页“新 SSH 确认”按钮。应从真实新 SSH 连接运行宿主固定确认工具；当前生产门禁未通过，确认路径禁用。不能用原连接或网页会话代替新连接证明。', 'warning'),
-      append(node('div', 'actions'), refresh, rollback, proof), execution, codeView);
+    if (writable(snapshot) && writable(latest())) {
+      append(p, summary, form, node('h3', '', '事务 / 宿主回退状态'), transactions,
+        note(S.demo ? '模拟按钮仅调用 fixture 的内部新会话证明，不接收 SSH 密码或真实凭据；每阶段均需手动确认，非实机。' : '生产没有网页“新 SSH 确认”按钮。应从真实新 SSH 连接运行宿主固定确认工具；当前生产 SSH 写入暂未支持，确认路径禁用。不能用原连接或网页会话代替新连接证明。', 'warning'),
+        append(node('div', 'actions'), refresh, rollback, proof), execution, codeView);
+    } else {
+      append(p, summary, note(`当前仅提供只读查看，不显示修改控件：${text(snapshot.reason, '后端未声明 SSH 写入可用')}`, 'warning'),
+        node('h3', '', '事务 / 宿主回退状态'), transactions,
+        append(node('div', 'actions'), refresh), execution, codeView);
+    }
     renderEvidence(true);
     // Initial controls are disabled until the returned section has been mounted.
     queueMicrotask(() => { if (live()) syncButtons(); });
@@ -1604,7 +1705,7 @@
       if (!selected.length) cards.append(empty('没有匹配容器，或引擎未提供清单。不会用示例容器填充。'));
     };
     search.addEventListener('input', draw); category.addEventListener('change', draw); draw();
-    root.append(p, detail);
+    root.append(p, detail, repairPanel());
     const chosen = containers.find((c) => String(c.id) === S.selectedContainer);
     if (chosen) renderContainerDetail(detail, chosen);
     const ha = panel('HA / Supervisor 支持操作');
@@ -1649,15 +1750,17 @@
     }
     target.addEventListener('change', sync); act.addEventListener('change', sync); version.addEventListener('input', sync);
     optionControls.forEach(({ control }) => control.addEventListener('change', sync));
-    append(ha, append(node('div', 'toolbar'), field('目标', target), field('操作', act), field('Core 版本（可选）', version)), options, reason, submit, output, note('addon options 明确禁用：CLI 5.6.0 缺少此命令，不能绕过 CLI 注入 token / API。受管 addon / plugin 未发现正式身份与能力时仅只读，不凭容器名字推断操作。'), button('addon options · 后端未支持', null, '', true)); sync(); root.append(ha);
+    append(ha, append(node('div', 'toolbar'), field('目标', target), field('操作', act), field('Core 版本（可选）', version)), options, reason, submit, output, note('Supervisor 处于 failed / 未运行状态时，“重启”会先执行 reset-failed 再重启宿主 haos-supervisor.service；Core 操作仍须 Supervisor 与 HA CLI 可用。addon options 明确禁用：CLI 5.6.0 缺少此命令，不能绕过 CLI 注入 token / API。受管 addon / plugin 未发现正式身份与能力时仅只读，不凭容器名字推断操作。'), button('addon options · 后端未支持', null, '', true)); sync(); root.append(ha);
 
     const addons = panel('加载项（Add-ons）· 官方 HA CLI');
     const addonOut = node('div'); const addonTable = node('div'); const addonResult = node('div');
     let addonRows = Array.isArray(S.addons.rows) ? S.addons.rows.slice(0, 128) : [];
     let addonBusy = false;
     const addonSelect = select([]);
-    const addonAct = select([['info', '读取信息'], ['status', '读取实际状态'], ['logs', '日志'], ['start', '启动'], ['stop', '停止'], ['restart', '重启'], ['update', '官方渠道更新']]);
+    const addonAct = select([['info', '读取信息'], ['status', '读取实际状态'], ['logs', '日志'], ['start', '启动'], ['stop', '停止'], ['restart', '重启'], ['update', '官方渠道更新'], ['install', '安装新加载项'], ['uninstall', '卸载选中加载项']]);
     const addonLines = input('number', 100); addonLines.min = '1'; addonLines.max = '500';
+    const addonVersion = input('text', '', 64); addonVersion.placeholder = '可选：仅 update 且 CLI 声明 version 时填写'; addonVersion.autocomplete = 'off';
+    const addonInstall = input('text', '', 80); addonInstall.placeholder = 'install 时填写新加载项 slug'; addonInstall.autocomplete = 'off';
     const addonReason = node('p', 'small muted');
     const addonAvailable = () => {
       const service = serviceMatch('supervisor');
@@ -1683,13 +1786,19 @@
     }
     function requestAddonParams() {
       if (!addonAvailable()) return null;
-      const slug = addonSelect.value;
+      const action = addonAct.value;
+      const slug = action === 'install' ? addonInstall.value.trim() : addonSelect.value;
       if (!/^[a-z0-9][a-z0-9_-]{0,79}$/.test(slug) || slug === 'self') return null;
-      const params = { target: 'addon', action: addonAct.value, slug };
-      if (params.action === 'logs') {
+      const params = { target: 'addon', action, slug };
+      if (action === 'logs') {
         const lines = Number(addonLines.value);
         if (!Number.isInteger(lines) || lines < 1 || lines > 500) return null;
         params.lines = lines;
+      }
+      if (action === 'install' || action === 'uninstall') params.confirm = true;
+      if (action === 'update' && addonVersion.value.trim()) {
+        if (!/^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(addonVersion.value.trim())) return null;
+        params.version = addonVersion.value.trim();
       }
       return params;
     }
@@ -1697,13 +1806,19 @@
       const busy = addonBusy || S.addons.busy; const available = addonAvailable(); const current = addonSelect.value;
       addonSelect.replaceChildren(...addonRows.map((r) => { const o = node('option', '', `${r.name} · ${r.slug}`); o.value = r.slug; return o; }));
       if (addonRows.some((r) => r.slug === current)) addonSelect.value = current;
-      addonSelect.disabled = busy || !available || !addonRows.length;
+      addonSelect.disabled = busy || !available || !addonRows.length || addonAct.value === 'install';
       addonAct.disabled = busy || !available || !addonRows.length;
       const logging = addonAct.value === 'logs';
+      const updating = addonAct.value === 'update';
+      const installing = addonAct.value === 'install';
       addonLines.disabled = !logging || busy || !available || !addonRows.length || !S.csrf;
+      addonVersion.disabled = !updating || busy || !available || !addonRows.length || !S.csrf;
+      if (!updating) addonVersion.value = '';
+      addonInstall.disabled = !installing || busy || !available || !S.csrf;
+      if (!installing) addonInstall.value = '';
       addonLoad.disabled = busy || !available;
       addonSubmit.disabled = busy || !requestAddonParams();
-      addonReason.textContent = !available ? '不可用：Supervisor 未声明可用信息，或会话缺少 CSRF；不绕过 HA CLI 直接操作受管容器。' : !addonRows.length ? '尚无加载项清单，请刷新列表；不凭容器名称推断 addon。' : logging && !requestAddonParams() ? '日志行数必须为 1–500 的整数。' : '仅经官方 HA CLI 执行固定动作；启动 / 停止 / 重启 / 更新会再次确认并回读实际引擎状态。addon 更新只走官方默认渠道，不接受任意版本 pin；options 明确禁用。';
+      addonReason.textContent = !available ? '不可用：Supervisor 未声明可用信息，或会话缺少 CSRF；不绕过 HA CLI 直接操作受管容器。' : !addonRows.length && !installing ? '尚无加载项清单，请刷新列表；不凭容器名称推断 addon。' : logging && !requestAddonParams() ? '日志行数必须为 1–500 的整数。' : installing && !requestAddonParams() ? '请输入有效的加载项 slug（不能为 self）。' : '仅经官方 HA CLI 执行固定动作；安装 / 卸载 / 启动 / 停止 / 重启 / 更新会再次确认并回读实际状态。update 可选版本仅在正式 CLI 声明 --version 时可用；options 明确禁用。';
     }
     async function loadAddons() {
       if (S.addons.busy || !addonAvailable()) return;
@@ -1745,13 +1860,14 @@
             } else addonResult.replaceChildren(resultBlock(result));
           } catch (error) { addonResult.replaceChildren(note(error.message, 'danger')); }
         } else {
-          const mutation = ['start', 'stop', 'restart', 'update'].includes(params.action);
-          await runAt(addonResult, 'ha.action', params, `加载项操作 · ${params.slug} ${params.action}`, mutation ? `目标加载项 ${params.slug}。启动 / 停止 / 重启 / 官方更新可能中断加载项或 HA；仅走官方 HA CLI，不接受任意版本 pin 或 options 写入。请先备份并等待后台任务实际结果。` : null);
+          const mutation = ['start', 'stop', 'restart', 'update', 'install', 'uninstall'].includes(params.action);
+          const result = await runAt(addonResult, 'ha.action', params, `加载项操作 · ${params.slug} ${params.action}`, mutation ? `目标加载项 ${params.slug}。安装 / 卸载 / 启动 / 停止 / 重启 / 更新可能中断加载项或 HA；仅走官方 HA CLI，版本选择仅使用正式 CLI 声明的参数，不接受 options 写入。请先备份并等待后台任务实际结果。` : null);
+          if (result?.ok === true && ['install', 'uninstall'].includes(params.action)) loadAddons();
         }
       } finally { addonBusy = false; syncAddon(); }
     }, 'primary');
-    addonSelect.addEventListener('change', syncAddon); addonAct.addEventListener('change', syncAddon); addonLines.addEventListener('input', syncAddon);
-    append(addons, note('加载项清单与操作仅通过官方 HA CLI；运行中的对应容器可直接进入终端并预选，不读取或修改 addon options，不通过 Docker 启停受管容器。'), append(node('div', 'toolbar'), addonLoad), addonOut, addonTable, append(node('div', 'toolbar'), field('加载项', addonSelect), field('操作', addonAct), field('日志行数（1–500）', addonLines, 'compact')), addonReason, addonSubmit, addonResult);
+    addonSelect.addEventListener('change', syncAddon); addonAct.addEventListener('change', syncAddon); addonLines.addEventListener('input', syncAddon); addonVersion.addEventListener('input', syncAddon); addonInstall.addEventListener('input', syncAddon);
+    append(addons, note('加载项清单与操作仅通过官方 HA CLI；运行中的对应容器可直接进入终端并预选，不读取或修改 addon options，不通过 Docker 启停受管容器。安装/卸载与版本选择在 CLI 能力不足时会只读拒绝。'), append(node('div', 'toolbar'), addonLoad), addonOut, addonTable, append(node('div', 'toolbar'), field('已安装加载项', addonSelect), field('操作', addonAct), field('新加载项 slug（install）', addonInstall), field('版本（可选，仅 update）', addonVersion), field('日志行数（1–500）', addonLines, 'compact')), addonReason, addonSubmit, addonResult);
     drawAddons(); syncAddon(); root.append(addons);
     if (!S.addons.at && addonAvailable()) loadAddons();
   }
@@ -1799,6 +1915,18 @@
     const p = panel('独立容器 · 固定镜像版本预览'); const id = String(c.id);
     p.append(note('首版仅允许替换已在宿主安装、并经本地 ARM64 策略批准的 repo@sha256:digest。不可使用可变 tag，不自动 pull；其他配置由后端保留。'));
     const image = input('text', '', 256); image.autocomplete = 'off'; image.required = true; image.placeholder = '本地已批准的 repo@sha256:digest';
+    const imageSelect = select([['', '读取后可选择已批准镜像版本']]);
+    const loadImages = button('读取已批准镜像版本', async () => {
+      loadImages.disabled = true;
+      const result = await runAt(output, 'container.images', {}, '已批准镜像版本');
+      if (result?.ok === true && Array.isArray(result.images)) {
+        const refs = result.images.map((item) => item.reference).filter((ref) => typeof ref === 'string' && /@sha256:[a-f0-9]{64}$/.test(ref));
+        imageSelect.replaceChildren(node('option', '', '选择已批准的固定镜像版本'), ...refs.map((ref) => { const o = node('option', '', ref); o.value = ref; return o; }));
+        imageSelect.disabled = !refs.length;
+      }
+      loadImages.disabled = !isAllowed(c, 'preview') || !S.csrf;
+    });
+    imageSelect.addEventListener('change', () => { if (imageSelect.value) { image.value = imageSelect.value; invalidate(); } });
     const config = node('textarea'); config.readOnly = true; config.disabled = true;
     config.value = '只读：production contract 不接受 environment、ports、mounts、network、restart_policy、resources、devices、log_policy 修改；仅支持固定镜像版本。';
     const form = node('form'); const output = node('div'); const execution = node('div');
@@ -1846,7 +1974,7 @@
       rollbackReason.textContent = granted ? '回退授权来自重建实际返回，仍须后端核验事务；不会使用预览 token 推断授权。' : '回退只读：尚未取得该事务实际返回的 rollback_token。请在任务列表读取重建结果；快照 actions 不包含回退授权。';
     }
     preview.disabled = !isAllowed(c, 'preview') || !S.csrf; image.disabled = preview.disabled;
-    append(form, append(node('div', 'form-grid'), field('候选 ARM64 固定镜像', image), field('其他配置 · 只读与原因', config)), append(node('div', 'form-actions'), preview, rebuild, rollback), rollbackReason, output, execution);
+    append(form, append(node('div', 'form-grid'), field('已批准镜像版本选择', imageSelect), field('候选 ARM64 固定镜像', image), field('其他配置 · 只读与原因', config)), append(node('div', 'form-actions'), loadImages, preview, rebuild, rollback), rollbackReason, output, execution);
     p.append(form); syncRollback(); return p;
   }
 
@@ -1911,6 +2039,97 @@
   }
   function logSourceAllowed(source) { return LOG_SOURCES.some(([id]) => id === source); }
   function openLogs(source) { S.logs.source = String(source || 'host'); S.logs.paused = false; S.logs.text = ''; S.logs.at = null; location.hash = '#logs'; if (S.page === 'logs') renderPage(); }
+  function renderBackups(root) {
+    const p = panel('HA 备份与恢复'); const out = node('div'); const listOut = node('div');
+    let rows = Array.isArray(S.backups.rows) ? S.backups.rows.slice(0, 128) : [];
+    let busy = false;
+    const can = () => !!S.csrf && S.authenticated && !S.stateError;
+    const refresh = button('刷新备份列表', () => load());
+    const nameInput = input('text', '', 64); nameInput.placeholder = '备份名称（字母/数字/空格/._-）'; nameInput.autocomplete = 'off';
+    const typeSelect = select([['full', '完整备份'], ['partial', '部分备份（加载项 / 目录）']]);
+    const addonsInput = input('text', '', 512); addonsInput.placeholder = '部分备份：加载项 slug，逗号分隔（可留空）'; addonsInput.autocomplete = 'off';
+    const foldersInput = input('text', '', 256); foldersInput.placeholder = '部分备份：目录 config,ssl,addons,media,share（逗号分隔）'; foldersInput.autocomplete = 'off';
+    const createSubmit = button('创建备份', async () => {
+      if (busy || !can()) return;
+      const name = nameInput.value.trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$/.test(name)) { out.replaceChildren(note('备份名称格式无效。', 'danger')); return; }
+      const params = { name, confirm: true };
+      if (typeSelect.value === 'partial') {
+        const addons = addonsInput.value.split(',').map((v) => v.trim()).filter(Boolean);
+        const folders = foldersInput.value.split(',').map((v) => v.trim()).filter(Boolean);
+        if (!addons.length && !folders.length) { out.replaceChildren(note('部分备份至少填写一个加载项 slug 或目录。', 'danger')); return; }
+        if (addons.some((v) => !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(v))) { out.replaceChildren(note('加载项 slug 格式无效。', 'danger')); return; }
+        if (folders.some((v) => !['config', 'ssl', 'addons', 'media', 'share'].includes(v))) { out.replaceChildren(note('目录只能是 config/ssl/addons/media/share。', 'danger')); return; }
+        if (addons.length) params.addons = addons;
+        if (folders.length) params.folders = folders;
+      }
+      if (!await confirmAction('创建 HA 备份', '将调用官方 HA CLI 创建备份；备份过程可能占用磁盘与 I/O，结果以宿主任务实际返回为准。', params)) return;
+      busy = true; sync();
+      try {
+        const result = await runAt(out, 'backups.create', params, '创建备份');
+        if (result?.ok === true) await load();
+      } finally { busy = false; sync(); }
+    }, 'primary');
+    async function load() {
+      if (busy || !S.authenticated) return;
+      busy = true; sync(); out.replaceChildren(note('正在读取备份列表…'));
+      try {
+        const result = await action('backups.list', {}, '备份列表');
+        if (result?.ok !== true) { out.replaceChildren(resultBlock(result)); return; }
+        const raw = Array.isArray(result.backups) ? result.backups : [];
+        rows = raw.slice(0, 128).map((item) => obj(item)).filter((item) => typeof item.slug === 'string' && /^[a-z0-9][a-z0-9_-]{0,79}$/.test(item.slug));
+        S.backups.rows = rows; S.backups.at = Date.now();
+        out.replaceChildren(note(`已读取 ${rows.length} 个备份；仅显示元数据，不下载或展示凭据。`));
+        draw();
+      } catch (error) { out.replaceChildren(note(error.message, 'danger')); }
+      finally { busy = false; sync(); }
+    }
+    function draw() {
+      listOut.replaceChildren(rows.length ? table(['名称', 'Slug', '时间', '类型', '大小', '操作'], rows.map((r) => {
+        const slug = r.slug;
+        const restore = button('恢复', async () => {
+          if (!await confirmAction('恢复 HA 备份', `将调用官方 HA CLI 恢复备份 ${slug}。恢复会覆盖当前配置/数据，可能重启 Core 或加载项；请先确认当前数据已另行备份，结果未知时不要重复提交。`, { slug })) return;
+          const result = await runAt(out, 'backups.restore', { slug, confirm: true }, '恢复备份');
+          if (result?.ok === true) await load();
+        }, 'danger-button', !can() || busy);
+        const remove = button('删除', async () => {
+          if (!await confirmAction('删除 HA 备份', `将调用官方 HA CLI 删除备份 ${slug}；此操作不可撤销。`, { slug })) return;
+          const result = await runAt(out, 'backups.remove', { slug, confirm: true }, '删除备份');
+          if (result?.ok === true) await load();
+        }, 'danger-button', !can() || busy);
+        return [text(r.name, slug), slug, time(r.date), text(r.type, 'N/A'), bytesLabel(Number(r.size)), append(node('div', 'actions'), restore, remove)];
+      })) : empty('尚未读取备份列表，或当前没有备份。不会用示例填充。'));
+    }
+    function sync() {
+      refresh.disabled = createSubmit.disabled = busy || !can();
+      nameInput.disabled = typeSelect.disabled = busy || !can();
+      const partial = typeSelect.value === 'partial';
+      addonsInput.disabled = foldersInput.disabled = !partial || busy || !can();
+      draw();
+    }
+    typeSelect.addEventListener('change', sync);
+    const createPanel = panel('创建备份');
+    createPanel.append(append(node('div', 'form-grid'), field('备份名称', nameInput), field('类型', typeSelect), field('加载项 slug（部分备份）', addonsInput, 'full'), field('目录（部分备份）', foldersInput, 'full')), append(node('div', 'form-actions'), createSubmit), note('完整备份不附加 addons/folders；部分备份需已安装 CLI 声明对应选项，否则后端只读拒绝。恢复与删除均需显式确认，结果未知不自动重试。', 'warning'));
+    p.append(append(node('div', 'toolbar'), refresh), out, listOut);
+    root.append(createPanel, p);
+    draw(); sync(); if (!S.backups.at && S.authenticated) load();
+  }
+  function diagnosticsPanel() {
+    const p = panel('系统诊断 · 原生只读');
+    const section = select([['overview', '总览（HA CLI 信息）'], ['host', '宿主信息'], ['network', '网络信息'], ['resolution', '修复建议 / issues'], ['jobs', '后台任务'], ['supervisor', 'Supervisor'], ['core', 'Core'], ['storage', '存储 / swap / 启动槽']]);
+    const out = node('div'); const read = button('读取诊断', async () => {
+      if (!S.authenticated || !S.csrf) return;
+      read.disabled = true; out.replaceChildren(note('正在读取公开 HA CLI 与宿主只读信息…'));
+      try {
+        const result = await action('diagnostics.read', { section: section.value }, `系统诊断 · ${section.value}`);
+        out.replaceChildren(resultBlock(result));
+        if (result?.ok === true && result.data) out.append(node('pre', 'result-code', safeJSON(result.data, 65536)));
+      } catch (error) { out.replaceChildren(note(error.message, 'danger')); }
+      finally { read.disabled = !S.authenticated || !S.csrf; }
+    }, 'primary');
+    p.append(append(node('div', 'toolbar'), field('诊断分区', section), read), out, note('诊断仅调用公开 HA CLI 与只读宿主文件/命令；单个来源不可用时按分区降级，不绕过 Supervisor token。'));
+    return p;
+  }
   function renderLogs(root) {
     const p = panel('日志工作区'); const layout = node('div', 'log-layout'); const sources = node('div', 'source-list');
     sources.setAttribute('role', 'group'); sources.setAttribute('aria-label', '日志来源');
@@ -1951,7 +2170,7 @@
     const diagnostic = panel('诊断上下文', link('主动进入独立终端 →', 'terminal'));
     diagnostic.append(note('终端默认关闭。HA / Docker 故障只降级对应来源，保留宿主 journal、内核与宿主终端；不自动安装 shell、启动容器或维修。'));
     if (dockerAvailable() === false && /container:/.test(S.logs.source)) diagnostic.append(note('Docker 不可达，容器日志可能无法读取。请选择宿主 journal / Docker 服务日志。', 'warning'));
-    root.append(diagnostic); updateLogDisplay(); if (!S.logs.paused) readLogs();
+    root.append(diagnostic, diagnosticsPanel()); updateLogDisplay(); if (!S.logs.paused) readLogs();
   }
   async function readLogs(manual = false) {
     if (!S.authenticated || !S.csrf || !logSourceAllowed(S.logs.source) || S.page !== 'logs' || S.logs.busy || (!manual && (S.logs.paused || document.hidden))) return;
@@ -1982,7 +2201,7 @@
     const out = $('log-output'); if (!out) return;
     if (!logSourceAllowed(S.logs.source)) {
       out.textContent = 'N/A · 后端不支持此日志来源；请求与轮询已禁用，请选择固定来源。';
-      $('log-meta').textContent = `${S.logs.source} · 只读 / 未支持`; return;
+      $('log-meta').textContent = `${S.logs.source} · 只读`; return;
     }
     if (replace) out.textContent = S.logs.text || (S.logs.at !== null ? S.logs.filter ? '已成功读取；当前过滤无匹配日志。' : '已成功读取；此来源当前返回空日志。' : '等待日志读取；无数据不是空日志证明。');
     if (replace && S.logs.follow) out.scrollTop = out.scrollHeight;
@@ -2048,7 +2267,7 @@
     }, 'danger-button'); term.id = 'terminal-term';
     const updateTarget = () => {
       t.target = target.value;
-      permission.textContent = target.value === 'host' ? 'ROOT / 宿主 · 任意 root 命令不受普通参数白名单保护。仅 HTTPS / WSS，单独重新认证；默认不录入终端输出。' : `容器 / ${target.value} · 权限由容器配置决定；无 shell、停止或引擎失效时不能连接。不自动启动 / 安装。`;
+      permission.textContent = target.value === 'host' ? 'ROOT / 宿主 · 任意 root 命令不受普通参数白名单保护。仅 HTTP / WS 本地访问，单独重新认证；默认不录入终端输出。' : `容器 / ${target.value} · 权限由容器配置决定；无 shell、停止或引擎失效时不能连接。不自动启动 / 安装。`;
       password.value = ''; check.checked = false;
       const c = list(S.state?.containers).find((v) => String(v.id) === target.value);
       const blocked = target.value !== 'host' && (dockerAvailable() !== true || c?.status !== 'running' || !['managed', 'independent'].includes(c?.category));
@@ -2064,7 +2283,6 @@
     target.addEventListener('change', updateTarget);
     form.addEventListener('submit', async (event) => {
       event.preventDefault(); if (!check.checked || connect.disabled || t.connecting || t.ws) return;
-      if (location.protocol !== 'https:' && !S.demo) { status.textContent = '真实终端仅允许 HTTPS / WSS；请检查管理器 TLS。'; password.value = ''; return; }
       t.connecting = true; connect.disabled = true; target.disabled = true;
       const generation = ++t.generation; const selectedTarget = target.value;
       status.textContent = '正在请求一次性授权；尚未创建终端。';
@@ -2172,10 +2390,68 @@
   }
 
   function renderSettings(root) {
-    const settings = obj(S.state?.settings); const p = panel('管理器与会话');
-    p.append(kv([['管理器版本', settings.version || settings.manager_version], ['登录身份', settings.username || settings.account || (S.demo ? '隔离演示账号' : '独立管理员 · 未提供名称')], ['会话期限', settings.session_expires || settings.session_timeout], ['监听', settings.listen || settings.listen_address], ['TLS 证书指纹', obj(settings.tls).fingerprint], ['证书有效期', obj(settings.tls).expires_at], ['日志保留', settings.log_retention_days]]));
-    p.append(note('仅显示证书元信息。单管理员账号初始化与密码变更不在本网页 API 合同中，使用宿主本地 root 工具 haos-rock5b-manager init / passwd；不导出凭据、私钥或 HA token。'));
-    root.append(p, configEditor(CONFIG.filter(([, , g]) => g === '管理器').map(([key]) => key), '管理器固定设置'));
+    const settings = obj(S.state?.settings); const manager = obj(settings.manager);
+    const p = panel('管理器与会话');
+    p.append(kv([['管理器版本', settings.version || settings.manager_version], ['登录身份', manager.username || settings.username || settings.account || (S.demo ? '隔离演示账号' : '独立管理员 · 未提供名称')], ['会话期限', settings.session_expires || settings.session_timeout], ['监听', manager.listen || settings.listen || settings.listen_address || '全部网卡 (0.0.0.0 / ::)'], ['协议', manager.protocol || 'HTTP'], ['端口', manager.port || 58765], ['日志保留', settings.log_retention_days]]));
+    p.append(note('管理器使用 HTTP 本地访问，默认监听所有网卡和 IP、端口 58765；默认账号 admin，首次登录后可在下方修改账号、密码和端口。HTTP 登录凭据在局域网内明文传输，请仅在可信本地网络使用。', 'warning'));
+    root.append(p);
+
+    const editable = !S.demo && manager.editable !== false;
+    const cred = panel('修改登录账号与密码');
+    const credForm = node('form');
+    const cur = input('password', '', 256); cur.autocomplete = 'current-password';
+    const user = input('text', text(manager.username || 'admin'), 32); user.autocomplete = 'username';
+    const next = input('password', '', 256); next.autocomplete = 'new-password';
+    const confirm = input('password', '', 256); confirm.autocomplete = 'new-password';
+    const credOut = node('div');
+    const credSubmit = button('保存账号 / 密码', null, 'primary', !editable || !S.csrf);
+    credForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (credSubmit.disabled) return;
+      if (next.value && next.value.length < 12) { credOut.replaceChildren(note('新密码至少 12 个字符。', 'danger')); return; }
+      if (next.value !== confirm.value) { credOut.replaceChildren(note('两次输入的新密码不一致。', 'danger')); return; }
+      if (!await confirmAction('修改管理器账号或密码', '保存后当前网页会话将全部注销，需要使用新账号密码重新登录。', { username: user.value, password: next.value ? '[已填写]' : '[保持不变]' })) return;
+      credSubmit.disabled = true; credOut.replaceChildren(note('正在提交…'));
+      try {
+        const result = await api('/api/manager/credentials', 'POST', { current_password: cur.value, username: user.value, password: next.value });
+        cur.value = ''; next.value = ''; confirm.value = '';
+        const r = obj(result.result);
+        if (r.ok !== true) { credOut.replaceChildren(note(text(r.reason, '修改被拒绝'), 'danger')); credSubmit.disabled = false; return; }
+        credOut.replaceChildren(note('账号/密码已更新，请重新登录。', 'warning'));
+        expireSession();
+        $('gate-status').textContent = '账号或密码已更新，请使用新凭据重新登录。';
+      } catch (error) { credOut.replaceChildren(note(error.message, 'danger')); credSubmit.disabled = false; }
+    });
+    credForm.append(append(node('div', 'form-grid'), field('当前密码', cur), field('用户名（1–32 位字母或数字）', user), field('新密码（至少 12 字符；留空则不变）', next), field('确认新密码', confirm)), append(node('div', 'form-actions'), credSubmit), credOut);
+    cred.append(credForm, note(editable ? '凭据仅提交到本机管理器，不写入任务记录或审计详情。' : '隔离演示不修改真实凭据。'));
+    root.append(cred);
+
+    const portPanel = panel('修改 HTTP 监听端口');
+    const portForm = node('form');
+    const portInput = input('number', String(manager.port || 58765), 5); portInput.min = '1024'; portInput.max = '65535';
+    const portOut = node('div');
+    const portSubmit = button('保存并切换端口', null, 'primary', !editable || !S.csrf);
+    portForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (portSubmit.disabled) return;
+      const port = Number(portInput.value);
+      if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === 4357 || port === 8123) { portOut.replaceChildren(note('端口必须在 1024–65535，且不能为 4357 或 8123。', 'danger')); return; }
+      if (!await confirmAction('修改管理器监听端口', '保存后管理器将约 2 秒后重启监听；当前连接会断开，请使用新端口重新访问。若切换失败后端会尝试恢复旧端口。', { port })) return;
+      portSubmit.disabled = true; portOut.replaceChildren(note('正在保存…'));
+      try {
+        const result = await api('/api/manager/listener', 'POST', { port });
+        const r = obj(result.result);
+        if (r.ok !== true) { portOut.replaceChildren(note(text(r.reason, '修改被拒绝'), 'danger')); portSubmit.disabled = false; return; }
+        const host = location.hostname.includes(':') && !location.hostname.startsWith('[') ? `[${location.hostname}]` : location.hostname;
+        const target = `http://${host}:${r.port || port}/`;
+        const linkNode = node('a', '', target); linkNode.href = target;
+        portOut.replaceChildren(note(`端口已保存为 ${r.port || port}，服务将在约 2 秒后切换监听；请通过 `), linkNode, note(' 重新访问。'));
+      } catch (error) { portOut.replaceChildren(note(error.message, 'danger')); portSubmit.disabled = false; }
+    });
+    portForm.append(append(node('div', 'form-grid'), field('HTTP 端口（1024–65535）', portInput)), append(node('div', 'form-actions'), portSubmit), portOut);
+    portPanel.append(portForm, note('监听范围固定为全部网卡和 IP（0.0.0.0 / ::）；修改端口后浏览器当前页面会断开，需使用新地址重新登录。'));
+    root.append(portPanel);
+
     const audit = panel('操作审计'); const records = list(settings.audit || settings.audit_events);
     audit.append(records.length ? table(['时间', '对象 / 动作', '实际结果', '说明'], records.slice(0, 50).map((r) => [time(r.time || r.timestamp), `${text(r.target)} / ${text(r.operation)}`, statusBadge(r.status), text(r.reason || r.message)])) : empty('N/A · 后端未提供审计。顶部任务仅是本次会话的响应记录，不冒充持久审计。'));
     root.append(audit);

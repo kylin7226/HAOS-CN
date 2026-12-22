@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "buildroot-external/package/haos-rock5b-manager"
 sys.path.insert(0, str(PACKAGE / "src"))
 from haos_manager.auth import Sessions, Throttle, atomic_json, password_record, private_json, verify_password
-from haos_manager.cli import listener_config
+from haos_manager.cli import listener_config, normalize_listener_config
 from haos_manager.metrics import Metrics, history_sample, validate_snapshot
 from haos_manager.protocol import read_message
 
@@ -38,6 +38,13 @@ class AuthenticationTests(unittest.TestCase):
 
     def test_atomic_private_and_symlink_rejection(self):
         with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            previous = os.umask(0o077)
+            try:
+                atomic_json(path, {"version": 1}, mode=0o640)
+            finally:
+                os.umask(previous)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o640)
             path = Path(directory) / "admin.json"
             atomic_json(path, {"version": 1})
             self.assertEqual(private_json(path), {"version": 1})
@@ -106,15 +113,23 @@ class AuthenticationTests(unittest.TestCase):
 class BoundaryTests(unittest.TestCase):
     def setUp(self):
         from haos_manager.webapi import WebAPI
-        self.api = WebAPI({"authority": "192.168.1.3:8443", "origin": "https://192.168.1.3:8443", "networks": ["192.168.1.0/24"]})
+        self.api = WebAPI({"version": 2, "listen": "all", "port": 58765})
 
     def request(self, **values):
         from types import SimpleNamespace
-        return SimpleNamespace(**{"secure": True, "host": "192.168.1.3:8443", "remote": "192.168.1.7", "headers": {"Origin": "https://192.168.1.3:8443"}, "method": "POST", "cookies": {}, **values})
+        return SimpleNamespace(**{"scheme": "http", "host": "192.168.1.3:58765", "headers": {"Origin": "http://192.168.1.3:58765"}, "method": "POST", "cookies": {}, **values})
 
-    def test_https_host_origin_and_lan(self):
+    def test_http_host_origin_and_wildcard(self):
         self.api.check_request(self.request())
-        for changes in ({"secure": False}, {"host": "attacker.invalid"}, {"remote": "172.30.0.2"}, {"headers": {}}, {"headers": {"Origin": "https://attacker.invalid"}}):
+        self.api.check_request(self.request(method="GET", headers={}))
+        self.api.check_request(self.request(host="10.0.0.9:58765", headers={"Origin": "http://10.0.0.9:58765"}))
+        cases = ({"scheme": "https"}, {"host": "attacker.invalid"}, {"host": "192.168.1.3:58766"},
+                 {"host": "admin@192.168.1.3:58765"}, {"host": "192.168.1.3:58765/path"},
+                 {"host": "192.168.1.3:58765?query"}, {"host": "192.168.1.3:58765#fragment"},
+                 {"host": "192.168.1.3:58765 x"}, {"headers": {}},
+                 {"headers": {"Origin": "http://attacker.invalid:58765"}},
+                 {"method": "GET", "headers": {"Origin": "http://attacker.invalid:58765"}})
+        for changes in cases:
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.api.check_request(self.request(**changes))
 
@@ -127,12 +142,19 @@ class BoundaryTests(unittest.TestCase):
         request = self.request(cookies={"haos_manager_session": token}, headers={"X-CSRF-Token": entry["csrf"]})
         self.assertEqual(self.api.session(request, csrf=True)[0], token)
 
-    def test_listener_refuses_bridge_wrong_address_and_injection(self):
-        data = [{"ifname": "end0", "link_type": "ether", "addr_info": [{"local": "192.168.1.3", "prefixlen": 24}]}]
-        self.assertEqual(listener_config("end0", "192.168.1.3", 8443, data)["networks"], ["192.168.1.0/24"])
-        for interface, address, port in (("docker0", "192.168.1.3", 8443), ("end0\nExecStart=/bin/sh", "192.168.1.3", 8443), ("end0", "192.168.1.8", 8443), ("end0", "0.0.0.0", 8443), ("end0", "192.168.1.3", 8123)):
-            with self.assertRaises(ValueError):
-                listener_config(interface, address, port, data)
+    def test_listener_defaults_wildcard_http_and_rejects_conflicts(self):
+        self.assertEqual(listener_config(), {"version": 2, "listen": "all", "port": 58765})
+        self.assertEqual(listener_config(8443)["port"], 8443)
+        for port in (80, 1023, 65536, 4357, 8123, True, "8443", None):
+            with self.subTest(port=port), self.assertRaises(ValueError):
+                listener_config(port)
+        v1 = {"version": 1, "interface": "end0", "address": "192.168.1.3", "port": 60000, "networks": ["192.168.1.0/24"]}
+        self.assertEqual(normalize_listener_config(v1), {"version": 2, "listen": "all", "port": 60000})
+        self.assertEqual(normalize_listener_config({"version": 2, "listen": "all", "port": 60001})["port"], 60001)
+        for bad in (None, {}, {"version": 1, "port": 8123}, {"version": 2, "listen": "end0", "port": 58765},
+                    {"version": 3, "port": 58765}, {"version": 2, "listen": "all", "port": True}):
+            with self.subTest(config=bad), self.assertRaises(ValueError):
+                normalize_listener_config(bad)
 
 
 class MetricsTests(unittest.TestCase):
@@ -537,9 +559,9 @@ class WebSessionResponseTests(unittest.IsolatedAsyncioTestCase):
 
             close = AsyncMock()
 
-        api = WebAPI({"origin": "https://fixture.invalid"})
+        api = WebAPI({"version": 2, "listen": "all", "port": 58765})
         token, _ = api.sessions.create()
-        request = SimpleNamespace(headers={"Origin": api.config["origin"]}, query_string="", cookies={COOKIE: token})
+        request = SimpleNamespace(host="127.0.0.1:58765", headers={"Origin": "http://127.0.0.1:58765"}, query_string="", cookies={COOKIE: token})
         module = SimpleNamespace(web=SimpleNamespace(WebSocketResponse=lambda **kwargs: Socket()), WSMsgType=SimpleNamespace(TEXT=1))
         with patch.dict(sys.modules, {"aiohttp": module}):
             first = asyncio.create_task(api.terminal(request))
@@ -653,6 +675,67 @@ class CliPasswordTests(unittest.TestCase):
                     cli.change_password()
 
 
+class CliInitializationTests(unittest.TestCase):
+    def test_first_boot_auto_initializes_defaults_and_listener_dropin(self):
+        from haos_manager import cli
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "haos-manager"
+
+            def prepare(user):
+                (root / "private").mkdir(parents=True)
+                (root / "web").mkdir(parents=True)
+
+            previous = os.umask(0o077)
+            try:
+                with patch.object(cli, "ROOT", root), patch.object(cli, "dependencies"), \
+                        patch.object(cli.pwd, "getpwnam", return_value=type("User", (), {"pw_gid": 123})()), \
+                        patch.object(cli, "_prepare_directories", side_effect=prepare), \
+                        patch.object(cli.os, "chown"), patch.object(cli, "restore_listener") as restore:
+                    config = cli.ensure_initialized()
+            finally:
+                os.umask(previous)
+            self.assertEqual(config, {"version": 2, "listen": "all", "port": 58765})
+            self.assertEqual(json.loads((root / "web/config.json").read_text()), config)
+            self.assertEqual((root / "web/config.json").stat().st_mode & 0o777, 0o640)
+            self.assertTrue(verify_password(private_json(root / "private/admin.json"), "admin", "HaosP@ssw0rd"))
+            restore.assert_called_once_with(config)
+
+    def test_existing_v1_listener_migrates_to_wildcard_http_without_touching_account(self):
+        from haos_manager import cli
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "haos-manager"
+            (root / "private").mkdir(parents=True)
+            (root / "web").mkdir(parents=True)
+            v1 = {"version": 1, "interface": "end0", "address": "192.168.1.3", "port": 60000, "networks": ["192.168.1.0/24"]}
+            (root / "web/config.json").write_text(json.dumps(v1))
+            atomic_json(root / "private/admin.json", password_record("kylin", "existing-password-123"))
+            with patch.object(cli, "ROOT", root), patch.object(cli, "dependencies"), \
+                    patch.object(cli.pwd, "getpwnam", return_value=type("User", (), {"pw_gid": 123})()), \
+                    patch.object(cli.os, "chown"), patch.object(cli, "restore_listener") as restore:
+                config = cli.ensure_initialized()
+            self.assertEqual(config, {"version": 2, "listen": "all", "port": 60000})
+            self.assertEqual(json.loads((root / "web/config.json").read_text()), config)
+            self.assertTrue(verify_password(private_json(root / "private/admin.json"), "kylin", "existing-password-123"))
+            restore.assert_called_once_with(config)
+
+    def test_partial_or_symlinked_manager_state_is_rejected(self):
+        from haos_manager import cli
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "haos-manager"
+            (root / "private").mkdir(parents=True)
+            (root / "web").mkdir(parents=True)
+            atomic_json(root / "private/admin.json", password_record("admin", "existing-password-123"))
+            with patch.object(cli, "ROOT", root), patch.object(cli, "dependencies"), \
+                    patch.object(cli.pwd, "getpwnam", return_value=type("User", (), {"pw_gid": 123})()):
+                with self.assertRaisesRegex(ValueError, "初始化状态不完整"):
+                    cli.ensure_initialized()
+            (root / "web/config.json").symlink_to(root / "web/missing.json")
+            with patch.object(cli, "ROOT", root), patch.object(cli, "dependencies"), \
+                    patch.object(cli.pwd, "getpwnam", return_value=type("User", (), {"pw_gid": 123})()):
+                with self.assertRaisesRegex(ValueError, "符号链接"):
+                    cli.ensure_initialized()
+
+
 class RuntimeDependencyTests(unittest.TestCase):
     def test_dependency_check_rejects_non_aarch64_before_io_or_import(self):
         from haos_manager import cli
@@ -712,7 +795,7 @@ class ManagerArtifactAuditTests(unittest.TestCase):
                 self.put(package, "assets/" + name, data)
                 self.put(target, "usr/share/haos-manager/" + name, data)
             for source_relative, target_relative, mode in [
-                ("sbin/haos-rock5b-manager", "usr/sbin/haos-rock5b-manager", 0o755),
+                ("sbin/haos-manager", "usr/sbin/haos-manager", 0o755),
                 ("tmpfiles.d/haos-manager.conf", "usr/lib/tmpfiles.d/haos-manager.conf", 0o644),
                 *[("systemd/" + name, "usr/lib/systemd/system/" + name, 0o644) for name in self.audit_module.REQUIRED_UNITS],
             ]:
@@ -819,7 +902,7 @@ class ManagerArtifactAuditTests(unittest.TestCase):
                     self.audit_module.audit(target)
 
     def test_cli_and_tmpfiles_missing_modified_or_symlink_rejected(self):
-        for relative in ("usr/sbin/haos-rock5b-manager", "usr/lib/tmpfiles.d/haos-manager.conf"):
+        for relative in ("usr/sbin/haos-manager", "usr/lib/tmpfiles.d/haos-manager.conf"):
             for operation in ("missing", "modified", "symlink"):
                 with self.subTest(relative=relative, operation=operation), self.fixture() as (root, target):
                     path = target / relative
@@ -838,9 +921,9 @@ class ManagerArtifactAuditTests(unittest.TestCase):
         for location in ("source", "target"):
             with self.subTest(location=location), self.fixture() as (root, target):
                 if location == "source":
-                    path = root / "buildroot-external/package/haos-rock5b-manager/sbin/haos-rock5b-manager"
+                    path = root / "buildroot-external/package/haos-rock5b-manager/sbin/haos-manager"
                 else:
-                    path = target / "usr/sbin/haos-rock5b-manager"
+                    path = target / "usr/sbin/haos-manager"
                 path.chmod(0o644)
                 with self.assertRaisesRegex(ValueError, "执行权限"):
                     self.audit_module.audit(target)
@@ -1014,7 +1097,7 @@ class ManagerArtifactAuditTests(unittest.TestCase):
             "etc/passwd": b"haos-manager:x:0:0:fixture:/:/bin/sh\n",
             "etc/shadow": b"haos-manager:unlocked:0:0:99999:7:::\n",
             "mnt/data/haos-manager/private/admin.json": b"{}",
-            "mnt/data/haos-manager/web/tls.key": b"synthetic fixture, not a TLS key",
+            "mnt/data/haos-manager/web/config.json": b"{}",
         }
         for relative, data in cases.items():
             with self.subTest(relative=relative), self.fixture() as (_, target):
@@ -1096,7 +1179,7 @@ class ManagerArtifactAuditTests(unittest.TestCase):
                 self.audit_module.audit(target)
 
     def test_overlay_manager_artifacts_rejected_even_when_enabled(self):
-        for relative in ("usr/lib/systemd/system/haos-manager.service", "usr/sbin/haos-rock5b-manager"):
+        for relative in ("usr/lib/systemd/system/haos-manager.service", "usr/sbin/haos-manager"):
             with self.subTest(relative=relative), self.fixture() as (root, target):
                 self.put(root / "buildroot-external/board/radxa/rock5b/rootfs-overlay", relative, b"[Unit]\n")
                 with self.assertRaisesRegex(ValueError, "overlay"):
@@ -1330,16 +1413,22 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("RestrictAddressFamilies=AF_UNIX", metrics)
         self.assertIn("ProtectSystem=strict", metrics)
         self.assertIn("CapabilityBoundingSet=\n", metrics)
-        self.assertIn("ConditionPathExists=/mnt/data/haos-manager/web/config.json", (units / "haos-manager.socket").read_text())
-        self.assertIn("DefaultDependencies=no", (units / "haos-manager-restore.service").read_text())
+        socket = (units / "haos-manager.socket").read_text()
+        self.assertIn("ConditionPathExists=/mnt/data/haos-manager/web/config.json", socket)
+        self.assertIn("ListenStream=127.0.0.1:58765", socket)
+        self.assertNotIn("BindToDevice", socket)
+        restore = (units / "haos-manager-restore.service").read_text()
+        self.assertIn("DefaultDependencies=no", restore)
+        self.assertIn("ExecStart=/usr/sbin/haos-manager restore", restore)
+        self.assertNotIn("ConditionPathExists", restore)
         self.assertIn("RuntimeDirectory=haos-manager-metrics", metrics)
         self.assertFalse((PACKAGE / "mnt/data/haos-manager/private/admin.json").exists())
-        self.assertTrue((PACKAGE / "sbin/haos-rock5b-manager").stat().st_mode & 0o111)
+        self.assertTrue((PACKAGE / "sbin/haos-manager").stat().st_mode & 0o111)
 
     def test_board_overlay_carries_no_manager_addon_files(self):
         overlay = ROOT / "buildroot-external/board/radxa/rock5b/rootfs-overlay"
         self.assertEqual(list(overlay.rglob("*haos-manager*")), [])
-        self.assertFalse((overlay / "usr/sbin/haos-rock5b-manager").exists())
+        self.assertFalse((overlay / "usr/sbin/haos-manager").exists())
 
     def test_addon_subpackages_require_manager_option(self):
         for name in ("haos-manager-deps", "haos-manager-xterm", "haos-manager-xterm-addon-fit", "haos-rock5b-metrics"):
@@ -1370,7 +1459,7 @@ class IntegrationTests(unittest.TestCase):
 
     def test_manager_package_installs_units_links_tmpfiles_and_cli(self):
         makefile = (PACKAGE / "haos-rock5b-manager.mk").read_text()
-        for fragment in ("sbin/haos-rock5b-manager", "tmpfiles.d/haos-manager.conf", "$(@D)/systemd/*",
+        for fragment in ("sbin/haos-manager", "tmpfiles.d/haos-manager.conf", "$(@D)/systemd/*",
                          "multi-user.target.wants/haos-manager-broker.service",
                          "multi-user.target.wants/haos-manager-metrics.service",
                          "multi-user.target.wants/haos-manager-restore.service",

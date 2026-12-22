@@ -1,5 +1,5 @@
 [Unit]
-Description=Rock 5B independent HTTPS host console
+Description=Rock 5B independent HTTP host console
 After=haos-manager-broker.service
 Wants=haos-manager-broker.service
 ConditionPathExists=/mnt/data/haos-manager/web/config.json
@@ -8,7 +8,7 @@ ConditionPathExists=/mnt/data/haos-manager/web/config.json
 Type=simple
 User=haos-manager
 Group=haos-manager
-ExecStart=/usr/sbin/haos-rock5b-manager web
+ExecStart=/usr/sbin/haos-manager web
 UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=

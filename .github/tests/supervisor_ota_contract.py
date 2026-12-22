@@ -1,11 +1,12 @@
 """Fixed public Supervisor method excerpts for offline tests, not production code."""
 
-COMMIT = "8ee64eb99ba042c58a0321e11d3af9f88bce7599"
+COMMIT = "d86616857913bb082ab9026feae2649bd537757b"
+
 SELECTIONS = {
     "supervisor/os/manager.py": ("OSManager", (
         "version", "latest_version", "latest_version_unrestricted", "version_pending",
-        "need_update", "board", "os_name", "slots", "_get_download_url",
-        "_download_raucb", "update",
+        "need_update", "board", "os_name", "slots", "_get_download_url", "_download_raucb",
+        "update",
     )),
     "supervisor/updater.py": ("Updater", (
         "load", "reload", "_check_connectivity", "version_homeassistant", "version_supervisor",
@@ -14,7 +15,9 @@ SELECTIONS = {
         "image_homeassistant", "image_supervisor", "image_cli", "image_dns", "image_audio",
         "image_observer", "image_multicast", "ota_url", "channel", "fetch_data",
     )),
-    "supervisor/api/os.py": ("APIOS", ("_core_handles_version_pending", "info", "update")),
+    "supervisor/api/os.py": ("APIOS", (
+        "_core_handles_version_pending", "info", "update",
+    )),
 }
 
 SOURCES = {
@@ -94,12 +97,18 @@ SOURCES = {
             version=str(version), board=update_board, os_name=update_os_name
         )
 
-    async def _download_raucb(self, url: str, raucb: Path) -> None:
+    async def _download_raucb(
+        self, url: str, raucb: Path, version: AwesomeVersion
+    ) -> None:
         """Download rauc bundle (OTA) from URL."""
         _LOGGER.info("Fetch OTA update from %s", url)
         try:
             timeout = aiohttp.ClientTimeout(total=60 * 60, connect=180)
             async with self.sys_websession.get(url, timeout=timeout) as request:
+                if request.status == 404:
+                    raise HassOSUpdateVersionNotFoundError(
+                        _LOGGER.warning, version=str(version), board=str(self.board)
+                    )
                 if request.status != 200:
                     raise HassOSUpdateError(
                         f"Error raised from OTA Webserver: {request.status}",
@@ -167,7 +176,7 @@ SOURCES = {
         ext_ota = Path(self.sys_config.path_extern_tmp, int_ota.name)
 
         try:
-            await self._download_raucb(ota_url, int_ota)
+            await self._download_raucb(ota_url, int_ota, version)
             async with self.sys_dbus.rauc.signal_completed() as signal:
                 # Start listening for signals before triggering install
                 # This prevents a race condition with install complete signal
@@ -268,19 +277,22 @@ SOURCES = {
         ):
             return unrestricted
 
-        current_major = str(self.sys_os.version.major)
-        # Check if there's an upgrade path for current major version
-        if current_major in upgrade_map:
-            last_in_major = AwesomeVersion(upgrade_map[current_major])
-            # If we're not at the last version in our major, upgrade to that first
-            if self.sys_os.version != last_in_major:
-                return last_in_major
-            # If we are at the last version in our major, check for next major
-            next_major = str(int(self.sys_os.version.major) + 1)
-            if next_major in upgrade_map:
-                return AwesomeVersion(upgrade_map[next_major])
+        # A major's map entry is the minimum version needed to move past that major
+        current_major = int(self.sys_os.version.major)
+        if (min_in_major := upgrade_map.get(str(current_major))) and (
+            self.sys_os.version < AwesomeVersion(min_in_major)
+        ):
+            return AwesomeVersion(min_in_major)
 
-        # Fall back to unrestricted version
+        # Stop at the lowest later major that has an entry
+        later_majors = [
+            int(major)
+            for major in upgrade_map
+            if major.isdigit() and int(major) > current_major
+        ]
+        if later_majors:
+            return AwesomeVersion(upgrade_map[str(min(later_majors))])
+
         return unrestricted
 
     @property
@@ -564,7 +576,7 @@ SOURCES = {
 
 # Hash complete source segments with decorators for offline integrity checks.
 SHA256 = {
-    "supervisor/os/manager.py": "628ef77b929bd17a6715dcd32492514f3e3432e01e1f3c0947f011d866885d61",
-    "supervisor/updater.py": "d5cfbc755a77f7064787743ae9b86a9f33c0bbc1f7af2383e54a6ba3916d96bf",
+    "supervisor/os/manager.py": "070ed4809e8e4091cfa30ce101d71a5ce9e40720665d15707f157c7ba77b513d",
+    "supervisor/updater.py": "ec7ec949548a7c22a283094962c98699a56b336d7e19740ed9461707b2011a2d",
     "supervisor/api/os.py": "593ff774fcd102dac42999d1be075add7592d7242876247a3dd5e1ba445de4f5",
 }

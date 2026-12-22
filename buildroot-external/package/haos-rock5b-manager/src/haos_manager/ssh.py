@@ -38,7 +38,7 @@ class ConnectionProof:
 
 
 class SSH:
-    REASON = "依赖/AArch64门禁尚未通过；真实Dropbear写入、独立宿主守护和新连接证明未接入，生产SSH保持只读"
+    REASON = "SSH 修改暂未支持：真实 Dropbear 写入、独立宿主回退守护和新连接证明尚未接入；当前仅提供只读查看"
     TTL = 300
 
     def __init__(self, store: Store, fixture: bool = False, clock=time.monotonic):

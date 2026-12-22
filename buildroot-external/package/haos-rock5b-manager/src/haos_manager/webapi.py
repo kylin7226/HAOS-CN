@@ -1,12 +1,12 @@
 import asyncio
 import base64
 import hmac
-import ipaddress
 import json
 import os
 from pathlib import Path
 import socket
 import time
+from urllib.parse import urlsplit
 
 from .auth import Sessions
 from .broker import OPERATIONS
@@ -33,16 +33,27 @@ class WebAPI:
     async def call(self, operation, params=None):
         return await rpc(self.broker_path, operation, params)
 
+    def request_origin(self, request):
+        host = request.host
+        if not isinstance(host, str) or not host or any(ch.isspace() for ch in host):
+            raise ValueError("Host 无效")
+        try:
+            parsed = urlsplit("http://" + host)
+            port = parsed.port
+        except ValueError as exc:
+            raise ValueError("Host 无效") from exc
+        if parsed.hostname is None or port != self.config["port"] or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+            raise ValueError("Host 端口不匹配")
+        return "http://" + host
+
     def check_request(self, request):
-        if not request.secure or request.host != self.config["authority"]:
-            raise ValueError("HTTPS 或 Host 不匹配")
-        address = ipaddress.ip_address(request.remote)
-        if not any(address in ipaddress.ip_network(net) for net in self.config["networks"]):
-            raise ValueError("来源不在授权局域网接口")
+        if request.scheme != "http":
+            raise ValueError("仅允许 HTTP")
+        expected = self.request_origin(request)
         origin = request.headers.get("Origin")
-        if origin is not None and origin != self.config["origin"]:
+        if origin is not None and origin != expected:
             raise ValueError("Origin 不匹配")
-        if request.method != "GET" and origin != self.config["origin"]:
+        if request.method != "GET" and origin != expected:
             raise ValueError("缺少同源授权")
 
     def session(self, request, csrf=False):
@@ -76,7 +87,7 @@ class WebAPI:
         await self.revoke(old)
         token, entry = self.sessions.create()
         response = web.json_response({"csrf": entry["csrf"]})
-        response.set_cookie(COOKIE, token, secure=True, httponly=True, samesite="Strict", path="/", max_age=self.sessions.absolute)
+        response.set_cookie(COOKIE, token, secure=False, httponly=True, samesite="Strict", path="/", max_age=self.sessions.absolute)
         return response
 
     async def revoke(self, token):
@@ -86,6 +97,10 @@ class WebAPI:
                 del self.terminal_grants[ticket]
         for ws in list(self.sockets.get(token, ())):
             await ws.close(code=1008, message=b"session revoked")
+
+    async def revoke_all(self):
+        for token in list(self.sessions.entries):
+            await self.revoke(token)
 
     async def logout(self, request):
         from aiohttp import web
@@ -110,7 +125,7 @@ class WebAPI:
         self.session(request, csrf=True)
         data = await self.body(request)
         operation, params = data.get("operation"), data.get("params", {})
-        if operation not in OPERATIONS or operation == "snapshot" or not isinstance(params, dict):
+        if operation not in OPERATIONS or operation == "snapshot" or operation.startswith("manager.") or not isinstance(params, dict):
             raise ValueError("动作不受支持")
         return web.json_response({"result": await self.call(operation, params)})
 
@@ -135,6 +150,25 @@ class WebAPI:
         if not isinstance(value, dict):
             raise ValueError("请求参数必须为对象")
         return value
+
+    async def manager_credentials(self, request):
+        from aiohttp import web
+        self.session(request, csrf=True)
+        data = await self.body(request)
+        result = await self.call("manager.credentials", data)
+        if result.get("ok") is not True:
+            return web.json_response({"result": result})
+        await self.revoke_all()
+        response = web.json_response({"result": result})
+        response.del_cookie(COOKIE, path="/")
+        return response
+
+    async def manager_listener(self, request):
+        from aiohttp import web
+        self.session(request, csrf=True)
+        data = await self.body(request)
+        result = await self.call("manager.listener", data)
+        return web.json_response({"result": result})
 
     async def file_roots(self, request):
         from aiohttp import web
@@ -185,7 +219,6 @@ class WebAPI:
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",
             "Cache-Control": "no-store",
-            "Strict-Transport-Security": "max-age=31536000",
         })
         await response.prepare(request)
         # Headers are already sent; a mid-stream failure can only truncate the
@@ -234,7 +267,7 @@ class WebAPI:
 
     async def terminal(self, request):
         from aiohttp import web, WSMsgType
-        if request.headers.get("Origin") != self.config["origin"] or request.query_string:
+        if request.headers.get("Origin") != self.request_origin(request) or request.query_string:
             raise ValueError("终端必须精确同源，授权不能放入 URL")
         token, _ = self.session(request)
         if sum(len(items) for items in self.sockets.values()) >= 2:
@@ -320,7 +353,7 @@ class WebAPI:
                 response = web.json_response({"error": "会话无效，请重新登录"}, status=401)
             except (ValueError, OSError, TimeoutError, KeyError, TypeError):
                 response = web.json_response({"error": "请求被拒绝、会话失效或维护服务不可用"}, status=403)
-            response.headers.update({"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store", "Strict-Transport-Security": "max-age=31536000"})
+            response.headers.update({"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
             return response
 
         app = web.Application(middlewares=[boundary], client_max_size=65536)
@@ -335,6 +368,8 @@ class WebAPI:
             app.router.add_post("/api/files/" + name, self._file_handler("files." + name))
         app.router.add_post("/api/files/upload", self.file_upload)
         app.router.add_post("/api/files/download", self.file_download)
+        app.router.add_post("/api/manager/credentials", self.manager_credentials)
+        app.router.add_post("/api/manager/listener", self.manager_listener)
         app.router.add_post("/api/terminal/grant", self.terminal_grant)
         app.router.add_get("/api/terminal", self.terminal)
         app.router.add_get("/", lambda request: web.FileResponse(self.assets / "index.html"))
@@ -346,16 +381,18 @@ class WebAPI:
 
 def serve(config):
     from aiohttp import web
-    import ssl
     if os.geteuid() == 0:
         raise ValueError("网页服务不得以 root 运行")
     if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
-        raise ValueError("需要 systemd 提供已绑定局域网接口的监听 socket")
+        raise ValueError("需要 systemd 提供监听 socket")
     listener = socket.socket(fileno=3)
-    device = listener.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 256).rstrip(b"\0").decode()
-    if device != config["interface"] or listener.getsockname()[:2] != (config["address"], config["port"]):
-        raise ValueError("监听接口或地址与初始化配置不符")
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    tls.minimum_version = ssl.TLSVersion.TLSv1_2
-    tls.load_cert_chain("/mnt/data/haos-manager/web/tls.crt", "/mnt/data/haos-manager/web/tls.key")
-    web.run_app(WebAPI(config).application(), sock=listener, ssl_context=tls, access_log=None, print=None)
+    address = listener.getsockname()
+    if address[1] != config["port"] or address[0] not in ("0.0.0.0", "::"):
+        raise ValueError("监听地址或端口与初始化配置不符")
+    try:
+        device = listener.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 256).rstrip(b"\0")
+    except OSError:
+        device = b""
+    if device:
+        raise ValueError("监听不得绑定单一接口")
+    web.run_app(WebAPI(config).application(), sock=listener, access_log=None, print=None)

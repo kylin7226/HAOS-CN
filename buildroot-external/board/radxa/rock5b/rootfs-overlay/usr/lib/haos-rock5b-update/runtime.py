@@ -61,10 +61,13 @@ def install():
         (Updater, "reload", ("self",)),
         (OSManager, "update", ("self", "version")),
         (OSManager, "_get_download_url", ("self", "version")),
-        (OSManager, "_download_raucb", ("self", "url", "raucb")),
     ):
         if tuple(inspect.signature(getattr(cls, name)).parameters) != parameters:
             raise RuntimeError(f"Unsupported Supervisor OS update contract: {name}")
+    if tuple(inspect.signature(OSManager._download_raucb).parameters) not in {
+        ("self", "url", "raucb"), ("self", "url", "raucb", "version")
+    }:
+        raise RuntimeError("Unsupported Supervisor OS update contract: _download_raucb")
     for name in ("version_hassos", "version_hassos_unrestricted", "upgrade_map_hassos", "ota_url"):
         if not isinstance(getattr(Updater, name), property):
             raise RuntimeError(f"Unsupported Supervisor updater contract: {name}")
@@ -75,7 +78,10 @@ def install():
     original_update = OSManager.update
     source = textwrap.dedent(inspect.getsource(inspect.unwrap(original_update)))
     function = ast.parse(source).body[0]
-    if installation_contract(function) != "31f01a313bd80a2ec9faee6f4717f98355e723599cf0f1f12fd05fc886142b6e":
+    if installation_contract(function) not in {
+        "31f01a313bd80a2ec9faee6f4717f98355e723599cf0f1f12fd05fc886142b6e",
+        "56c2492dbea32acf3ac6e5054f99f4508a1f3b81bbc936cf87c4f7fe47c94ae0",
+    }:
         raise RuntimeError("Unreviewed Supervisor OS installation contract; refusing unguarded startup")
 
     def latest(updater):
@@ -129,12 +135,14 @@ def install():
             raise HassOSUpdateError(str(error), LOGGER.error) from error
         return BASE_URL + f"/ota/{value}/haos_rock5b-{value}.raucb"
 
-    async def download(manager, url, raucb):
+    async def download(manager, url, raucb, version=None):
         prefix = BASE_URL + "/ota/"
         try:
             if not url.startswith(prefix):
                 raise ValueError("Untrusted Rock 5B OS download source")
             value = stable_version(url[len(prefix):].split("/", 1)[0])
+            if version is not None and str(version) != value:
+                raise ValueError("Rock 5B OS download version mismatch")
             if url != download_url(manager, AwesomeVersion(value)):
                 raise ValueError("Invalid Rock 5B OS download path")
             digest = hashlib.sha256()

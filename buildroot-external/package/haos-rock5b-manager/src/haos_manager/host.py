@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import signal
 import socket
 import stat
@@ -185,10 +186,10 @@ class Host:
         "manager": {"port"},
     }
     REASONS = {
-        "host": "已识别 HAOS 持久化位置；尚未验证板端写后回读及恢复，当前只读",
-        "network": "尚未实现宿主计时回退和变更后新连接验证，网络修改禁用",
-        "ssh": "尚未实现宿主计时回退、CONFIG 公钥冲突及新 SSH 连接验证，端口与公钥修改禁用",
-        "manager": "尚未实现监听变更后的新连接验证及宿主回退，监听修改禁用",
+        "host": "主机名、时区和 NTP 写入 /mnt/overlay 持久化文件并回读，失败恢复旧文件；网络与 SSH 写入暂未支持",
+        "network": "网络写入暂未支持：尚未实现宿主计时回退和变更后新连接验证",
+        "ssh": "SSH 写入暂未支持：尚未实现宿主回退守护、CONFIG 公钥冲突及新 SSH 连接验证",
+        "manager": "监听端口与登录凭据请使用管理设置页的独立接口修改；通用配置入口不直接改写监听",
     }
     OVERLAY = {
         "hostname": "/mnt/overlay/etc/hostname",
@@ -198,13 +199,16 @@ class Host:
         "ssh": "/mnt/overlay/root/.ssh/authorized_keys",
     }
 
-    def __init__(self, fixture: bool = False):
+    def __init__(self, fixture: bool = False, overlay: dict | None = None, runtime: bool | None = None):
         self.fixture = fixture
+        self.overlay = {key: Path(value) for key, value in (overlay or self.OVERLAY).items()}
+        self.runtime = (not fixture and overlay is None) if runtime is None else runtime
         self.revision = 0
+        self._rollback = None
         self.settings = {"host": {"hostname": "rock5b", "timezone": "Etc/UTC",
                                   "ntp_servers": ["time.cloudflare.com"]},
                          "network": {"connection": "haos-default", "method": "auto"},
-                         "ssh": {"public_keys": [], "port": 22222}, "manager": {"port": 8099}}
+                         "ssh": {"public_keys": [], "port": 22222}, "manager": {"port": 58765}}
 
     def validate(self, service: str, changes: dict) -> dict:
         if service not in self.FIELDS:
@@ -260,28 +264,415 @@ class Host:
             raise Rejected("manual network requires address")
         return result
 
+    def _check_directory(self, path: Path) -> None:
+        if not path.is_absolute():
+            raise Rejected("overlay path must be absolute")
+        current = path.parent
+        first = True
+        while True:
+            try:
+                info = current.lstat()
+            except OSError as exc:
+                raise Rejected("overlay directory unavailable") from exc
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise Rejected("unsafe overlay directory")
+            if self.runtime and first and (info.st_uid != 0 or info.st_mode & 0o022):
+                raise Rejected("overlay directory must be root owned and not writable by others")
+            if current == current.parent:
+                return
+            current = current.parent
+            first = False
+
+    @staticmethod
+    def _fsync_directory(path: Path) -> None:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _write_fd(fd: int, data: bytes) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write")
+            view = view[written:]
+        os.ftruncate(fd, len(data))
+        os.fsync(fd)
+
+    def _atomic_write(self, path: Path, data: bytes, mode: int) -> None:
+        fd, temporary = tempfile.mkstemp(prefix=".haos-manager-", dir=path.parent)
+        try:
+            os.fchmod(fd, mode)
+            stream = os.fdopen(fd, "wb")
+            fd = -1
+            with stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            temporary = None
+            self._fsync_directory(path.parent)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+
+    def _atomic_symlink(self, path: Path, target: str) -> None:
+        temporary = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}"
+        try:
+            os.symlink(target, temporary)
+            os.replace(temporary, path)
+            temporary = None
+            self._fsync_directory(path.parent)
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+
+    def _unlink_if_exists(self, path: Path) -> None:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            return
+        self._fsync_directory(path.parent)
+
+    def _restore_in_place(self, path: Path, data: bytes) -> None:
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise Rejected("unsafe hostname overlay file")
+            self._write_fd(fd, data)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _render_ntp(old_data: bytes | None, servers: list[str]) -> bytes:
+        line = "NTP=" + " ".join(servers) + "\n"
+        if old_data is None:
+            return ("[Time]\n" + line).encode("utf-8")
+        try:
+            content = old_data.decode("utf-8")
+        except UnicodeError as exc:
+            raise Rejected("invalid NTP drop-in encoding") from exc
+        output = []
+        in_time = False
+        replaced = False
+        for item in content.splitlines(keepends=True):
+            stripped = item.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_time = stripped == "[Time]"
+                output.append(item)
+                continue
+            if in_time and re.match(r"^\s*NTP\s*=", item):
+                if not replaced:
+                    output.append(line)
+                    replaced = True
+                continue
+            output.append(item)
+        if not replaced:
+            header = next((index for index, item in enumerate(output) if item.strip() == "[Time]"), None)
+            if header is None:
+                if output and not output[-1].endswith("\n"):
+                    output[-1] += "\n"
+                output.append("[Time]\n")
+                header = len(output) - 1
+            output.insert(header + 1, line)
+        return "".join(output).encode("utf-8")
+
+    def _restore_ntp(self, path: Path, old_data: bytes | None, old_mode: int | None) -> None:
+        if old_data is None:
+            self._unlink_if_exists(path)
+        else:
+            self._atomic_write(path, old_data, old_mode or 0o644)
+
+    def _restore_timezone(self, path: Path, old: tuple) -> None:
+        kind, data, mode = old
+        if kind == "symlink":
+            self._atomic_symlink(path, data)
+        elif kind == "file":
+            self._atomic_write(path, data, mode)
+        else:
+            self._unlink_if_exists(path)
+
+    def _apply_hostname(self, value: str):
+        path = self.overlay["hostname"]
+        self._check_directory(path)
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        except OSError as exc:
+            raise Rejected("hostname overlay file unavailable") from exc
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+                raise Rejected("unsafe hostname overlay file")
+            if self.runtime and (info.st_uid != 0 or info.st_mode & 0o022):
+                raise Rejected("hostname overlay file must be root owned and not writable by others")
+            os.lseek(fd, 0, os.SEEK_SET)
+            old = os.read(fd, 4097)
+            if len(old) > 4096:
+                raise Rejected("hostname overlay file too large")
+            self._write_fd(fd, (value + "\n").encode("ascii"))
+        finally:
+            os.close(fd)
+        old_name = old.decode("utf-8", "ignore").strip()
+        if self.runtime:
+            try:
+                socket.sethostname(value)
+            except OSError as exc:
+                self._restore_in_place(path, old)
+                raise Rejected("hostname runtime update failed; restored hostname file") from exc
+
+        def undo():
+            self._restore_in_place(path, old)
+            if self.runtime and old_name:
+                try:
+                    socket.sethostname(old_name)
+                except OSError:
+                    pass
+
+        return undo, value
+
+    def _apply_timezone(self, value: str):
+        path = self.overlay["timezone"]
+        self._check_directory(path)
+        try:
+            zone = (Path("/usr/share/zoneinfo") / value).resolve(strict=True)
+        except OSError as exc:
+            raise Rejected("timezone data unavailable") from exc
+        if not zone.is_file():
+            raise Rejected("timezone data unavailable")
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            old = ("absent", None, None)
+        else:
+            if stat.S_ISLNK(info.st_mode):
+                old = ("symlink", os.readlink(path), None)
+            elif stat.S_ISREG(info.st_mode):
+                if info.st_size > 4096:
+                    raise Rejected("timezone overlay file too large")
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    data = os.read(fd, 4097)
+                finally:
+                    os.close(fd)
+                if len(data) > 4096:
+                    raise Rejected("timezone overlay file too large")
+                old = ("file", data, stat.S_IMODE(info.st_mode))
+            else:
+                raise Rejected("unsafe timezone overlay target")
+        try:
+            self._atomic_symlink(path, "/usr/share/zoneinfo/" + value)
+        except BaseException:
+            self._restore_timezone(path, old)
+            raise
+
+        def undo():
+            self._restore_timezone(path, old)
+
+        return undo, value
+
+    def _apply_ntp(self, servers: list[str]):
+        path = self.overlay["ntp_servers"]
+        self._check_directory(path)
+        old_data = None
+        old_mode = None
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                raise Rejected("unsafe NTP drop-in")
+            if self.runtime and (info.st_uid != 0 or info.st_mode & 0o022):
+                raise Rejected("NTP drop-in must be root owned and not writable by others")
+            if info.st_size > 65536:
+                raise Rejected("NTP drop-in too large")
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                old_data = os.read(fd, 65537)
+            finally:
+                os.close(fd)
+            if len(old_data) > 65536:
+                raise Rejected("NTP drop-in too large")
+            old_mode = stat.S_IMODE(info.st_mode)
+        new_data = self._render_ntp(old_data, servers)
+        try:
+            self._atomic_write(path, new_data, old_mode or 0o644)
+        except BaseException:
+            self._restore_ntp(path, old_data, old_mode)
+            raise
+
+        def undo():
+            self._restore_ntp(path, old_data, old_mode)
+
+        return undo, list(servers)
+
+    def _apply_host_key(self, key: str, value):
+        if key == "hostname":
+            return self._apply_hostname(value)
+        if key == "timezone":
+            return self._apply_timezone(value)
+        return self._apply_ntp(value)
+
+    def _read_hostname_value(self):
+        try:
+            fd = os.open(self.overlay["hostname"], os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            return None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+                return None
+            raw = os.read(fd, 4097)
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        if len(raw) > 4096:
+            return None
+        try:
+            value = raw.decode("utf-8").strip()
+        except UnicodeError:
+            return None
+        return value or None
+
+    def _read_timezone_value(self):
+        try:
+            target = os.readlink(self.overlay["timezone"])
+        except OSError:
+            return None
+        prefix = "/usr/share/zoneinfo/"
+        if not target.startswith(prefix):
+            return None
+        value = target[len(prefix):]
+        if value.startswith("posix/"):
+            value = value[len("posix/"):]
+        if not re.fullmatch(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*", value):
+            return None
+        return value
+
+    def _read_ntp_value(self):
+        try:
+            fd = os.open(self.overlay["ntp_servers"], os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            return []
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+                return []
+            raw = os.read(fd, 65537)
+        except OSError:
+            return []
+        finally:
+            os.close(fd)
+        if len(raw) > 65536:
+            return []
+        try:
+            content = raw.decode("utf-8")
+        except UnicodeError:
+            return []
+        servers = []
+        in_time = False
+        for item in content.splitlines():
+            stripped = item.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_time = stripped == "[Time]"
+                continue
+            if in_time:
+                key, separator, value = stripped.partition("=")
+                if separator and key.strip() == "NTP":
+                    servers = value.split()
+        return servers
+
+    def _read_host_values(self) -> dict:
+        return {"hostname": self._read_hostname_value(), "timezone": self._read_timezone_value(),
+                "ntp_servers": self._read_ntp_value()}
+
+    def commit(self) -> None:
+        self._rollback = None
+
+    def rollback_last(self) -> bool:
+        if self._rollback is None:
+            return False
+        errors = False
+        for undo in reversed(self._rollback):
+            try:
+                undo()
+            except (OSError, Rejected, ValueError):
+                errors = True
+        self._rollback = None
+        if errors:
+            raise Rejected("host rollback encountered an error")
+        return True
+
     def preview(self, service: str, changes: dict) -> dict:
         normalized = self.validate(service, changes)
+        writable = self.fixture or service == "host"
+        reason = "fixture only; no host write" if self.fixture else (
+            "写入 overlay 持久化文件并回读；失败恢复旧文件" if service == "host" else self.REASONS[service])
         return {"ok": True, "service": service, "changes": redact(normalized),
-                "revision": self.revision, "readonly": not self.fixture, "supported": self.fixture,
-                "reason": "fixture only; no host write" if self.fixture else self.REASONS[service],
-                "persistence": self.OVERLAY, "requires_new_connection": service != "host"}
+                "revision": self.revision, "readonly": not writable, "supported": writable,
+                "reason": reason,
+                "persistence": {key: str(value) for key, value in self.overlay.items()},
+                "requires_new_connection": service != "host"}
 
     def apply(self, service: str, changes: dict, revision: int) -> dict:
         normalized = self.validate(service, changes)
         if service == "ssh":
             return readonly("SSH修改必须使用独立事务接口，不能通过普通配置绕过确认与回退")
-        if not self.fixture:
+        if not self.fixture and service != "host":
             return readonly(self.REASONS[service])
         integer(revision, 0, 2**53 - 1)
         if revision != self.revision:
             raise Rejected("stale configuration revision")
         if self.revision >= 2**53 - 1:
             raise Rejected("configuration revision exhausted")
-        self.settings[service].update(normalized)
+        if self.fixture:
+            self.settings[service].update(normalized)
+            self.revision += 1
+            return {"ok": True, "fixture": True, "revision": self.revision,
+                    "settings": copy.deepcopy(self.settings[service])}
+        if self._rollback is not None:
+            raise Rejected("previous host change not committed")
+        undo = []
+        try:
+            for key, value in normalized.items():
+                undo_fn, _ = self._apply_host_key(key, value)
+                undo.append(undo_fn)
+            readback = self._read_host_values()
+            if any(readback[key] != value for key, value in normalized.items()):
+                raise Rejected("host configuration readback mismatch; restored previous files")
+        except BaseException:
+            for undo_fn in reversed(undo):
+                try:
+                    undo_fn()
+                except (OSError, Rejected, ValueError):
+                    pass
+            raise
         self.revision += 1
-        return {"ok": True, "fixture": True, "revision": self.revision,
-                "settings": copy.deepcopy(self.settings[service])}
+        self._rollback = undo
+        effects = {
+            "hostname": f"已写入 {self.overlay['hostname']} 并更新当前内核主机名；未修改 /etc/hosts，常驻服务可能保留旧名",
+            "timezone": f"已原子替换 {self.overlay['timezone']} 符号链接；新进程使用新时区，常驻服务可能需重启",
+            "ntp_servers": f"已原子写入 {self.overlay['ntp_servers']}；broker 将重启 systemd-timesyncd 并回读",
+        }
+        return {"ok": True, "fixture": False, "revision": self.revision,
+                "persisted": {key: str(self.overlay[key]) for key in normalized},
+                "readback": {key: readback[key] for key in normalized},
+                "requires_reboot": False,
+                "effect": "；".join(effects[key] for key in normalized),
+                "restart_services": ["systemd-timesyncd.service"] if "ntp_servers" in normalized else []}
 
     def snapshot(self) -> dict:
         if self.fixture:
@@ -322,16 +713,23 @@ class Host:
                 "kernel": os.uname().release, "board": board,
                 "os": release.get("PRETTY_NAME"), "os_version": release.get("VERSION_ID"),
                 "revision": release.get("ROCK5B_REVISION"), "ttys": ttys,
-                "fixture": False, "readonly": True, "reason": self.REASONS["host"]}
+                "fixture": False, "readonly": False, "reason": self.REASONS["host"]}
 
     def settings_snapshot(self) -> dict:
         descriptors = {}
+        effects = {
+            "hostname": "写入 overlay 主机名文件并更新当前内核主机名；不修改 /etc/hosts，常驻服务可能保留旧名",
+            "timezone": "原子替换 overlay localtime 符号链接；新进程使用新时区，常驻服务可能需重启",
+            "ntp_servers": "原子写入 timesyncd drop-in 并重启 systemd-timesyncd；失败恢复旧文件",
+        }
+        current = copy.deepcopy(self.settings["host"]) if self.fixture else self._read_host_values()
         for key, field in (("host.hostname", "hostname"), ("host.timezone", "timezone"), ("host.ntp", "ntp_servers")):
-            descriptors[key] = {"current": copy.deepcopy(self.settings["host"][field]) if self.fixture else None,
-                                "supported": self.fixture, "editable": self.fixture, "readonly": not self.fixture,
-                                "persistent": False if self.fixture else self.OVERLAY[field],
-                                "effect": "isolated fixture memory" if self.fixture else "disabled",
-                                "reason": "fixture only; no host write" if self.fixture else self.REASONS["host"]}
+            descriptors[key] = {"current": current[field],
+                                "supported": True, "editable": True, "readonly": False,
+                                "persistent": False if self.fixture else str(self.overlay[field]),
+                                "effect": "isolated fixture memory" if self.fixture else effects[field],
+                                "reason": "fixture only; no host write" if self.fixture else
+                                "写入持久化 overlay 文件并回读；失败恢复旧文件"}
         for key, service in (("network.ipv4", "network"), ("network.gateway", "network"), ("network.dns", "network"),
                              ("ssh.enabled", "ssh"), ("ssh.port", "ssh"), ("ssh.public_key", "ssh"),
                              ("manager.listen_address", "manager"), ("manager.listen_port", "manager")):
@@ -343,5 +741,7 @@ class Host:
         extra = {"fields": descriptors, "log_sources": [{"id": key, "name": key} for key in ("host", "kernel", "core", "supervisor", "docker", "ssh")]}
         if self.fixture:
             return {"revision": self.revision, **copy.deepcopy(self.settings), **extra}
-        return {"revision": None, **{key: {"readonly": True, "reason": self.REASONS[key]}
-                                    for key in self.FIELDS}, "persistence": self.OVERLAY, **extra}
+        return {"revision": self.revision,
+                **{key: ({"readonly": False, "reason": self.REASONS["host"]} if key == "host" else
+                          {"readonly": True, "reason": self.REASONS[key]}) for key in self.FIELDS},
+                "persistence": {key: str(value) for key, value in self.overlay.items()}, **extra}

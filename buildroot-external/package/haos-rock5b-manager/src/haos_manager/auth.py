@@ -14,6 +14,7 @@ def atomic_json(path, value, mode=0o600):
         raise ValueError("拒绝符号链接配置")
     name = path.parent / ("." + path.name + "." + secrets.token_hex(8))
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+    os.fchmod(fd, mode)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(value, stream, ensure_ascii=False, allow_nan=False)

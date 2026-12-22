@@ -1,13 +1,14 @@
 [Unit]
 Description=Rock 5B private maintenance broker
-After=mnt-data.mount systemd-tmpfiles-setup.service
+After=mnt-data.mount systemd-tmpfiles-setup.service haos-manager-restore.service
+Wants=haos-manager-restore.service
 RequiresMountsFor=/mnt/data
 ConditionPathExists=/mnt/data/haos-manager/private/admin.json
 
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/sbin/haos-rock5b-manager broker
+ExecStart=/usr/sbin/haos-manager broker
 Restart=on-failure
 RestartSec=5
 UMask=0077

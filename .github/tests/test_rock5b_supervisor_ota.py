@@ -444,9 +444,9 @@ class Harness:
                 return get_url(manager, version)
 
             @functools.wraps(download)
-            async def traced_download(manager, url, path):
+            async def traced_download(manager, url, path, version=None):
                 self.events.append("download")
-                await download(manager, url, path)
+                await download(manager, url, path, version)
                 self.events.append("validated")
 
             self.OSManager._get_download_url, self.OSManager._download_raucb = traced_url, traced_download

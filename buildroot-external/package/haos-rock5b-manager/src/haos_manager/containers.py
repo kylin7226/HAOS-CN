@@ -125,6 +125,17 @@ class Engine:
     async def list(self):
         return await self._request("GET", "/containers/json?all=true")
 
+    def approved_images(self):
+        approved = self.store.read("images.json", {}).get("arm64", [])
+        if type(approved) is not list:
+            raise Rejected("approved image policy unavailable")
+        images = []
+        for reference in approved[:64]:
+            if isinstance(reference, str) and re.fullmatch(IMAGE_PATTERN, reference):
+                images.append({"reference": reference})
+        return {"ok": True, "images": images,
+                "reason": "local ARM64 digest allowlist; mutable tags and implicit pulls are prohibited"}
+
     async def inspect(self, identity: str):
         identity = text(identity, ID_PATTERN, 64)
         return await self._request("GET", f"/containers/{identity}/json?size=true")
@@ -619,6 +630,17 @@ class Containers:
             self.sample_at = self.clock()
             self.sample_cache = copy.deepcopy(result)
             return result
+
+    def approved_images(self):
+        approved = self.store.read("images.json", {}).get("arm64", [])
+        if type(approved) is not list:
+            raise Rejected("approved image policy unavailable")
+        images = []
+        for reference in approved[:64]:
+            if isinstance(reference, str) and re.fullmatch(IMAGE_PATTERN, reference):
+                images.append({"reference": reference})
+        return {"ok": True, "images": images,
+                "reason": "local ARM64 digest allowlist; mutable tags and implicit pulls are prohibited"}
 
     async def inspect(self, identity: str):
         await self.ensure_inventory()

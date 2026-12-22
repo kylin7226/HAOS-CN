@@ -1,15 +1,14 @@
 [Unit]
-Description=Restore Rock 5B manager fixed runtime listener template
+Description=Initialize and restore Rock 5B manager HTTP listener
 DefaultDependencies=no
 After=mnt-data.mount local-fs.target
-Before=sockets.target haos-manager.socket shutdown.target
+Before=haos-manager-broker.service haos-manager.socket sockets.target shutdown.target
 Conflicts=shutdown.target
 RequiresMountsFor=/mnt/data
-ConditionPathExists=/mnt/data/haos-manager/web/config.json
 
 [Service]
 Type=oneshot
-ExecStart=/usr/sbin/haos-rock5b-manager restore
+ExecStart=/usr/sbin/haos-manager restore
 RemainAfterExit=yes
 UMask=0077
 

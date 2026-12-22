@@ -463,7 +463,7 @@ class WebApiFilesTests(unittest.IsolatedAsyncioTestCase):
         from haos_manager.webapi import WebAPI, COOKIE
         self.WebAPI = WebAPI
         self.COOKIE = COOKIE
-        self.api = WebAPI({"origin": "https://fixture.invalid"})
+        self.api = WebAPI({"version": 2, "listen": "all", "port": 58765})
         self.token, self.entry = self.api.sessions.create()
 
     def request(self, payload=None, csrf=True, content_type="application/json", chunks=None, length=None):

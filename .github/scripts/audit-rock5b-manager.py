@@ -218,7 +218,7 @@ MANAGER_RESIDUE = (
     "usr/lib/haos-manager",
     "usr/lib/haos-manager-python",
     "usr/share/haos-manager",
-    "usr/sbin/haos-rock5b-manager",
+    "usr/sbin/haos-manager",
     "usr/lib/tmpfiles.d/haos-manager.conf",
     "usr/bin/rkmon-export",
     "mnt/data/haos-manager",
@@ -255,7 +255,7 @@ def audit(target, users_table=None):
     # would still enable broken services at boot.
     for path in overlay.rglob("*haos-manager*"):
         raise ValueError(f"板级 overlay 不得携带管理器外挂文件: {path}")
-    if (overlay / "usr/sbin/haos-rock5b-manager").exists():
+    if (overlay / "usr/sbin/haos-manager").exists():
         raise ValueError("板级 overlay 不得携带管理器初始化命令")
     if not checked_path(target, "usr/lib/haos-manager/haos_manager").is_dir():
         return audit_disabled(target, users_table)
@@ -265,7 +265,7 @@ def audit(target, users_table=None):
         raise ValueError("管理器源模块必要清单不完整")
     for name in sorted(modules):
         matching_file(package, target, f"src/haos_manager/{name}", f"usr/lib/haos-manager/haos_manager/{name}")
-    matching_file(package, target, "sbin/haos-rock5b-manager", "usr/sbin/haos-rock5b-manager", executable=True)
+    matching_file(package, target, "sbin/haos-manager", "usr/sbin/haos-manager", executable=True)
     matching_file(package, target, "tmpfiles.d/haos-manager.conf", "usr/lib/tmpfiles.d/haos-manager.conf")
     for name in ("index.html", "app.js", "style.css"):
         matching_file(package, target, f"assets/{name}", f"usr/share/haos-manager/{name}")
@@ -312,9 +312,9 @@ def audit(target, users_table=None):
         locked = [line.split(":")[1] for line in shadow if line.startswith("haos-manager:")]
         if len(locked) != 1 or not locked[0].startswith(("*", "!")):
             raise ValueError("管理网页系统用户未锁定")
-    for name in ("mnt/data/haos-manager/private/admin.json", "mnt/data/haos-manager/web/tls.key"):
+    for name in ("mnt/data/haos-manager/private/admin.json", "mnt/data/haos-manager/web/config.json"):
         if checked_path(target, name).exists():
-            raise ValueError("镜像不得携带管理器默认凭据")
+            raise ValueError("镜像不得携带管理器初始化状态")
     data = file_bytes(target, "usr/bin/rkmon-export", executable=True)
     if 3 in aarch64_elf(data, "rkmon-export"):
         raise ValueError("指标 exporter 不得依赖动态解释器")

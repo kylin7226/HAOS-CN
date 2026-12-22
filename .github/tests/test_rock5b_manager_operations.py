@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "buildroot-external/package/haos-rock5b-manager/src"
 sys.path.insert(0, str(SOURCE))
 from haos_manager.operations import Operations
+from haos_manager.auth import atomic_json, password_record, verify_password, private_json
 from haos_manager.containers import (Containers, Engine, FIXTURE_ID, MANAGED_ID,
                                     FIXTURE_IMAGE, FIXTURE_NEW_IMAGE)
 from haos_manager.hardware import Hardware
@@ -65,6 +66,10 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         ops._services = AsyncMock(return_value=[])
         ops.containers.snapshot = AsyncMock(return_value=[])
         ops.containers.disks = Mock(return_value=[])
+        (self.base / "web").mkdir()
+        (self.base / "web/config.json").write_text(json.dumps({"version": 2, "listen": "all", "port": 60000}))
+        (self.base / "prod").mkdir()
+        atomic_json(self.base / "prod/admin.json", password_record("kylin", "existing-password-123"))
 
         async def run(argv, timeout=15):
             if argv[0] == "/sbin/ip":
@@ -72,8 +77,6 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                                     "addr_info": [{"local": "192.168.1.50", "prefixlen": 24}]}])
             if argv[0] == "/usr/bin/rauc":
                 return json.dumps({"booted": "A"})
-            if argv[0] == "/usr/bin/openssl":
-                return "sha256 Fingerprint=AA:BB\nnotAfter=Dec 31 23:59:59 2027 GMT\n"
             raise Rejected("unexpected binary")
 
         ops.runner.run = run
@@ -84,20 +87,70 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host["network"][0]["addresses"], "192.168.1.50/24")
         self.assertIn("uptime", host)
         self.assertEqual(result["settings"]["version"], "0.1.0")
-        self.assertEqual(result["settings"]["tls"]["fingerprint"], "AA:BB")
-        self.assertEqual(result["settings"]["tls"]["expires_at"], "Dec 31 23:59:59 2027 GMT")
+        self.assertEqual(result["settings"]["manager"], {"username": "kylin", "listen": "全部网卡 (0.0.0.0 / ::)",
+                                                         "port": 60000, "protocol": "HTTP", "editable": True})
 
         async def bad(argv, timeout=15):
             return "not-json"
 
         ops.runner.run = bad
+        (self.base / "web/config.json").unlink()
+        (self.base / "prod/admin.json").unlink()
         result = await ops.dispatch("snapshot", {})
         self.assertIsNone(result["host"]["slot"])
         self.assertEqual(result["host"]["network"], [])
-        self.assertIsNone(result["settings"]["tls"]["fingerprint"])
-        self.assertIsNone(result["settings"]["tls"]["expires_at"])
+        self.assertEqual(result["settings"]["manager"], {"username": None, "listen": "全部网卡 (0.0.0.0 / ::)",
+                                                         "port": 58765, "protocol": "HTTP", "editable": True})
 
-    async def test_fixed_field_editor_preview_binding_and_production_readonly(self):
+    async def test_manager_credentials_updates_account_atomically(self):
+        ops = Operations(self.base / "prod", fixture=False)
+        (self.base / "prod").mkdir()
+        admin_path = self.base / "prod/admin.json"
+        atomic_json(admin_path, password_record("admin", "current-password-123"))
+        with patch("haos_manager.operations.os", types.SimpleNamespace(geteuid=lambda: 0)):
+            denied = await ops.dispatch("manager.credentials", {"current_password": "wrong-password-xx", "username": "admin", "password": ""})
+            self.assertFalse(denied["ok"])
+            result = await ops.dispatch("manager.credentials", {"current_password": "current-password-123",
+                                                                 "username": "newadmin", "password": "new-password-456"})
+            self.assertEqual(result, {"ok": True, "relogin": True, "username": "newadmin"})
+            self.assertTrue(verify_password(private_json(admin_path), "newadmin", "new-password-456"))
+            self.assertFalse(verify_password(private_json(admin_path), "admin", "current-password-123"))
+            renamed = await ops.dispatch("manager.credentials", {"current_password": "new-password-456", "username": "admin2"})
+            self.assertTrue(renamed["ok"])
+            self.assertTrue(verify_password(private_json(admin_path), "admin2", "new-password-456"))
+        readonly = await Operations(self.base / "fixture", fixture=True).dispatch(
+            "manager.credentials", {"current_password": "x", "username": "admin"})
+        self.assertTrue(readonly["readonly"])
+
+    async def test_manager_listener_persists_port_and_schedules_restart(self):
+        ops = Operations(self.base / "prod", fixture=False)
+        (self.base / "web").mkdir()
+        config_path = self.base / "web/config.json"
+        config_path.write_text(json.dumps({"version": 2, "listen": "all", "port": 58765}))
+        runner = AsyncMock(return_value="")
+        original_sleep = asyncio.sleep
+
+        async def fast_sleep(_):
+            await original_sleep(0)
+
+        with patch("haos_manager.operations.os", types.SimpleNamespace(geteuid=lambda: 0, chown=lambda *args: None)), \
+                patch("haos_manager.operations.pwd.getpwnam", return_value=type("User", (), {"pw_gid": 123})()), \
+                patch("haos_manager.operations.restore_listener") as restore, \
+                patch("haos_manager.operations.asyncio.sleep", new=fast_sleep):
+            ops.runner.run = runner
+            result = await ops.dispatch("manager.listener", {"port": 60000})
+            self.assertEqual(result, {"ok": True, "port": 60000, "restart_scheduled": True})
+            self.assertEqual(json.loads(config_path.read_text())["port"], 60000)
+            restore.assert_called_once_with({"version": 2, "listen": "all", "port": 60000})
+            for _ in range(5):
+                await original_sleep(0)
+            runner.assert_awaited_once_with(["/usr/bin/systemctl", "restart", "haos-manager.socket", "haos-manager.service"], timeout=30)
+            invalid = await ops.dispatch("manager.listener", {"port": 8123})
+            self.assertFalse(invalid["ok"])
+        readonly = await Operations(self.base / "fixture", fixture=True).dispatch("manager.listener", {"port": 60000})
+        self.assertTrue(readonly["readonly"])
+
+    async def test_fixed_field_editor_preview_binding_and_descriptors(self):
         result = await self.call("config.preview", key="host.hostname", value="fixture-new")
         self.assertTrue(result["supported"])
         self.assertTrue((await self.call("config.apply", key="host.hostname", value="fixture-new"))["ok"])
@@ -107,8 +160,9 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.call("config.preview", key="services.manager.no_proxy", value="*"))["readonly"])
         production = Operations(self.base / "production")
         result = await production.dispatch("config.preview", {"key": "host.hostname", "value": "valid-host"})
-        self.assertTrue(result["readonly"])
-        self.assertFalse(result["supported"])
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["supported"])
+        self.assertFalse(result["readonly"])
         descriptors = self.ops.host.settings_snapshot()["fields"]
         self.assertTrue(descriptors["network.ipv4"]["readonly"])
         self.assertFalse((await self.call("config.preview", key="services.manager.LD_PRELOAD", value="evil"))["ok"])
@@ -199,16 +253,86 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
                         {"ntp_servers": ["pool.org\n[Service]"]}, {"arbitrary_env": "x"}):
             self.assertFalse((await self.call("config.preview", service="host", changes=changes))["ok"])
 
-    async def test_host_config_production_readonly_has_overlay_reason(self):
+    def host_overlay(self):
+        etc = self.base / "overlay" / "etc"
+        ntp_dir = etc / "systemd" / "timesyncd.conf.d"
+        ntp_dir.mkdir(parents=True)
+        (etc / "hostname").write_text("rock5b\n")
+        (etc / "localtime").symlink_to("/usr/share/zoneinfo/Etc/UTC")
+        return {**Host.OVERLAY, "hostname": str(etc / "hostname"),
+                "timezone": str(etc / "localtime"),
+                "ntp_servers": str(ntp_dir / "20-custom.conf")}
+
+    async def test_production_host_basic_parameters_write_readback_and_rollback(self):
+        overlay = self.host_overlay()
+        ops = Operations(self.base / "production", fixture=False)
+        ops.host = Host(overlay=overlay, runtime=False)
+        ops.runner.run = AsyncMock(return_value="")
+        with patch("haos_manager.operations.os.geteuid", return_value=0):
+            preview = await ops.dispatch("config.preview", {"key": "host.hostname", "value": "rock5b-new"})
+            self.assertTrue(preview["ok"])
+            self.assertTrue(preview["supported"])
+            self.assertFalse(preview["readonly"])
+            result = await ops.dispatch("config.apply", {"key": "host.hostname", "value": "rock5b-new"})
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["readback"], {"hostname": "rock5b-new"})
+            self.assertEqual(Path(overlay["hostname"]).read_text(), "rock5b-new\n")
+            self.assertEqual(ops.host.settings_snapshot()["fields"]["host.hostname"]["current"], "rock5b-new")
+
+            preview = await ops.dispatch("config.preview", {"key": "host.timezone", "value": "Asia/Shanghai"})
+            self.assertTrue(preview["ok"])
+            result = await ops.dispatch("config.apply", {"key": "host.timezone", "value": "Asia/Shanghai"})
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(os.readlink(overlay["timezone"]), "/usr/share/zoneinfo/Asia/Shanghai")
+
+            preview = await ops.dispatch("config.preview", {"key": "host.ntp", "value": "time.cloudflare.com ntp.aliyun.com"})
+            self.assertTrue(preview["ok"])
+            result = await ops.dispatch("config.apply", {"key": "host.ntp", "value": "time.cloudflare.com ntp.aliyun.com"})
+            self.assertTrue(result["ok"], result)
+            ops.runner.run.assert_awaited_with(["/usr/bin/systemctl", "restart", "systemd-timesyncd.service"], timeout=15)
+            before = Path(overlay["ntp_servers"]).read_text()
+            self.assertIn("NTP=time.cloudflare.com ntp.aliyun.com", before)
+
+            ops.runner.run = AsyncMock(side_effect=Rejected("restart failed"))
+            preview = await ops.dispatch("config.preview", {"key": "host.ntp", "value": "time.other.example"})
+            self.assertTrue(preview["ok"])
+            result = await ops.dispatch("config.apply", {"key": "host.ntp", "value": "time.other.example"})
+            self.assertFalse(result["ok"])
+            self.assertTrue(result["rolled_back"])
+            self.assertEqual(Path(overlay["ntp_servers"]).read_text(), before)
+
+            ops.runner.run = AsyncMock(return_value="")
+            preview = await ops.dispatch("config.preview", {"service": "host", "changes": {"hostname": "general-host"}})
+            self.assertTrue(preview["ok"])
+            result = await ops.dispatch("config.apply", {"service": "host", "changes": {"hostname": "general-host"},
+                                                         "revision": preview["revision"]})
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(Path(overlay["hostname"]).read_text(), "general-host\n")
+
+    async def test_host_apply_readback_mismatch_restores_previous_file(self):
+        overlay = self.host_overlay()
+        host = Host(overlay=overlay, runtime=False)
+        with patch.object(host, "_read_hostname_value", return_value="different"):
+            with self.assertRaises(Rejected):
+                host.apply("host", {"hostname": "new-host"}, 0)
+        self.assertEqual(Path(overlay["hostname"]).read_text(), "rock5b\n")
+        self.assertEqual(host.revision, 0)
+
+    async def test_host_config_production_boundaries_and_overlay_reason(self):
         host = Host()
-        for service, changes in (("host", {"hostname": "new-host"}),
-                                 ("ssh", {"port": 22223}), ("manager", {"port": 8098}),
+        preview = host.preview("host", {"hostname": "new-host"})
+        self.assertTrue(preview["supported"])
+        self.assertFalse(preview["readonly"])
+        for service, changes in (("ssh", {"port": 22223}), ("manager", {"port": 8098}),
                                  ("network", {"connection": "wired", "method": "auto"})):
             preview = host.preview(service, changes)
             self.assertTrue(preview["readonly"])
             result = host.apply(service, changes, None)
             self.assertTrue(result["readonly"])
             self.assertTrue(result["reason"])
+        missing = Host(overlay={**Host.OVERLAY, "hostname": str(self.base / "missing" / "hostname")}, runtime=False)
+        with self.assertRaises(Rejected):
+            missing.apply("host", {"hostname": "new-host"}, 0)
         self.assertEqual(host.OVERLAY["hostname"], "/mnt/overlay/etc/hostname")
         self.assertEqual(host.OVERLAY["ssh"], "/mnt/overlay/root/.ssh/authorized_keys")
         self.assertRegex(host.REASONS["network"], r"new|新连接")
@@ -286,7 +410,8 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_supervisor_restart_only_existing_systemd_unit(self):
         ops = Operations(self.base / "production")
-        ops.runner.run = AsyncMock(side_effect=["loaded\n", ""])
+        ops.SUPERVISOR_RESTART_WAIT = 0
+        ops.runner.run = AsyncMock(side_effect=["loaded\n", "", ""])
         ops._cli_data = AsyncMock(return_value={"version": "2026.12.0", "healthy": True})
         ops._managed_state = AsyncMock(side_effect=[{"Running": True, "StartedAt": "old"},
                                                     {"Running": True, "StartedAt": "new"}])
@@ -294,6 +419,7 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
             result = await ops.dispatch("ha.action", {"target": "supervisor", "action": "restart"})
         self.assertTrue(result["ok"])
         self.assertEqual(ops.runner.run.call_args.args[0], ["/usr/bin/systemctl", "restart", "haos-supervisor.service"])
+        ops.runner.run.assert_any_await(["/usr/bin/systemctl", "reset-failed", "haos-supervisor.service"], timeout=5)
         ops.runner.run = AsyncMock(return_value="not-found\n")
         with patch("haos_manager.operations.os.geteuid", return_value=0):
             result = await ops.dispatch("ha.action", {"target": "supervisor", "action": "restart"})
@@ -610,6 +736,7 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
 class BusinessTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.ops = Operations(Path("/fixture/no-host-writes"), fixture=True)
+        self.ops.SUPERVISOR_RESTART_WAIT = 0
         self.containers = self.ops.containers
         self.engine = self.containers.engine
         self.now = 100.0
@@ -915,7 +1042,7 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
                  {"target": "core", "action": "update", "version": "2026.12.0;id"},
                  {"target": "core", "action": "update", "version": "--help"},
                  {"target": "core", "action": "info", "options": {}},
-                 {"target": "addon", "action": "update", "slug": "core_ssh", "version": "1.2.3"},
+                 {"target": "addon", "action": "update", "slug": "core_ssh", "version": "1.2.3;id"},
                  {"target": "addon", "action": "restart", "slug": "self"},
                  {"target": "addon", "action": "update", "slug": "--help"},
                  {"target": "addon", "action": "restart"},
@@ -961,17 +1088,55 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_supervisor_existing_unit_recovery_when_ha_docker_offline_is_unknown(self):
         self.production()
-        self.ops.runner.run = AsyncMock(side_effect=["loaded\n", ""])
+        self.ops.runner.run = AsyncMock(side_effect=["loaded\n", "", ""])
         self.ops._cli_data = AsyncMock(side_effect=Rejected("HA offline"))
         result = await self.ops.dispatch("ha.action", {"target": "supervisor", "action": "restart"})
         self.assertEqual(result["status"], "unknown", result)
         self.assertNotEqual(result.get("ok"), True)
+        self.ops.runner.run.assert_any_await(["/usr/bin/systemctl", "reset-failed", "haos-supervisor.service"], timeout=5)
         self.ops.runner.run.assert_any_await(["/usr/bin/systemctl", "restart", "haos-supervisor.service"], timeout=60)
         self.assertEqual(self.engine.calls, [])
 
+    async def test_supervisor_failed_unit_exposes_restart_repair_action(self):
+        self.production()
+        self.ops._cli_data = AsyncMock(side_effect=Rejected("HA offline"))
+        async def run(argv, timeout=15):
+            if argv[0] == "/usr/bin/systemctl":
+                return "failed\n" if argv[-1] == "haos-supervisor.service" else "active\n"
+            raise AssertionError(argv)
+        self.ops.runner.run = AsyncMock(side_effect=run)
+        services = {item["id"]: item for item in await self.ops._services()}
+        self.assertEqual(services["core"]["status"], "unavailable")
+        self.assertEqual(services["supervisor"]["status"], "failed")
+        self.assertEqual(services["supervisor"]["actions"], ["restart"])
+        async def active_run(argv, timeout=15):
+            if argv[0] == "/usr/bin/systemctl":
+                return "active\n"
+            raise AssertionError(argv)
+        self.ops.runner.run = AsyncMock(side_effect=active_run)
+        services = {item["id"]: item for item in await self.ops._services()}
+        self.assertEqual(services["supervisor"]["actions"], ["info", "restart", "update"])
+
+    async def test_supervisor_restart_waits_for_readiness_after_reset_failed(self):
+        self.production()
+        self.ops.SUPERVISOR_RESTART_WAIT = 2
+        self.ops.runner.run = AsyncMock(side_effect=["loaded\n", "", ""])
+        self.ops._cli_data = AsyncMock(side_effect=[Rejected("starting"), Rejected("starting"),
+                                                    {"version": "2026.12.4", "healthy": True}])
+        self.ops._managed_state = AsyncMock(return_value={"Running": True, "Status": "running", "StartedAt": "new"})
+        with patch("haos_manager.operations.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            result = await self.ops.dispatch("ha.action", {"target": "supervisor", "action": "restart"})
+        self.assertTrue(result["ok"], result)
+        sleep.assert_awaited()
+        self.assertEqual([call.args[0] for call in self.ops.runner.run.await_args_list], [
+            ["/usr/bin/systemctl", "show", "--property=LoadState", "--value", "haos-supervisor.service"],
+            ["/usr/bin/systemctl", "reset-failed", "haos-supervisor.service"],
+            ["/usr/bin/systemctl", "restart", "haos-supervisor.service"],
+        ])
+
     async def test_supervisor_restart_unhealthy_followup_not_success(self):
         self.production()
-        self.ops.runner.run = AsyncMock(side_effect=["loaded\n", ""])
+        self.ops.runner.run = AsyncMock(side_effect=["loaded\n", "", ""])
         self.ops._cli_data = AsyncMock(return_value={"version": "2026.12.0", "healthy": False})
         self.ops._managed_state = AsyncMock(side_effect=[{"Running": True, "StartedAt": "old"},
                                                          {"Running": True, "StartedAt": "new"}])
@@ -1197,6 +1362,138 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(result.get("ok"), True)
 
 
+    async def test_url_ota_validation_and_fixture_contract(self):
+        good = "https://github.com/kylin7226/HAOS-CN/releases/download/rock5b-dev/rock5b.raucb"
+        sha = "a" * 64
+        result = await self.ops.dispatch("ota.url_install", {
+            "url": good, "sha256": sha, "version": "18.5.dev20261222", "confirm": True})
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["fixture"])
+        self.assertFalse(result["automatic_reboot"])
+        self.assertEqual(result["status"], "installed_pending_reboot")
+        bad_cases = [
+            {"url": "http://github.com/x.raucb"},
+            {"url": "https://127.0.0.1/x.raucb"},
+            {"url": "https://10.0.0.1/x.raucb"},
+            {"url": "https://[::1]/x.raucb"},
+            {"url": "https://user:pass@github.com/x.raucb"},
+            {"url": "https://github.com:444/x.raucb"},
+            {"url": "https://github.com/x.raucb#fragment"},
+            {"url": "https://localhost/x.raucb"},
+            {"url": "https://service.local/x.raucb"},
+            {"sha256": "z" * 64},
+            {"version": "18.5.0;id"},
+            {"version": "18.5.dev;id"},
+            {"confirm": False},
+        ]
+        for change in bad_cases:
+            params = {"url": good, "sha256": sha, "version": "18.5.dev20261222", "confirm": True, **change}
+            with self.subTest(change=change):
+                denied = await self.ops.dispatch("ota.url_install", params)
+                self.assertFalse(denied.get("ok"), denied)
+                self.assertTrue(denied.get("disabled"), denied)
+        self.assertIsNone(Operations._public_https_url("https://github.com./x.raucb")[2])
+
+    async def test_backups_fixture_and_production_unknown_contract(self):
+        listed = await self.ops.dispatch("backups.list", {})
+        self.assertTrue(listed["ok"], listed)
+        self.assertEqual(len(listed["backups"]), 2)
+        created = await self.ops.dispatch("backups.create", {
+            "name": "test backup", "confirm": True, "addons": ["core_ssh"], "folders": ["config"]})
+        self.assertTrue(created["ok"], created)
+        self.assertEqual(created["type"], "partial")
+        for operation in ("backups.restore", "backups.remove"):
+            result = await self.ops.dispatch(operation, {"slug": "fixture-full", "confirm": True})
+            self.assertTrue(result["ok"], result)
+            denied = await self.ops.dispatch(operation, {"slug": "fixture-full", "confirm": False})
+            self.assertTrue(denied.get("disabled"), denied)
+        denied = await self.ops.dispatch("backups.create", {
+            "name": "bad", "confirm": True, "folders": ["etc"]})
+        self.assertFalse(denied.get("ok"), denied)
+        denied = await self.ops.dispatch("backups.restore", {"slug": "../bad", "confirm": True})
+        self.assertFalse(denied.get("ok"), denied)
+
+        self.production()
+        self.ops._supports = AsyncMock(return_value=True)
+        self.ops._cli_data = AsyncMock(side_effect=[
+            {"slug": "prod-full"}, {"request_queued": True}, {"request_queued": True}])
+        created = await self.ops.dispatch("backups.create", {"name": "prod", "confirm": True})
+        self.assertTrue(created["ok"], created)
+        self.assertEqual(created["slug"], "prod-full")
+        queued = await self.ops.dispatch("backups.create", {"name": "prod2", "confirm": True})
+        self.assertEqual(queued["status"], "unknown")
+        restored = await self.ops.dispatch("backups.restore", {"slug": "prod-full", "confirm": True})
+        self.assertEqual(restored["status"], "unknown")
+
+    async def test_service_power_diagnostics_and_addon_contracts(self):
+        self.assertTrue((await self.ops.dispatch("service.action", {
+            "name": "docker", "action": "restart", "confirm": True}))["ok"])
+        denied = await self.ops.dispatch("service.action", {
+            "name": "docker", "action": "restart", "confirm": False})
+        self.assertFalse(denied.get("ok"), denied)
+        self.assertTrue((await self.ops.dispatch("host.power", {
+            "action": "reboot", "confirm": True}))["ok"])
+        denied = await self.ops.dispatch("host.power", {"action": "reboot"})
+        self.assertFalse(denied.get("ok"), denied)
+        diag = await self.ops.dispatch("diagnostics.read", {"section": "overview"})
+        self.assertTrue(diag["ok"], diag)
+        self.assertTrue(diag["fixture"])
+        denied = await self.ops.dispatch("diagnostics.read", {"section": "secrets"})
+        self.assertFalse(denied.get("ok"), denied)
+        install = await self.ops.dispatch("ha.action", {
+            "target": "addons", "action": "install", "slug": "core_ssh", "confirm": True})
+        self.assertTrue(install["ok"], install)
+        denied = await self.ops.dispatch("ha.action", {
+            "target": "addons", "action": "install", "slug": "core_ssh"})
+        self.assertFalse(denied.get("ok"), denied)
+
+        self.production()
+        self.ops.runner.run = AsyncMock(side_effect=["", "active"])
+        service = await self.ops.dispatch("service.action", {
+            "name": "docker", "action": "restart", "confirm": True})
+        self.assertTrue(service["ok"], service)
+        self.assertEqual(self.ops.runner.run.await_args_list[0].args[0],
+                         ["/usr/bin/systemctl", "restart", "docker.service"])
+        self.ops._cli_data = AsyncMock(return_value={})
+        power = await self.ops.dispatch("host.power", {"action": "shutdown", "confirm": True})
+        self.assertTrue(power["ok"], power)
+        self.ops._cli_data.assert_awaited_once_with(
+            ["/usr/bin/ha", "host", "shutdown", "--no-progress", "--raw-json"], timeout=15)
+        self.ops.__dict__.pop("_cli_data", None)
+
+        self.production()
+        self.ops._supports = AsyncMock(return_value=True)
+        self.ops._managed_state = AsyncMock(side_effect=[
+            {"Running": True, "StartedAt": "old"}, {"Running": True, "StartedAt": "new"}])
+        before = {"version": "1.2.3", "version_latest": "1.2.4", "healthy": True}
+        after = {**before, "version": "1.2.4"}
+        self.ops.runner.run = AsyncMock(side_effect=[
+            json.dumps({"result": "ok", "data": before}),
+            json.dumps({"result": "ok", "data": {}}),
+            json.dumps({"result": "ok", "data": after})])
+        updated = await self.ops.dispatch("ha.action", {
+            "target": "addons", "action": "update", "slug": "core_ssh", "version": "1.2.4"})
+        self.assertTrue(updated["ok"], updated)
+        self.assertIn("--version", self.ops.runner.run.await_args_list[1].args[0])
+        self.assertEqual(self.ops.runner.run.await_args_list[1].args[0][-2:], ["--version", "1.2.4"])
+
+        self.production()
+        self.ops.runner.run = AsyncMock(side_effect=[
+            Rejected("addon absent"), json.dumps({"result": "ok", "data": {}}),
+            json.dumps({"result": "ok", "data": {"addons": [{"slug": "core_ssh"}]}})])
+        installed = await self.ops.dispatch("ha.action", {
+            "target": "addons", "action": "install", "slug": "core_ssh", "confirm": True})
+        self.assertTrue(installed["ok"], installed)
+        self.assertEqual(installed["status"], "installed")
+
+    async def test_container_images_exposes_only_approved_digests(self):
+        self.ops.store.write("images.json", {"arm64": [
+            FIXTURE_IMAGE, "bad", "repo:tag", FIXTURE_NEW_IMAGE]})
+        result = await self.ops.dispatch("container.images", {})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([item["reference"] for item in result["images"]],
+                         [FIXTURE_IMAGE, FIXTURE_NEW_IMAGE])
+
 class PrimitiveTests(unittest.IsolatedAsyncioTestCase):
     async def test_log_redaction_quoted_json_auth_and_url_credentials(self):
         value = '\"token\": \"synthetic spaced token\", password=\'synthetic spaced password\' Authorization: Basic syntheticencoded https://demo:syntheticpass@example.invalid/'
@@ -1344,6 +1641,77 @@ class FrontendBehaviorTests(unittest.TestCase):
     def run_node(self, script):
         result = subprocess.run(["node", "-e", script, str(ROOT / "buildroot-external/package/haos-rock5b-manager/assets/app.js")], capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_repair_panel_keeps_supervisor_recovery_when_services_failed(self):
+        self.run_node(r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const S = {authenticated: true, csrf: 'csrf', demo: false, stateError: ''};
+let supervisor = {id: 'supervisor', status: 'failed', disabled: false, actions: ['restart'], reason: 'systemd unit failed'};
+let core = {id: 'core', status: 'unavailable', disabled: false, actions: [], reason: 'HA CLI unavailable'};
+const calls = [];
+const button = (label, handler, cls, disabled) => ({tag: 'button', label, handler, cls, disabled: !!disabled});
+const node = (tag, cls, value) => ({tag, cls, value, children: [], append(...items) { this.children.push(...items); return this; }});
+const panel = (title) => ({tag: 'section', title, children: [], append(...items) { this.children.push(...items); return this; }});
+const kv = (rows) => ({tag: 'kv', rows});
+const note = (value, kind) => ({tag: 'note', text: value, kind});
+const append = (target, ...items) => { target.append(...items); return target; };
+const context = {
+  S, button, node, panel, kv, note, append,
+  capabilities: (item) => Array.isArray(item?.actions) ? item.actions : [],
+  text: (value, fallback = '') => (value === null || value === undefined || value === '' ? fallback : String(value)),
+  serviceMatch: (id) => id === 'supervisor' ? supervisor : id === 'core' ? core : null,
+  serviceStatus: (service) => service ? service.status : 'unknown',
+  runAt: async (output, operation, params, title) => { calls.push({operation, params, title}); return {ok: true}; },
+  fetchState: async () => { calls.push({refresh: true}); }
+};
+vm.createContext(context);
+vm.runInContext(source.slice(source.indexOf('  function repairPanel()'), source.indexOf('  function renderOverview(')), context);
+vm.runInContext(source.slice(source.indexOf('  function haAllowed('), source.indexOf('  function renderContainers(')), context);
+(async () => {
+  const p = context.repairPanel();
+  const toolbar = p.children.find((item) => item.tag === 'div' && item.cls === 'toolbar');
+  const buttons = toolbar.children;
+  assert.deepEqual(buttons.map((item) => item.label), ['修复 / 重启 Supervisor', '启动 Core', '重启 Core', '刷新状态']);
+  assert.equal(buttons[0].disabled, false);
+  assert.equal(buttons[1].disabled, true);
+  assert.equal(buttons[2].disabled, true);
+  const warning = p.children.find((item) => item.tag === 'note' && item.kind === 'warning');
+  assert.match(warning.text, /先执行“修复 \/ 重启 Supervisor”/);
+  await buttons[0].handler();
+  assert.equal(calls[0].params.target, 'supervisor');
+  assert.equal(calls[0].params.action, 'restart');
+  assert.equal(calls[0].operation, 'ha.action');
+
+  supervisor = {id: 'supervisor', status: 'active', disabled: false, actions: ['info', 'restart', 'update'], reason: 'systemd unit'};
+  core = {id: 'core', status: 'stopped', disabled: false, actions: ['info', 'check', 'start', 'stop', 'restart', 'update', 'options'], reason: 'HA CLI'};
+  const ready = context.repairPanel();
+  const readyButtons = ready.children.find((item) => item.tag === 'div' && item.cls === 'toolbar').children;
+  assert.equal(readyButtons[1].disabled, false);
+  assert.equal(readyButtons[2].disabled, false);
+  assert.ok(!ready.children.some((item) => item.tag === 'note' && item.kind === 'warning'));
+
+  S.authenticated = false;
+  const locked = context.repairPanel();
+  assert.equal(locked.children.find((item) => item.tag === 'div' && item.cls === 'toolbar').children[0].disabled, true);
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
+    def test_config_editor_uses_descriptor_not_demo_gate(self):
+        self.run_node(r"""
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const slice = source.slice(source.indexOf('  function configEditor('), source.indexOf('  function renderSystem('));
+assert.ok(!/S\.demo/.test(slice));
+assert.ok(slice.includes('d.supported !== true || d.editable !== true || d.readonly === true'));
+assert.ok(slice.includes('r.ok === true && r.supported === true && r.readonly === false'));
+assert.ok(slice.includes('d.supported === true && d.editable === true && d.readonly === false'));
+const repair = source.slice(source.indexOf('  function repairPanel()'), source.indexOf('  function renderOverview('));
+assert.ok(!/innerHTML|eval\(|document\.write/.test(repair));
+""")
 
     def test_expire_session_clears_state_and_discards_stale_snapshot(self):
         self.run_node(r"""

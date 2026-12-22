@@ -96,7 +96,7 @@ offset 修复和版本宏修正，实机报告驱动版本 `1.3.13`。这不是�
 
 ## 独立宿主管理界面（可选外挂，dev 构建，未板端验证）
 
-管理器由非 root HTTPS 网页、root 私有 Unix 维护 broker 和只读 Go 指标采集器组成，
+管理器由非 root HTTP 网页、root 私有 Unix 维护 broker 和只读 Go 指标采集器组成，
 不部署成 HA 加载项或容器，也不依赖 HA/Docker 才能登录、读取 journal 或进入宿主终端。
 采用 Python、私有 aiohttp 3.14.5、原生中文深色网页及本地 xterm；指标来源为固定 rkmon
 v0.4.0 的用户态 exporter 适配，不更换主线内核、NPU、MPP、FFmpeg 或 librga。
@@ -118,16 +118,36 @@ CI 审计对关闭变体执行零残留检查，并拒绝板级 overlay 携带�
 加固、容器 null Health 兼容、vendor 未登记条目审计、移动端侧栏无障碍及本地 xterm 重试。
 容器页已补加载项列表、受控 start/stop/restart/update/logs（均走官方 HA CLI，options 仍禁用，
 嵌套 options 统一脱敏），运行中的受管 addon 容器显示「进入容器」按钮并预选终端目标；
+总览和容器页新增「故障修复 · Supervisor / Core」面板，Supervisor 非 active 时仍可执行
+修复/重启（先 `systemctl reset-failed` 再重启并有限等待就绪，超时保持 unknown 不伪造成功），
+Core 可单独启动/重启；宿主基础参数 hostname/timezone/NTP 可在生产模式写入 `/mnt/overlay`
+持久化文件并回读，失败恢复旧文件，NTP 变更重启 `systemd-timesyncd` 失败时回滚；
+网络/SSH/管理器自身配置仍只读并给出原因。
+不可写能力由后端描述驱动：配置页只对声明 `supported/editable/readonly` 可写的字段渲染编辑控件，
+只读项仅显示参数表与原因；侧栏文案统一为「状态监控 · 维护操作需确认并记录」。
+新增备份与恢复页（官方 HA CLI 列表、完整/部分创建、恢复、删除，显式确认且排队/超时保持 unknown）、
+宿主重启/关机、Docker/SSH/NTP 服务启停/重启、公开 HA CLI 与宿主只读诊断（host/network/resolution/
+jobs/supervisor/core/storage）、加载项安装/卸载与版本选择（按 CLI help 探测 `--version`）、
+独立容器已批准镜像选择；OTA 页新增指定 HTTPS 地址安装入口（拒绝私有/回环地址与重定向、
+2 GiB 上限、SHA256 校验后调用 RAUC，不自动重启，绕过标准 stable 索引且共享 boot/SPL/数据不在
+A/B 保护内）。真实 SSH 写入、宿主回退守护与新连接证明仍未接入，生产保持只读且不显示修改控件；
+swap/启动槽/数据盘仅只读诊断。上述新增能力仅在隔离测试验证，尚未板端验证。
 文件页提供命名 root（data/overlay/boot 可写，etc/root 只读视图）内的浏览、文本编辑、
 新建/重命名/删除（不递归）、分块上传与流式下载，逐段 `openat`/`O_NOFOLLOW` 拒绝符号链接、
 `..` 与特殊文件，保存用乐观并发校验与原子替换，boot（vfat）写入需额外确认；
-2026-12-17 本地全仓 467 项通过（3 项跳过），其中管理器 248 项。
+2026-12-22 本地全仓 482 项通过（3 项跳过），其中管理器 263 项。
+首次启动由 `haos-manager-restore.service` 自动执行 `haos-manager restore`：配置与凭据均缺失时
+创建默认账号 `admin` / `HaosP@ssw0rd`、监听全部网卡和 IP 的 HTTP 端口 58765；已有 v1 监听配置
+自动迁移为通配 HTTP 并保留端口与账号；配置与凭据只存在其一或为符号链接时拒绝覆盖。管理设置页
+可修改账号/密码（注销全部网页会话）和 HTTP 端口（约 2 秒后重启监听，失败尝试回退旧配置）；
+HTTP 凭据在本地网络明文传输，默认密码应立即修改。上述自动初始化、通配监听、设置页变更、
+修复入口和宿主基础参数写入仅在隔离测试中验证，未板端验证。
 完整 AArch64 打包、私有依赖原生导入、systemd 启动和板端故障救援均未验证；本机没有
 完整 Buildroot/AArch64 交叉环境（Go 1.27.3 已本地核验，仅用于 vendor 摘要生成），
-未运行真实 HTTPS/WSS 服务。不要把 fixture 或旧镜像硬件结果
+未运行真实 HTTP/WSS 服务。不要把 fixture 或旧镜像硬件结果
 当作新管理器验收；源码位于 `rock5b-manager` 分支并推送 fork，dev 镜像由
 `rock5b-manager-build` 触发构建，构建终态与板端验收以 CI 和实测为准；
-无默认账号、密码或 TLS 私钥。
+镜像本身不携带初始化状态文件或凭据，默认账号密码由首次启动自动生成，登录后应立即在管理设置页修改。
 
 依赖归档门禁已通过（2026-12-09 本地核验）：Python 3.12.15、aiohttp 3.14.5、
 setuptools 80.9.0、Cython 3.1.2 及其余运行时/构建/前端共 33 个归档与许可证字节
@@ -142,9 +162,9 @@ Python 3.12.15/AArch64、全部十个分发包版本、加载路径和原生扩�
 
 | 功能 | 当前代码能力与未完成边界 |
 | --- | --- |
-| 宿主/网络/逐服务环境 | 基础参数只在 fixture 内存中可改；正式写入、计时回退、新连接验证与环境消费者未实现，生产全部禁用，不是假称已验证失败 |
+| 宿主/网络/逐服务环境 | hostname/timezone/NTP 支持生产写入 `/mnt/overlay` 持久化文件并回读，失败恢复旧文件，NTP 变更重启 `systemd-timesyncd` 失败时回滚；网络、SSH、管理器自身配置仍只读并给出原因。仅隔离测试验证，未板端验证 |
 | SSH/TTY | 严格公钥校验、独立差异预览和事务接口已接入；启停、双端口迁移、公钥替换、CONFIG 冲突、确认和恢复仅在隔离内存 fixture 验证。真实 Dropbear 写入、宿主 systemd 回退守护及认证连接关联尚未接入，生产禁写；救援 TTY 保持只读 |
-| HA/Core/Supervisor/addon | 经现有公开 CLI，指定 Core 版本须帮助能力确认；stable Supervisor/仓库 addon 更新，动作回读无法证明完成则 unknown；加载项列表、info/status/logs 与 start/stop/restart/update 已接入并脱敏嵌套 options，运行中的受管 addon 容器可直接进入终端并预选；CLI 5.6.0 不提供 addon options 写命令，明确禁用 |
+| HA/Core/Supervisor/addon | 经现有公开 CLI，指定 Core 版本须帮助能力确认；stable Supervisor/仓库 addon 更新，动作回读无法证明完成则 unknown；Supervisor 非 active 时仍暴露修复/重启入口（先 `systemctl reset-failed`，再重启并有界等待就绪，超时保持 unknown），Core 可单独启动/重启；加载项列表、info/status/logs 与 start/stop/restart/update 已接入并脱敏嵌套 options，运行中的受管 addon 容器可直接进入终端并预选；CLI 5.6.0 不提供 addon options 写命令，明确禁用 |
 | 独立容器 | 新接管须完整且当前 boot/TTL 有效的受管清单；仅本地已批准 ARM64 digest 的镜像替换，不自动 pull，不支持任意配置/env/端口/卷/设备编辑；失败恢复旧容器，不回退共享数据 |
 | 监控 | rkmon 用户态补丁复用解析器，不调用会写 MPP 的原 Snapshot；CPU/内存/NPU/MPP/RGA/devfreq/温控与网络磁盘计数，缺失保留 N/A；容器资源由双样本固定引擎接口采集；Go 模块测试与离线 AArch64 交叉构建已在本地通过，未在 Buildroot 镜像构建或板端对照 |
 | CPU/风扇/GPU/MPP 参数 | CPU 固定 policy 仅隔离 fixture 支持临时写入/回读/失败恢复，生产后端已禁用（持久恢复与板端验收未完成），网页不暴露生产写入口；风扇、GPU/NPU 调节、MPP interval 与 profiling 未验证恢复安全，生产只读 |
@@ -162,22 +182,24 @@ SSH 的独立编辑器使用指纹增删、一次性预览和分阶段确认；�
 拒绝覆盖并报告人工恢复。实际来源探测、官方挂载/导入时序、Dropbear 认证事件关联与
 独立宿主守护需在依赖门禁通过后接入，板端启停、端口迁移和换钥须另经授权验收。
 
-新镜像通过门禁并获得板端操作授权后，在本地/串口 root 执行：
+首次启动自动执行，无需手工 init。需要排查时可在本地/串口 root 执行：
 
 ```sh
-haos-rock5b-manager check-deps
-haos-rock5b-manager init
-# 交互输入独立管理员与物理局域网接口/IP/端口；带外核对输出的 TLS 指纹。
-systemctl start haos-manager-broker.service haos-manager.socket
+haos-manager check-deps
+haos-manager restore
+systemctl status haos-manager-restore.service haos-manager.socket haos-manager.service
 ```
 
-监听由 systemd socket 绑定选定物理接口和具体地址，只接受该接口初始化子网中的来源。
-没有通配地址或公网/容器桥接监听；地址变动不能自动当成新连接验证。TLS 材料仅属于此
-管理器，绝不复用 RAUC 材料。凭据位于 `/mnt/data/haos-manager/private/`，网页只能读取
-`web/` 下的独立 TLS 和监听配置；不能取得 Docker socket、HA token 或凭据数据库。
-管理员密码只经本地交互和 HTTPS 登录输入，不应放到命令行、聊天或日志。
-变更密码使用宿主本地 root 工具 `haos-rock5b-manager passwd`：先校验当前密码，再交互输入并确认新密码，
-原子写回凭据文件；不经过网页 API，不导出凭据。现有网页会话在到期前仍有效，改密后应主动退出登录。
+默认监听所有网卡和 IP 的 HTTP 端口 58765（systemd socket 通配地址、IPv6 dual-stack，
+`BindIPv6Only=both`，不绑定单一接口），默认账号 `admin`、默认密码 `HaosP@ssw0rd`；浏览器访问
+`http://<板子IP>:58765` 后请在「管理设置」页修改账号、密码和端口。仅适用于可信本地网络，
+HTTP 登录凭据在局域网内明文传输。凭据位于 `/mnt/data/haos-manager/private/`，网页只能读取
+`web/` 下的监听配置；不能取得 Docker socket、HA token 或凭据数据库。
+管理员密码只经本地交互或网页登录输入，不应放到命令行、聊天或日志。
+变更密码也可使用宿主本地 root 工具 `haos-manager passwd`：先校验当前密码，再交互输入并确认新密码，
+原子写回凭据文件，不重启服务；现有网页会话在到期前仍有效，改密后应主动退出登录。
+网页「管理设置」页修改账号/密码会注销全部网页会话；修改端口会重写 systemd socket drop-in
+并重启 socket 与服务，失败时尝试恢复旧配置。
 
 网页区分总览、系统配置、SSH/TTY、硬件、容器、磁盘、日志、终端及管理设置。
 缺失/权限不足/未开启/过期指标显示 N/A 和原因，不用 0% 代替；共享趋势最多保留
@@ -193,9 +215,9 @@ Core0/1/2 分开显示，缺核 N/A；最忙核心仅比较有效已报告核心
 
 宿主快照补充只读身份证据：运行时间来自 `/proc/uptime`，网络接口来自固定 `ip -json address`
 （网关取 `/proc/net/route`、DNS 取 `/etc/resolv.conf`），启动槽位来自只读 `rauc status`，
-管理设置页显示管理器版本与独立 TLS 证书指纹/有效期（只读 `openssl x509`）。这些读取均为
-固定 argv、有界且失败降级为 N/A，不猜测槽位或证书字段；RAUC 槽位 JSON 形状与证书读取
-尚未在实机验证。操作审计以有界只读尾部（最近 50 条）随快照下发，仅含时间/操作/结果，
+管理设置页显示管理器版本、账号名、HTTP 协议、监听范围和端口（只读配置/凭据文件，失败时
+降级）。这些读取均为固定 argv 或有界文件读取且失败降级为 N/A，不猜测槽位；RAUC 槽位 JSON
+形状尚未在实机验证。操作审计以有界只读尾部（最近 50 条）随快照下发，仅含时间/操作/结果，
 不含任何凭据；总览近期事件复用同一审计来源，不生成虚构记录。
 
 ROOT 终端须重新认证和明确风险确认，授权短时一次性且不出现在 URL 中；授权先本地预留
@@ -225,8 +247,8 @@ PYTHONPATH=buildroot-external/package/haos-rock5b-manager/src \
 并确认 OTA 无合格候选时禁用安装；新增 GPU 600MHz/温度、NPU 三核 0%/12%/持续100%
 及 800MHz/温度样本，实际检查缺核 N/A、最忙核心口径、趋势暂停/恢复、断流曲线缺口、
 采集不可达仍保留宿主状态及恢复后总览温度；正常页面未见 console 错误。上述均为合成
-隔离演示，不等于真实 HTTPS/WSS 登录、浏览器 PTY、实际硬件负载或板端故障验收。
-正式服务只用 HTTPS/WSS，不得用演示替代认证。日志下载可能含秘密，需人工审阅。
+隔离演示，不等于真实 HTTP/WSS 登录、浏览器 PTY、实际硬件负载或板端故障验收。
+正式服务使用 HTTP/WSS（仅可信本地网络），不得用演示替代认证。日志下载可能含秘密，需人工审阅。
 OS 更新仅复用现有宿主更新工具，安装与重启分开，不改变签名、锁和 A/B 合同。
 
 ## 构建
@@ -238,17 +260,18 @@ OS 更新仅复用现有宿主更新工具，安装与重启分开，不改变�
 python3 -m unittest discover -s .github/tests -v
 ```
 
-2026-12-17 全仓（含管理器）共 467 项回归通过，3 项跳过；其中管理器 248 项通过，
+2026-12-22 全仓（含管理器）共 482 项回归通过，3 项跳过；其中管理器 263 项通过，
 私有依赖另有 14 项合同测试通过。管理器覆盖真实隔离 PTY、Unix broker、认证/会话、
 WebSocket 并发握手名额、终端授权本地预留与失败回滚、操作审计有界只读、快照身份字段
-与 N/A 降级、本地 root 改密校验、标准库 HTTP 演示、容器失败恢复、加载项列表/生命周期/日志
+与 N/A 降级、本地 root 改密校验、首次启动自动初始化与 v1 监听迁移、管理设置页凭据/端口修改、
+标准库 HTTP 演示、容器失败恢复、加载项列表/生命周期/日志
 与嵌套 options 脱敏、运行中 addon 容器「进入容器」前端预选及完整合成 rootfs 正反审计；
 文件管理另有 32 项专项，覆盖路径/符号链接/特殊文件/保护目录拒绝、只读与 vfat 确认门禁、
 文本读取/保存冲突/原子替换与 setuid 清除、分块上传校验和/偏移/过期/重启清理、下载身份校验、
 mkdir/rename/delete 规则、broker 同步分支与审计、webapi 限额/流式下载/每会话单上传、
 演示路由及前端传输合同；
 前端另有会话代际防陈旧响应、移动端侧栏无障碍、本地 xterm 加载重试及 vendor 未登记条目审计。
-HTTP 演示不等于真实 HTTPS/WSS，合成 AArch64 ELF 不等于交叉构建或原生导入；
+HTTP 演示不等于真实 HTTP/WSS（正式 HTTP 服务未板端验证），合成 AArch64 ELF 不等于交叉构建或原生导入；
 56 项 SSH 专项覆盖严格公钥解析、内存两阶段事务、超时恢复及损坏记录拒绝。
 Go 采集器模块测试已本地离线通过，板端对照尚未执行；网络及真实 SSH 宿主计时守护与硬件恢复尚未完成或未板端验证。
 SSH 新编辑器的隔离初始页面与端口输入已在浏览器检查，未见 console 错误；原生可见
@@ -454,7 +477,7 @@ Core/Supervisor 仍健康；该阶段未执行真实 HA 按钮或安装。
 `JQ_CONF_OPTS=--with-oniguruma`；host-jq 不参与宿主运行，仍可不带正则库。
 CI 同时检查最终配置以及目标 jq/libjq 的 libonig ELF 依赖、匹配 SONAME 的非空库与链接。
 回归运行真实门禁，包含缺 jq、缺依赖、断库链接、非 ELF 库及直接/间接依赖正对照。
-加入 AV1/FFmpeg 解码回归后，管理器分支全仓含管理器测试共 467 项通过（3 项跳过）；
+加入 AV1/FFmpeg 解码回归后，管理器分支全仓含管理器测试共 472 项通过（3 项跳过）；
 计数随并行改动增长，以实际运行结果为准。真实配置通过实际工作流门禁，
 删去 Oniguruma 的负对照被拒绝。
 r3 已完成断电冷启动复核：jq 正则恢复、`/version` 返回 200、`haos-rock5b-update` ready、
@@ -882,7 +905,7 @@ r3 工作区新增固定 MPP 的 `0002-av1d-fix-reference-lifetime-after-reset.p
 MPP 36 项与 FFmpeg 解码 3 项专项通过，真实完整函数及固定 public wrappers 经 ASan/UBSan
 执行，原源码负对照会失败。完整固定源码的两组 0001/0002 系列以 git/patch 零 fuzz/offset
 应用，生产媒体审计正对照通过，撤去任一 0002 均被拒绝；本次正式发行树 219 项通过，
-无失败或跳过，不混用并行管理器分支的回归计数（管理器分支全仓 467 项另见上文）。
+无失败或跳过，不混用并行管理器分支的回归计数（管理器分支全仓 472 项另见上文）。
 OBU 解析、当前帧分配、语法打包及 MPP/格式边界含替身，不能当作硬件解码验证；
 r3 已构建装板，但 r2 的循环断言仍待以下实机复验闭环。
 

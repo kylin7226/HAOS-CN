@@ -14,5 +14,6 @@ config BR2_PACKAGE_HAOS_ROCK5B_MANAGER
 	select BR2_PACKAGE_LIBOPENSSL_BIN
 	select BR2_PACKAGE_HAOS_ROCK5B_METRICS
 	help
-	  Independent HTTPS maintenance console and privileged Unix broker.
-	  Requires local root initialization; no default account or credentials.
+	  Independent HTTP maintenance console and privileged Unix broker.
+	  Initializes on first boot on all interfaces (port 58765) with the
+	  default admin account; change credentials in the settings page.

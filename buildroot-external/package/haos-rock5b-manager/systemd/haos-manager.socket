@@ -1,10 +1,11 @@
 [Unit]
-Description=Rock 5B initialized LAN-only HTTPS listener
+Description=Rock 5B manager HTTP listener
 After=haos-manager-restore.service
+Wants=haos-manager-restore.service
 ConditionPathExists=/mnt/data/haos-manager/web/config.json
 
 [Socket]
-ListenStream=127.0.0.1:8443
+ListenStream=127.0.0.1:58765
 Service=haos-manager.service
 
 [Install]

@@ -18,8 +18,8 @@ define HAOS_ROCK5B_MANAGER_INSTALL_TARGET_CMDS
 	cp -a $(@D)/src/haos_manager $(TARGET_DIR)/usr/lib/haos-manager/
 	cp -a $(@D)/assets/. $(TARGET_DIR)/usr/share/haos-manager/
 	find $(TARGET_DIR)/usr/lib/haos-manager -name __pycache__ -type d -exec rm -r {} +
-	$(INSTALL) -D -m 0755 $(@D)/sbin/haos-rock5b-manager \
-		$(TARGET_DIR)/usr/sbin/haos-rock5b-manager
+	$(INSTALL) -D -m 0755 $(@D)/sbin/haos-manager \
+		$(TARGET_DIR)/usr/sbin/haos-manager
 	$(INSTALL) -D -m 0644 $(@D)/tmpfiles.d/haos-manager.conf \
 		$(TARGET_DIR)/usr/lib/tmpfiles.d/haos-manager.conf
 	mkdir -p $(TARGET_DIR)/usr/lib/systemd/system/multi-user.target.wants \

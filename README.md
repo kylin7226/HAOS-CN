@@ -117,9 +117,22 @@ instructions, flashing steps and current verification status are documented in t
 > separate runner with build-specific rolling-release assets/checksums and has run in CI.
 > The fork is not connected to Supervisor's OS update index. The optional host manager
 > add-on is packaged only when `BR2_PACKAGE_HAOS_ROCK5B_MANAGER=y`; its dev image is built
-> by `rock5b-manager-build` and has not been verified on hardware. Its container page provides
-> add-on listing, controlled start/stop/restart/update/logs via the official HA CLI, and an
-> "enter container" shortcut to the terminal for running managed add-on containers. Its files
+> by `rock5b-manager-build` and has not been verified on hardware. On first boot the manager
+> initializes automatically: it listens on all interfaces/IPs over HTTP port 58765 with default
+> account `admin` and default password `HaosP@ssw0rd`; the settings page can change account,
+> password and port, and an existing v1 listener config migrates to wildcard HTTP while keeping
+> its port and account. HTTP credentials are for trusted local networks only and the default
+> password should be changed immediately; auto-init and settings changes are verified only in
+> isolated tests, not on hardware. Its container page provides
+> add-on listing, controlled start/stop/restart/update/logs via the official HA CLI, add-on
+> install/uninstall and version selection, and an "enter container" shortcut to the terminal for
+> running managed add-on containers. It also provides backup/restore, host reboot/shutdown,
+> Docker/SSH/NTP service control, read-only public CLI diagnostics, approved-image selection for
+> independent containers, and HTTPS-URL OTA installation (public HTTPS only, no redirects, 2 GiB
+> limit, SHA256 verified, RAUC install without automatic reboot; it bypasses the standard stable
+> OTA index and shared boot/SPL/data are not A/B protected). Real Dropbear/authorized_keys SSH
+> writes remain disabled and read-only; network writes and swap/boot-slot/data-disk views remain
+> read-only diagnostics. All new manager features are verified only in isolated tests. Its files
 > page provides browsing, text editing, create/rename/delete (no recursion), chunked upload and
 > streaming download inside named roots (data/overlay/boot writable, etc/root read-only views),
 > with symlink/`..`/special-file rejection, optimistic-concurrency atomic saves and extra
