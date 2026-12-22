@@ -178,6 +178,8 @@ def serve(port=8765, vendor=None):
                     file_route = self.path.startswith("/api/files/")
                     limit = 524288 if file_route else 65536
                     if not 0 < length <= limit:
+                        if length > limit:
+                            self.rfile.read(min(length, limit + 1))
                         raise ValueError("输入超限")
                     data = json.loads(self.rfile.read(length))
                     if not isinstance(data, dict):
