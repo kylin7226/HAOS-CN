@@ -16,10 +16,12 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import signal
 import socket
 import subprocess
 import tempfile
+import time
 from urllib.parse import urlsplit
 
 from .auth import atomic_json, password_record, private_json, verify_password
@@ -1083,12 +1085,15 @@ class Operations:
             return {"unavailable": True, "reason": "public ha os info unavailable"}
         def safe(value, limit=128):
             return value if isinstance(value, str) and len(value) <= limit else None
-        slots = []
-        for item in (data.get("boot_slots") if isinstance(data.get("boot_slots"), list) else [])[:8]:
+        slots = data.get("boot_slots")
+        if isinstance(slots, dict):
+            slots = [{"bootname": name, **value} for name, value in slots.items() if isinstance(value, dict)]
+        rows = []
+        for item in (slots if isinstance(slots, list) else [])[:8]:
             if isinstance(item, dict):
-                slots.append({key: safe(item.get(key), 64) for key in ("bootname", "state", "status", "version")})
+                rows.append({key: safe(item.get(key), 64) for key in ("bootname", "state", "status", "version")})
         return {"version": safe(data.get("version")), "version_pending": safe(data.get("version_pending")),
-                "channel": safe(data.get("channel"), 32), "boot_slots": slots}
+                "channel": safe(data.get("channel"), 32), "boot_slots": rows}
 
     async def _slots_status(self):
         status = await self._rauc_status()
@@ -1290,6 +1295,14 @@ class Operations:
                 argv += ["--ipv4-nameserver", server]
         return argv
 
+    @staticmethod
+    def _ipv4_address(value, limit=64):
+        if isinstance(value, str) and len(value) <= limit:
+            return value
+        if isinstance(value, list) and value and isinstance(value[0], str) and len(value[0]) <= limit:
+            return value[0]
+        return None
+
     def _rollback_params(self, interface, ipv4):
         if not isinstance(ipv4, dict):
             return None
@@ -1298,7 +1311,7 @@ class Operations:
             return None
         params = {"interface": interface, "method": method}
         if method == "static":
-            address = self._safe_str(ipv4.get("address"), 64)
+            address = self._ipv4_address(ipv4.get("address"))
             try:
                 ipaddress.IPv4Interface(address)
             except (ValueError, TypeError):
@@ -1344,14 +1357,14 @@ class Operations:
         for item in (official.get("interfaces", []) if isinstance(official, dict) else [])[:32]:
             if not isinstance(item, dict):
                 continue
-            name = self._safe_str(item.get("name"), 15)
+            name = self._safe_str(item.get("interface") or item.get("name"), 15)
             if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", name):
                 continue
             ipv4 = item.get("ipv4") if isinstance(item.get("ipv4"), dict) else {}
             rows.append({"name": name, "type": self._safe_str(item.get("type"), 32),
                          "connected": item.get("connected"), "primary": item.get("primary"),
                          "method": self._safe_str(ipv4.get("method"), 16),
-                         "address": self._safe_str(ipv4.get("address"), 64),
+                         "address": self._ipv4_address(ipv4.get("address")),
                          "gateway": self._safe_str(ipv4.get("gateway"), 64),
                          "nameservers": [self._safe_str(v, 64) for v in (ipv4.get("nameservers") or [])[:4]
                                          if isinstance(v, str) and len(v) <= 64]})

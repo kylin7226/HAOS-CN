@@ -394,8 +394,13 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
         hardware = Hardware()
         result = hardware.apply("mpp", {"enabled": True, "authorized": True, "ttl": 10})
         self.assertTrue(result["readonly"])
-        for service in ("gpu", "fan"):
-            self.assertTrue(hardware.apply(service, {"level": 1})["readonly"])
+        self.assertTrue(hardware.apply("gpu", {"level": 1})["readonly"])
+        fixture_hw = Hardware(fixture=True)
+        with self.assertRaises(Rejected):
+            fixture_hw.apply("fan", {"level": 1})
+        fan_preview = fixture_hw.preview("fan", {"level": 1})
+        self.assertTrue(fan_preview["ok"])
+        self.assertEqual(fixture_hw.apply("fan", {"level": 1}, fan_preview["revision"])["state"], 1)
 
     async def test_ha_action_fixed_allowlist_and_no_managed_docker(self):
         result = await self.call("ha.action", target="core", action="restart")

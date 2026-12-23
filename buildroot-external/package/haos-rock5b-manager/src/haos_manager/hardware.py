@@ -98,7 +98,10 @@ class Hardware:
                 kind = self._read(path / "type")
                 state = int(self._read(path / "cur_state"))
                 max_state = int(self._read(path / "max_state"))
-                min_state = max(0, int(self._read(path / "min_state")))
+                try:
+                    min_state = max(0, int(self._read(path / "min_state")))
+                except FileNotFoundError:
+                    min_state = 0
             except (OSError, ValueError):
                 continue
             fan = bool(self.FAN_TYPE.fullmatch(kind)) and max_state > min_state and max_state <= 16
@@ -188,10 +191,10 @@ class Hardware:
                 self._fan_fixture = level
                 return {"ok": True, "fixture": True, "device": "fan", "state": level,
                         "previous_state": item["state"], "persistent": False, "reason": self.FAN_REASON}
-            path = self.THERMAL_ROOT / item["id"]
+            path = self.THERMAL_ROOT / item["id"] / "cur_state"
             with path.open("w") as handle:
                 handle.write(f"{level}\n")
-            readback = int(self._read(path / "cur_state"))
+            readback = int(self._read(path))
             if readback != level:
                 raise Rejected("fan state readback mismatch")
             return {"ok": True, "fixture": False, "device": item["id"], "state": readback,
