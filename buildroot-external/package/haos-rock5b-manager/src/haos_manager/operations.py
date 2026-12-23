@@ -2218,7 +2218,8 @@ class Operations:
             await self._cli_data(self.HA_ACTIONS[("supervisor", "repair")], timeout=60)
         except (Rejected, TimeoutError, OSError):
             return {"ok": False, "steps": ["restart", "repair"], "reason": "Supervisor repair 执行失败"}
-        deadline = asyncio.get_running_loop().time() + 30
+        # 板端实测：Supervisor 重启 + repair 后插件容器重建就绪可超过 30 秒。
+        deadline = asyncio.get_running_loop().time() + 120
         while True:
             try:
                 items = await self.containers._items()
