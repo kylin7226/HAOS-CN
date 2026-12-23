@@ -2437,6 +2437,17 @@ class CompanionProductionTests(unittest.IsolatedAsyncioTestCase):
         failed = await self.call("supervisor.recover", confirm=True)
         self.assertFalse(failed["ok"])
 
+    async def test_supervisor_recover_tolerates_absent_optional_plugin(self):
+        self.ops._ha = AsyncMock(return_value={"ok": True})
+        self.ops._cli_data = AsyncMock(return_value={})
+        names = ["/hassio_supervisor", "/hassio_cli", "/hassio_dns", "/hassio_audio", "/hassio_observer"]
+        self.ops.containers._items = AsyncMock(return_value=[
+            {"Name": name, "State": {"Running": True}} for name in names])
+        result = await self.call("supervisor.recover", confirm=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(result["containers"]), 5)
+        self.assertNotIn("hassio_multicast", [row["name"] for row in result["containers"]])
+
     async def test_netcheck_without_targets_returns_explicit_empty(self):
         self.ops.runner.run = AsyncMock(side_effect=Rejected("offline"))
         self.ops._read_root_file = Mock(side_effect=Rejected("absent"))

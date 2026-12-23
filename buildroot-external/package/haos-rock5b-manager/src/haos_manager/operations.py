@@ -2223,13 +2223,15 @@ class Operations:
         while True:
             try:
                 items = await self.containers._items()
+                # 实机可能不运行可选插件容器（如 multicast），只回读实际存在的系统容器。
+                wanted = {"/hassio_supervisor"} | (expected & {item["Name"] for item in items})
                 states = {item["Name"]: item["State"].get("Running") is True
-                          for item in items if item.get("Name") in expected}
-                if len(states) == len(expected) and all(states.values()):
+                          for item in items if item["Name"] in wanted}
+                if len(states) == len(wanted) and all(states.values()):
                     self.containers.sample_cache = None
                     return {"ok": True, "steps": ["restart", "repair"],
                             "containers": [{"name": name.lstrip("/"), "running": True} for name in sorted(states)],
-                            "reason": "Supervisor 与全部系统容器运行状态已回读"}
+                            "reason": "Supervisor 与实际存在的系统容器运行状态已回读"}
             except (Rejected, TimeoutError, OSError, KeyError, TypeError):
                 pass
             if asyncio.get_running_loop().time() >= deadline:
