@@ -14,7 +14,7 @@ from .protocol import MAX_MESSAGE, peer_uid, read_message, send_message
 from .terminal import Terminal
 from .tasks import Tasks
 
-OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.images", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "hardware.apply", "network.confirm", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ota.status", "ota.check", "ota.install", "ota.url_install", "backups.list", "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "diagnostics.read", "settings.preview", "settings.apply", "manager.credentials", "manager.listener"))
+OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.images", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "hardware.apply", "network.status", "network.preview", "network.apply", "network.confirm", "official.versions", "repair.status", "repair.check", "repair.apply", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ssh.confirm_disable", "ota.status", "ota.check", "ota.install", "ota.url_install", "backups.list", "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "slots.status", "slots.switch", "diagnostics.read", "settings.preview", "settings.apply", "manager.credentials", "manager.listener"))
 
 
 class Broker:
@@ -153,10 +153,13 @@ class Broker:
                 result = self.metrics.snapshot()
             elif operation == "tasks.read":
                 result = self.tasks.get(params.get("id")) if "id" in params else {"tasks": self.tasks.list()}
-            elif operation in {"ssh.snapshot", "ssh.preview", "ssh.apply", "ssh.rollback"}:
+            elif operation in {"ssh.snapshot", "ssh.preview", "ssh.apply", "ssh.rollback", "ssh.confirm_disable"}:
                 result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
-                if operation in {"ssh.apply", "ssh.rollback"}:
+                if operation in {"ssh.apply", "ssh.rollback", "ssh.confirm_disable"}:
                     self.audit(operation, result.get("ok") is True)
+            elif operation == "slots.switch":
+                result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
+                self.audit(operation, result.get("ok") is True)
             elif operation in FILE_OPERATIONS:
                 # Synchronous: the task queue only keeps a generic failure reason,
                 # which would hide file conflict/readonly details from the editor.
@@ -165,7 +168,7 @@ class Broker:
                         operation == "files.upload" and params.get("phase") != "finish"):
                     self.audit(operation, result.get("ok") is True)
             elif operation in OPERATIONS:
-                if operation in {"snapshot", "logs.read", "container.inspect", "container.images", "config.preview", "container.preview", "disk.preview", "ota.status", "ssh.preview", "settings.preview", "backups.list", "diagnostics.read"}:
+                if operation in {"snapshot", "logs.read", "container.inspect", "container.images", "config.preview", "container.preview", "disk.preview", "ota.status", "ssh.preview", "settings.preview", "backups.list", "diagnostics.read", "slots.status", "network.status", "network.preview", "network.confirm"}:
                     result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
                     if operation == "snapshot":
                         result = {**result, "tasks": self.tasks.list()}
@@ -188,6 +191,14 @@ class Broker:
             writer.close()
             await writer.wait_closed()
 
+    async def _ssh_guard(self):
+        while True:
+            try:
+                await asyncio.to_thread(self.operations.ssh.expire)
+            except (ValueError, OSError, KeyError, TypeError):
+                pass
+            await asyncio.sleep(5)
+
     async def start(self, path):
         if not self.fixture and os.geteuid() != 0:
             raise ValueError("维护 broker 必须由宿主 root 启动")
@@ -207,8 +218,12 @@ class Broker:
         os.chmod(path, 0o660)
         os.chown(path, os.geteuid(), pwd.getpwuid(self.client_uid).pw_gid)
         await self.metrics.start()
+        await asyncio.to_thread(self.operations.ssh.expire)
+        guard = asyncio.create_task(self._ssh_guard())
         try:
             async with self.server:
                 await self.server.serve_forever()
         finally:
+            guard.cancel()
+            await asyncio.gather(guard, return_exceptions=True)
             await self.metrics.close()

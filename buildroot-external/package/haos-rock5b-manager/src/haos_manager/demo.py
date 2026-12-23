@@ -159,7 +159,7 @@ def serve(port=8765, vendor=None):
                     else:
                         self.respond(200, {"result": self.dispatch("files.roots", {})})
                 else:
-                    allowed = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css", "/vendor/xterm.js": "vendor/xterm.js", "/vendor/xterm.css": "vendor/xterm.css", "/vendor/addon-fit.js": "vendor/addon-fit.js"}
+                    allowed = {"/": "index.html", "/app.js": "app.js", "/keygen.js": "keygen.js", "/style.css": "style.css", "/vendor/xterm.js": "vendor/xterm.js", "/vendor/xterm.css": "vendor/xterm.css", "/vendor/addon-fit.js": "vendor/addon-fit.js"}
                     file = assets / allowed[path] if path in allowed else None
                     if vendor is not None and path in ("/vendor/xterm.js", "/vendor/xterm.css", "/vendor/addon-fit.js"):
                         file = Path(vendor) / path.rsplit("/", 1)[1]

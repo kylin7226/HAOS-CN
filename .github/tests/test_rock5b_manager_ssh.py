@@ -342,7 +342,8 @@ class SSHOperationTests(unittest.IsolatedAsyncioTestCase):
                                           ("ssh.rollback", {"transaction_id": "a" * 32, "confirm": True}),
                                           ("demo.sshproof", {"transaction_id": "a" * 32, "code": "b" * 32})):
                     result = await production.dispatch(operation, params)
-                    self.assertTrue(result["readonly"], result)
+                    self.assertFalse(result["ok"], result)
+                    self.assertNotIn("confirmation_code", result)
             self.assertEqual(list(path.iterdir()), [])
 
     async def test_client_cannot_submit_proof_or_control_fixture_and_paths(self):

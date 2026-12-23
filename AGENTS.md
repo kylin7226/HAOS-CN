@@ -4,13 +4,17 @@
 必须遵守的规则、改完如何验证，以及已经踩过的坑。技术细节不在这里展开，见
 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
-- 本文件最后核对：2026-12-22，实机为 r3（18.5.0.3），已完成断电冷启动复核；
+- 本文件最后核对：2026-12-23，实机为 r3（18.5.0.3），已完成断电冷启动复核；
   `rock5b-port` 的 r4（18.5.0.4，仅 ELD 提示限速）源码尚未构建或装板，
   构建、签名和发布结果以对应 CI 为准。管理器外挂在 `rock5b-manager` 分支；
   管理器改为首次启动自动初始化（HTTP、全部网卡/IP、端口 58765，默认账号 admin），
   管理设置页可改账号/密码/端口；提供 Supervisor 修复/重启与 Core 启动/重启入口，
-  并支持 hostname/timezone/NTP 生产 overlay 写入、回读与失败回滚；均仅在隔离测试验证，
-  dev 镜像由 `rock5b-manager-build` 构建，尚未板端验证。
+  并支持 hostname/timezone/NTP 生产 overlay 写入、回读与失败回滚；新增官方修复建议、
+  本地硬盘空间与风扇监控/手动档位、网络 IPv4 官方修改（120 秒宿主计时回退）、
+  官方 `version_latest` 版本选用及 CONFIG 导入冲突提示，字节单位统一换算为 KiB/MiB/GiB；
+  本轮新增能力均仅隔离测试，未构建镜像或装板验证。dev 镜像
+  `18.5.dev511013887570001` 已于 2026-12-23 在 B 槽初步验证自动初始化、HTTP 默认账号登录、
+  基础状态/指标、诊断、备份列表、文件浏览、NTP 重启与 Supervisor 重启，其余写操作仍未板端验证。
 - 本文件与代码不一致时，以代码和 CI 为准，并顺手修正本文件。
 
 ## 先读什么
@@ -378,26 +382,46 @@ python3 -m unittest discover -s .github/tests -v
   寄存器会返回 `Bad address`，镜像里也没有 `devmem`。需要引脚电平这类信息时，请用户用
   万用表或示波器测量。
 
-## 当前状态（2026-12-22）
+## 当前状态（2026-12-23）
 
+- 2026-12-23 管理器接入生产 SSH 写入与浏览器端密钥生成：`ssh_live.py` 经 root broker 对
+  `/root/.ssh/authorized_keys` 原子写入（0600、root:root）并启停官方 Dropbear（端口固定官方
+  22222），CONFIG 来源存在或不可确认时禁写；事务到期 / 重启由 broker `_ssh_guard` 自动回退，
+  trial/final 须从真实新 SSH 连接运行 `haos-manager ssh-confirm --transaction <id> --code <code>`
+  （用 Dropbear journal 的公钥认证记录核对新连接与指纹），停用须重新输入管理员密码并撤销全部
+  网页会话。网页新增 WebCrypto Ed25519 密钥对生成（私钥仅下载一次、不发送到管理器）与 `.pub`
+  上传；全仓 493 项测试通过（3 项跳过），隔离演示浏览器检查覆盖生成、预览、应用与模拟确认。
+  生产代码尚未构建成镜像或装板，实机写入、重启持久化与新连接确认未验证。
+- 2026-12-23 管理器补齐 A/B 启动槽位面板与一键切换并重启：`slots.status` 归一 RAUC `booted`
+  （兼容 `kernel.1 (B)`）并读取 `fw_printenv` 的 `BOOT_ORDER` / `BOOT_A_LEFT` / `BOOT_B_LEFT` 与
+  `haos-rock5b-update ready` 门禁；`slots.switch` 在 RAUC 空闲、当前槽已 mark-good、目标槽剩余次数
+  > 0 时写入并回读 `BOOT_ORDER`，随后经公开 HA CLI 请求重启（不修改尝试次数）。总览「启动槽位」
+  同步修正为 A/B。全仓 500 项测试通过（3 项跳过），隔离演示浏览器检查覆盖面板渲染与刷新；
+  生产代码尚未构建成镜像或装板，实机槽位读取与切换重启未验证。
+- 2026-12-23 管理器 dev 镜像 `18.5.dev511013887570001`（提交 `f6a6e45`，CI 运行 `51101388757`）
+  已下载校验并手动 RAUC 安装到 B 槽；重置 B 尝试计数后从 B 启动并 mark-good。板端确认首次自动初始化、
+  HTTP 默认账号登录、`/api/state` 与 `/api/metrics`、诊断 overview/storage/jobs/core、备份列表、
+  文件根与 `/mnt/data` 浏览、宿主配置预览，以及经管理器重启 NTP 和 Supervisor（重启后 healthy）。
+  SSH 写入、备份增删恢复、宿主配置实际写入、服务 stop/start、宿主重启/关机、加载项/容器变更、
+  URL OTA、终端与文件写入仍未在板端验证。
 - 2026-12-22 管理器补齐故障修复与宿主基础参数写入：Supervisor 非 active 时总览/容器页仍提供
   修复/重启入口（先 `systemctl reset-failed`，再重启并有界等待就绪，超时保持 unknown），
   Core 可单独启动/重启；hostname/timezone/NTP 可在生产模式写入 `/mnt/overlay` 持久化文件并
   回读，失败恢复旧文件，NTP 变更重启 `systemd-timesyncd` 失败时回滚；网络/SSH/管理器自身
-  配置仍只读并给出原因。全仓 482 项测试通过（3 项跳过），管理器 263 项；修复入口和宿主
-  基础参数写入仅通过隔离测试，尚未板端验证。
+  配置仍只读并给出原因。全仓 482 项测试通过（3 项跳过），管理器 263 项；NTP 重启已在板端验证，
+  宿主参数实际写入与其余修复入口仍仅通过隔离测试。
 - 2026-12-22 管理器补齐 P0-P2 能力：后端能力描述驱动只读页面，不可写项不渲染修改控件；
   新增备份与恢复、宿主重启/关机、Docker/SSH/NTP 服务控制、公开 HA CLI 诊断
   （host/network/resolution/jobs/supervisor/core/storage 只读）、加载项安装/卸载与版本选择、
   独立容器已批准镜像选择、指定 HTTPS 地址 OTA（拒绝私有/回环地址与重定向，2 GiB 上限，
   SHA256 校验后调用 RAUC，不自动重启；绕过标准 stable 索引，共享 boot/SPL/数据不在 A/B
   保护内）。真实 SSH Dropbear 写入、宿主回退守护与新连接证明仍未接入，生产保持只读且页面
-  不显示修改控件；网络写入、swap/启动槽/数据盘仍只读。以上均仅隔离测试验证，尚未板端验证。
+  不显示修改控件；网络写入、swap/启动槽/数据盘仍只读。以上除已列板端项外均仅隔离测试验证。
 - 2026-12-22 管理器改为首次启动自动初始化：`haos-manager restore` 在配置/凭据缺失时创建默认
   账号 `admin` / `HaosP@ssw0rd`、监听全部网卡和 IP 的 HTTP 端口 58765，已有 v1 监听配置自动
   迁移为通配 HTTP 并保留端口与账号；管理设置页可修改账号/密码（注销全部会话）和 HTTP 端口
-  （约 2 秒后重启监听，失败尝试回退）。自动初始化、通配监听和设置页变更仅通过隔离测试，
-  尚未板端验证。
+  （约 2 秒后重启监听，失败尝试回退）。自动初始化与通配监听已在 dev 镜像板端验证，
+  设置页账号/密码/端口变更仍仅通过隔离测试。
 - 2026-12-17 管理器容器页补齐加载项列表、受控 start/stop/restart/update/logs 入口（均经官方
   HA CLI，options 明确禁用，嵌套 options 脱敏），并为运行中的受管 addon 容器增加「进入容器」
   按钮，点击后跳转终端页并预选对应容器。全仓 435 项测试通过（3 项跳过），管理器 216 项；
@@ -412,7 +436,8 @@ python3 -m unittest discover -s .github/tests -v
   以 CI 为准，管理器及新快照读取仍未实机验证。
 - 实机当前为 r3（`18.5.0.3`），已完成断电冷启动复核：jq 正则恢复、`/version` 返回 200、
   `haos-rock5b-update` ready、槽位 mark-good 均通过；r4（`18.5.0.4`，仅 ELD 提示限速）
-  源码尚未构建装板，实机 OTA 升级/回滚仍未验。
+  源码尚未构建装板，实机 OTA 升级/回滚仍未验（管理器 dev 镜像已于 2026-12-23 手动 RAUC
+  安装到 B 槽并启动，见上方 2026-12-23 条目）。
 - r2 实测（`18.5.0.2`），串口 1500000/8N1，从 eMMC A 槽启动且 mark-good；Core
   `2026.12.1`、Supervisor `2026.12.0`，healthy/supported 为 true。宿主媒体 28 条硬件
   链路、72 项检查通过，先前内存池告警、MJPEG 失败和 RGA2 映射 EIO 在短流中未复现。

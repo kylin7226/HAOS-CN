@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 REQUIRED_MODULES = {
     "__init__.py", "__main__.py", "auth.py", "broker.py", "cli.py",
     "containers.py", "demo.py", "files.py", "hardware.py", "host.py", "metrics.py",
-    "operations.py", "protocol.py", "ssh.py", "ssh_keys.py", "tasks.py", "terminal.py", "webapi.py",
+    "operations.py", "protocol.py", "ssh.py", "ssh_keys.py", "ssh_live.py", "tasks.py", "terminal.py", "webapi.py",
 }
 REQUIRED_UNITS = {
     "haos-manager.service", "haos-manager.socket", "haos-manager-broker.service",
@@ -267,9 +267,10 @@ def audit(target, users_table=None):
         matching_file(package, target, f"src/haos_manager/{name}", f"usr/lib/haos-manager/haos_manager/{name}")
     matching_file(package, target, "sbin/haos-manager", "usr/sbin/haos-manager", executable=True)
     matching_file(package, target, "tmpfiles.d/haos-manager.conf", "usr/lib/tmpfiles.d/haos-manager.conf")
-    for name in ("index.html", "app.js", "style.css"):
+    for name in ("index.html", "app.js", "keygen.js", "style.css"):
         matching_file(package, target, f"assets/{name}", f"usr/share/haos-manager/{name}")
     scripts = file_bytes(package, "assets/app.js").decode()
+    keygen = file_bytes(package, "assets/keygen.js").decode()
     html = file_bytes(package, "assets/index.html").decode()
     styles = file_bytes(package, "assets/style.css").decode()
     if (re.search(r"(?:src|href)\s*=\s*[\"']\s*(?:https?:)?//", html, re.I)
@@ -277,13 +278,14 @@ def audit(target, users_table=None):
             or re.search(r"<\s*script(?![^>]*\bsrc\s*=)[^>]*>", html, re.I)
             or re.search(r"<\s*style\b|\bstyle\s*=|javascript\s*:", html, re.I)):
         raise ValueError("管理网页存在外部资源、内联脚本或内联事件")
-    if (re.search(r"(?:^|[^\w$])(?:eval|Function)\s*\(", scripts)
-            or re.search(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b", scripts)
-            or re.search(r"document\s*\.\s*write(?:ln)?\s*\(", scripts)
-            or re.search(r"document\s*\.\s*createElement\s*\(\s*[\"'](?:script|iframe|object|embed)[\"']", scripts, re.I)
-            or re.search(r"(?:setTimeout|setInterval)\s*\(\s*[\"']", scripts)
-            or re.search(r"\bimport\s*\(", scripts)):
-        raise ValueError("管理脚本存在动态执行或危险 DOM 写入")
+    for name, code in (("app.js", scripts), ("keygen.js", keygen)):
+        if (re.search(r"(?:^|[^\w$])(?:eval|Function)\s*\(", code)
+                or re.search(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b", code)
+                or re.search(r"document\s*\.\s*write(?:ln)?\s*\(", code)
+                or re.search(r"document\s*\.\s*createElement\s*\(\s*[\"'](?:script|iframe|object|embed)[\"']", code, re.I)
+                or re.search(r"(?:setTimeout|setInterval)\s*\(\s*[\"']", code)
+                or re.search(r"\bimport\s*\(", code)):
+            raise ValueError(f"管理脚本 {name} 存在动态执行或危险 DOM 写入")
     if re.search(r"@import\b|url\s*\([^)]*(?:https?:)?//|url\s*\([^)]*data:", styles, re.I):
         raise ValueError("管理样式存在外部资源引用")
     units = checked_path(package, "systemd")

@@ -1,4 +1,4 @@
-"""Runtime-discovered sysfs capabilities; GPU/fan/MPP writes are not board-proven."""
+"""Runtime-discovered sysfs capabilities; CPU/GPU/MPP writes stay disabled."""
 from __future__ import annotations
 
 import copy
@@ -15,11 +15,15 @@ class Hardware:
     CPU_ROOT = Path("/sys/devices/system/cpu/cpufreq")
     DEVFREQ_ROOT = Path("/sys/class/devfreq")
     THERMAL_ROOT = Path("/sys/class/thermal")
+    FAN_TYPE = re.compile(r"^(?:pwm-fan|fan)$", re.I)
+    FAN_REASON = ("两线风扇无 RPM 传感器，PWM 不证明转动；写入 sysfs cur_state 档位 0–max_state 立即生效且重启不保留。"
+                  "温度低于 55 °C 时温控不会改写手动档位，超过 55 °C 后温控可能覆盖手动值；设为 0 恢复自动调速。")
 
     def __init__(self, fixture: bool = False):
         self.fixture = fixture
         self.clock = time.monotonic
         self._mpp = None
+        self._fan_fixture = 0
         self._cpus = [{"id": "policy0", "kind": "cpu", "governor": "performance",
                        "available_governors": ["performance", "schedutil"],
                        "min_khz": 408000, "max_khz": 1800000,
@@ -59,7 +63,9 @@ class Hardware:
         if self.fixture:
             return copy.deepcopy(self._cpus) + [
                 {"id": "gpu", "kind": "gpu", "readonly": True, "reason": "GPU tuning not board verified"},
-                {"id": "fan", "kind": "fan", "readonly": True, "reason": "fan tuning not board verified"},
+                {"id": "fan", "kind": "fan", "type": "pwm-fan", "state": self._fan_fixture,
+                 "min_state": 0, "max_state": 6, "readonly": False, "persistent": False,
+                 "reason": "fixture only; " + self.FAN_REASON},
                 {"id": "mpp", "kind": "mpp", "enabled": self._mpp is not None,
                  "readonly": False, "reason": "temporary explicit authorization; fixture only"}]
         result = []
@@ -86,13 +92,20 @@ class Hardware:
                     item[key] = None
             result.append(item)
         for path in sorted(self.THERMAL_ROOT.glob("cooling_device*")):
+            if not re.fullmatch(r"cooling_device[0-9]+", path.name):
+                continue
             try:
-                result.append({"id": path.name, "kind": "cooling", "type": self._read(path / "type"),
-                               "state": int(self._read(path / "cur_state")),
-                               "max_state": int(self._read(path / "max_state")), "readonly": True,
-                               "reason": "fan tuning not board verified"})
+                kind = self._read(path / "type")
+                state = int(self._read(path / "cur_state"))
+                max_state = int(self._read(path / "max_state"))
+                min_state = max(0, int(self._read(path / "min_state")))
             except (OSError, ValueError):
                 continue
+            fan = bool(self.FAN_TYPE.fullmatch(kind)) and max_state > min_state and max_state <= 16
+            result.append({"id": path.name, "kind": "fan" if fan else "cooling", "type": kind,
+                           "state": state, "min_state": min_state, "max_state": max_state,
+                           "readonly": not fan, "persistent": False,
+                           "reason": self.FAN_REASON if fan else "非风扇 cooling device；只读"})
         result.append({"id": "mpp", "kind": "mpp", "readonly": True,
                        "reason": "no verified reversible MPP enable interface; explicit authorization alone is insufficient"})
         return result
@@ -120,6 +133,15 @@ class Hardware:
             raise Rejected("governor not available for policy")
         return policy, {"governor": governor, "min_khz": low, "max_khz": high}
 
+    def _fan_device(self):
+        return next((entry for entry in self.snapshot()
+                     if entry.get("kind") == "fan" and entry.get("readonly") is False), None)
+
+    @staticmethod
+    def _fan_revision(item: dict) -> str:
+        value = {key: item.get(key) for key in ("id", "type", "min_state", "max_state", "state")}
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
     def preview(self, service: str, changes: dict) -> dict:
         if service == "cpu":
             if not self.fixture:
@@ -136,15 +158,45 @@ class Hardware:
             integer(changes["ttl"], 1, 60)
             return {"ok": True, "service": "mpp", "readonly": not self.fixture,
                     "reason": "fixture reversible temporary enable" if self.fixture else "no board-verified reversible MPP interface"}
-        if service in {"gpu", "fan"}:
+        if service == "fan":
+            fields(changes, {"level"})
+            item = self._fan_device()
+            if item is None:
+                return readonly("pwm-fan cooling device unavailable")
+            level = integer(changes["level"], item["min_state"], item["max_state"])
+            return {"ok": True, "service": "fan", "readonly": False, "supported": True,
+                    "changes": {"level": level, "device": item["id"]},
+                    "current": item["state"], "min_state": item["min_state"],
+                    "max_state": item["max_state"], "revision": self._fan_revision(item),
+                    "persistent": False, "effect": "写入 sysfs cooling_device cur_state 并回读；重启不保留",
+                    "reason": self.FAN_REASON}
+        if service == "gpu":
             fields(changes, {"governor", "frequency", "level"})
-            return readonly("GPU/fan tuning not board verified")
+            return readonly("GPU tuning not board verified")
         raise Rejected("unsupported hardware configuration")
 
     def apply(self, service: str, changes: dict, revision=None) -> dict:
         preview = self.preview(service, changes)
         if preview.get("readonly"):
             return readonly(preview["reason"])
+        if service == "fan":
+            item = self._fan_device()
+            if revision != self._fan_revision(item):
+                raise Rejected("stale fan state revision")
+            level = integer(changes["level"], item["min_state"], item["max_state"])
+            if self.fixture:
+                self._fan_fixture = level
+                return {"ok": True, "fixture": True, "device": "fan", "state": level,
+                        "previous_state": item["state"], "persistent": False, "reason": self.FAN_REASON}
+            path = self.THERMAL_ROOT / item["id"]
+            with path.open("w") as handle:
+                handle.write(f"{level}\n")
+            readback = int(self._read(path / "cur_state"))
+            if readback != level:
+                raise Rejected("fan state readback mismatch")
+            return {"ok": True, "fixture": False, "device": item["id"], "state": readback,
+                    "previous_state": item["state"], "max_state": item["max_state"],
+                    "persistent": False, "reason": self.FAN_REASON}
         if service == "mpp":
             self._expire()
             if changes["enabled"] and self._mpp:

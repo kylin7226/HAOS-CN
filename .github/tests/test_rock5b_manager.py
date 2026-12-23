@@ -790,7 +790,7 @@ class ManagerArtifactAuditTests(unittest.TestCase):
             for source in (PACKAGE / "src/haos_manager").glob("*.py"):
                 self.put(package, "src/haos_manager/" + source.name, source.read_bytes())
                 self.put(target, "usr/lib/haos-manager/haos_manager/" + source.name, source.read_bytes())
-            for name in ("index.html", "app.js", "style.css"):
+            for name in ("index.html", "app.js", "keygen.js", "style.css"):
                 data = (PACKAGE / "assets" / name).read_bytes()
                 self.put(package, "assets/" + name, data)
                 self.put(target, "usr/share/haos-manager/" + name, data)
@@ -856,6 +856,8 @@ class ManagerArtifactAuditTests(unittest.TestCase):
             ("assets/index.html", b'<div style="color:red">x</div>', "外部资源、内联脚本或内联事件"),
             ("assets/app.js", b'\neval("x");\n', "动态执行或危险 DOM 写入"),
             ("assets/app.js", b'\ndocument.body.innerHTML = "x";\n', "动态执行或危险 DOM 写入"),
+            ("assets/keygen.js", b'\neval("x");\n', "动态执行或危险 DOM 写入"),
+            ("assets/keygen.js", b'\nimport("evil");\n', "动态执行或危险 DOM 写入"),
             ("assets/style.css", b'\n@import url("https://evil.invalid/x.css");\n', "样式存在外部资源引用"),
         ]
         for relative, payload, pattern in cases:

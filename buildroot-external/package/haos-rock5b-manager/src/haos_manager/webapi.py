@@ -373,7 +373,7 @@ class WebAPI:
         app.router.add_post("/api/terminal/grant", self.terminal_grant)
         app.router.add_get("/api/terminal", self.terminal)
         app.router.add_get("/", lambda request: web.FileResponse(self.assets / "index.html"))
-        for name in ("app.js", "style.css"):
+        for name in ("app.js", "keygen.js", "style.css"):
             app.router.add_get("/" + name, lambda request, filename=name: web.FileResponse(self.assets / filename))
         app.router.add_static("/vendor", self.assets / "vendor", follow_symlinks=False)
         return app

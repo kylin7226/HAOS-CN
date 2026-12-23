@@ -894,16 +894,23 @@ class Containers:
             return {"ok": True, "removed": removed}
 
     def disks(self):
+        def usage(total, free):
+            used = max(0, total - free)
+            return {"used_bytes": used,
+                    "used_percent": round(used / total * 100, 1) if total > 0 else None}
+
         if self.fixture:
-            return [{"id": "data", "mount": "/mnt/data", "total_bytes": 64 * 1024**3,
-                     "free_bytes": 40 * 1024**3, "readonly": True,
+            total, free = 64 * 1024**3, 40 * 1024**3
+            return [{"id": "data", "mount": "/mnt/data", "total_bytes": total, "free_bytes": free,
+                     **usage(total, free), "readonly": True,
                      "reason": "only explicit adopted stopped-container cleanup is available"}]
         result = []
         for name, path in (("data", "/mnt/data"), ("boot", "/mnt/boot"), ("overlay", "/mnt/overlay")):
             try:
                 info = os.statvfs(path)
-                result.append({"id": name, "mount": path, "total_bytes": info.f_blocks * info.f_frsize,
-                               "free_bytes": info.f_bavail * info.f_frsize, "readonly": True,
+                total, free = info.f_blocks * info.f_frsize, info.f_bavail * info.f_frsize
+                result.append({"id": name, "mount": path, "total_bytes": total, "free_bytes": free,
+                               **usage(total, free), "readonly": True,
                                "reason": "filesystem/volume/log/prune cleanup prohibited"})
             except OSError:
                 result.append({"id": name, "readonly": True, "reason": "mount unavailable"})

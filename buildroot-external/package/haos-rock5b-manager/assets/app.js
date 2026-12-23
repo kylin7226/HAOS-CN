@@ -42,9 +42,11 @@
     'container.rebuild', 'container.rollback', 'disk.preview', 'disk.clean', 'tasks.read', 'demo.scenario',
     'ota.status', 'ota.check', 'ota.install', 'ota.url_install',
     'backups.list', 'backups.create', 'backups.restore', 'backups.remove',
-    'service.action', 'host.power', 'diagnostics.read'
+    'service.action', 'host.power', 'slots.status', 'slots.switch', 'diagnostics.read',
+    'network.status', 'network.preview', 'network.apply', 'network.confirm',
+    'official.versions', 'repair.status', 'repair.check', 'repair.apply'
   ]);
-  const ASYNC_OPERATIONS = new Set(['config.apply', 'ha.action', 'container.adopt', 'container.action', 'container.rebuild', 'container.rollback', 'disk.clean', 'ota.check', 'ota.install', 'ota.url_install', 'backups.create', 'backups.restore', 'backups.remove', 'service.action', 'host.power']);
+  const ASYNC_OPERATIONS = new Set(['config.apply', 'ha.action', 'container.adopt', 'container.action', 'container.rebuild', 'container.rollback', 'disk.clean', 'ota.check', 'ota.install', 'ota.url_install', 'backups.create', 'backups.restore', 'backups.remove', 'service.action', 'host.power', 'network.apply', 'official.versions', 'repair.status', 'repair.check', 'repair.apply']);
   const CORE_VERSION = /^[0-9]{4}\.(?:0|[1-9][0-9]?)\.(?:0|[1-9][0-9]{0,2})(?:b[0-9]{1,3})?$/;
   const OTA_VERSION = /^(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.[1-9][0-9]{0,5}$/;
   const LOG_SOURCES = [['host', '宿主 journal'], ['kernel', '内核'], ['core', 'Home Assistant Core'], ['supervisor', 'Supervisor'], ['docker', 'Docker 服务'], ['ssh', 'SSH'], ['journal', 'Journal'], ['manager', '管理器']];
@@ -56,6 +58,10 @@
     tasks: [], taskSeq: 0, taskReads: 0, renderSeq: 0, active: true, rollbackTokens: new Map(), rebuildTargets: new Map(),
     systemTab: '系统信息', hardwareTab: '全部', selectedContainer: '',
     ota: { result: null, at: null, busy: false, reason: '尚未成功读取 OTA 状态或检查更新' },
+    slots: { result: null, at: null, busy: false, error: '' },
+    network: { result: null, at: null, busy: false, error: '' },
+    repair: { result: null, at: null, busy: false, error: '' },
+    official: { result: null, at: null, busy: false, error: '' },
     // Non-secret mutation uncertainty survives navigation; only ssh.snapshot clears it.
     ssh: { needsRefresh: false },
     logs: { source: 'host', lines: 200, filter: '', paused: false, follow: true, busy: false, text: '', at: null, truncated: false },
@@ -390,6 +396,10 @@
     S.authenticated = false; S.csrf = ''; closeTerminal('会话失效；终端连接已关闭，宿主 PTY 回收结果需由后端确认。');
     S.rollbackTokens.clear(); S.rebuildTargets.clear();
     S.ota.result = null; S.ota.at = null; S.ota.busy = false; S.ota.reason = '会话已失效，须重新读取 OTA 状态';
+    S.slots.result = null; S.slots.at = null; S.slots.busy = false; S.slots.error = '';
+    S.network = { result: null, at: null, busy: false, error: '' };
+    S.repair = { result: null, at: null, busy: false, error: '' };
+    S.official = { result: null, at: null, busy: false, error: '' };
     S.tasks.forEach((t) => {
       if (!t.resolve) return;
       t.status = 'unknown'; t.result = { status: 'unknown', reason: '会话失效不代表任务取消；重新登录后核对宿主任务。' };
@@ -549,19 +559,41 @@
   }
   function metricReading(m) {
     const unit = text(m?.unit, '');
-    const divisor = unit === 'Hz' ? 1000000 : unit === 'kHz' ? 1000 : 1;
-    return { value: typeof m?.value === 'number' ? m.value / divisor : null, unit: divisor === 1 ? unit : 'MHz' };
+    const value = typeof m?.value === 'number' ? m.value : null;
+    if (value === null) return { value: null, unit };
+    if (unit === 'Hz') return { value: value / 1000000, unit: 'MHz' };
+    if (unit === 'kHz') return { value: value / 1000, unit: 'MHz' };
+    if (unit === 'B' || unit === 'bytes') {
+      const abs = Math.abs(value);
+      if (abs >= 1024 ** 3) return { value: value / 1024 ** 3, unit: 'GiB' };
+      if (abs >= 1024 ** 2) return { value: value / 1024 ** 2, unit: 'MiB' };
+      if (abs >= 1024) return { value: value / 1024, unit: 'KiB' };
+      return { value, unit: 'B' };
+    }
+    if (unit === 'bytes/s') {
+      const abs = Math.abs(value);
+      if (abs >= 1024 ** 2) return { value: value / 1024 ** 2, unit: 'MiB/s' };
+      if (abs >= 1024) return { value: value / 1024, unit: 'KiB/s' };
+      return { value, unit: 'B/s' };
+    }
+    return { value, unit };
+  }
+  function readingLabel(m) {
+    if (metricReason(m)) return 'N/A';
+    const r = metricReading(m);
+    return `${number(r.value)}${r.unit ? ` ${r.unit}` : ''}`;
   }
   function findMetric(pattern, { device, kind } = {}) {
     return S.metrics?.metrics.find((m) => pattern.test(String(m.id)) && (device === undefined || String(m.device || '') === String(device)) && (!kind || metricKind(m) === kind)) || null;
   }
-  function metricCard(title, pattern, { device, kind, missingReason, unit } = {}) {
+  function metricCard(title, pattern, { device, kind, missingReason, unit, pairPattern } = {}) {
     const p = node('section', 'panel metric-card');
     p.dataset.metricPattern = pattern.source;
     if (device !== undefined) p.dataset.metricDevice = String(device);
     if (kind) p.dataset.metricKind = kind;
     if (missingReason) p.dataset.missingReason = missingReason;
     if (unit) p.dataset.metricUnit = unit;
+    if (pairPattern) p.dataset.metricPairPattern = pairPattern.source;
     append(p, node('h3', 'metric-label', title), node('div', 'metric-value'), node('div', 'metric-meta'), node('div', 'metric-reason'));
     updateMetricCard(p); return p;
   }
@@ -570,7 +602,12 @@
     const reason = !m && fresh() && p.dataset.missingReason ? p.dataset.missingReason : metricReason(m);
     const reading = metricReading(m);
     const value = p.querySelector('.metric-value');
-    value.replaceChildren(node('span', '', reason ? 'N/A' : number(reading.value)), node('span', 'metric-unit', reading.unit || p.dataset.metricUnit || ''));
+    const parts = [reason ? 'N/A' : `${number(reading.value)}${reading.unit || p.dataset.metricUnit || '' ? ` ${reading.unit || p.dataset.metricUnit || ''}` : ''}`];
+    if (p.dataset.metricPairPattern && m) {
+      const pair = findMetric(new RegExp(p.dataset.metricPairPattern, 'i'), { device: p.dataset.metricDevice, kind: p.dataset.metricKind });
+      if (pair && pair.id !== m.id) parts.push(readingLabel(pair));
+    }
+    value.replaceChildren(node('span', '', parts.join(' / ')), node('span', 'metric-unit', ''));
     p.querySelector('.metric-meta').textContent = `${text(m?.device, '设备未提供')} · ${text(m?.source, '来源未提供')} · ${time(S.metrics?.sample_time)}`;
     p.querySelector('.metric-reason').textContent = reason || text(m.reason, '有效采样；无自动调节');
   }
@@ -644,7 +681,7 @@
   const FILE_TRANSFER_LIMIT = 8 * 1024 * 1024;
   function bytesLabel(value) {
     if (typeof value !== 'number' || !Number.isFinite(value)) return 'N/A';
-    const units = ['B', 'KiB', 'MiB']; let n = value; let i = 0;
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB']; let n = value; let i = 0;
     while (n >= 1024 && i < units.length - 1) { n /= 1024; i += 1; }
     return `${n.toLocaleString('zh-CN', { maximumFractionDigits: i ? 1 : 0 })} ${units[i]}`;
   }
@@ -945,7 +982,8 @@
     const supervisor = serviceMatch('supervisor');
     const core = serviceMatch('core');
     const output = node('div');
-    const p = panel('故障修复 · Supervisor / Core');
+    const suggestions = node('div');
+    const p = panel('故障修复 · Supervisor / Core / 官方建议');
     p.append(kv([
       ['Supervisor', `${serviceStatus(supervisor)} · ${text(supervisor?.reason, '未提供原因')}`],
       ['Core', `${serviceStatus(core)} · ${text(core?.reason, '未提供原因')}`]
@@ -954,15 +992,57 @@
     if (supervisor && !['active', 'running'].includes(supervisorStatus)) {
       p.append(note(`Supervisor 当前为 ${supervisorStatus}。先执行“修复 / 重启 Supervisor”：后端会清除 failed / start-limit 状态并重启 haos-supervisor.service；恢复后再处理 Core。`, 'warning'));
     }
-    const canSupervisorRestart = haAllowed(supervisor, 'supervisor', 'restart') && !!S.csrf && S.authenticated;
-    const canCoreStart = haAllowed(core, 'core', 'start') && !!S.csrf && S.authenticated;
-    const canCoreRestart = haAllowed(core, 'core', 'restart') && !!S.csrf && S.authenticated;
+    const allowed = !!S.csrf && S.authenticated;
+    const canSupervisorRestart = haAllowed(supervisor, 'supervisor', 'restart') && allowed;
+    const canSupervisorRepair = haAllowed(supervisor, 'supervisor', 'repair') && allowed;
+    const canCoreStart = haAllowed(core, 'core', 'start') && allowed;
+    const canCoreRestart = haAllowed(core, 'core', 'restart') && allowed;
+    const canCoreCheck = haAllowed(core, 'core', 'check') && allowed;
+    const loadRepair = button('读取官方修复建议', async () => {
+      loadRepair.disabled = true;
+      try {
+        S.repair.result = await action('repair.status', {}, '读取官方修复建议');
+        S.repair.at = Date.now(); S.repair.error = '';
+      } catch (error) { S.repair.error = error.message; }
+      finally { loadRepair.disabled = !allowed; drawSuggestions(); }
+    }, 'small-button', !allowed);
+    const drawSuggestions = () => {
+      suggestions.replaceChildren();
+      if (S.repair.error) { suggestions.append(note(S.repair.error, 'danger')); return; }
+      const result = obj(S.repair.result);
+      if (!result.ok) { suggestions.append(empty('尚未读取官方修复建议。')); return; }
+      const issues = list(result.issues);
+      const rows = list(result.suggestions);
+      suggestions.append(note(`官方 ha resolution info：${issues.length} 项问题；${rows.length} 项建议 · ${time(S.repair.at)}`));
+      if (issues.length) suggestions.append(table(['问题 ID', '类型', '上下文', '关联对象'], issues.slice(0, 12).map((i) => [text(i.issue_id || i.uuid), text(i.type), text(i.context), text(i.reference || i.description)])));
+      if (!rows.length) { suggestions.append(empty('官方未返回可应用的修复建议；可运行 Supervisor 健康检查或修复 Supervisor 后复查。')); return; }
+      const apply = (id, title) => runAt(output, 'repair.apply', { suggestion_id: id, confirm: true },
+        `应用官方修复建议 · ${title || id}`,
+        '将调用官方 ha resolution suggestion apply。可能重启受管容器或修改 Supervisor 状态；请先确认已备份，应用后重新读取建议与状态。');
+      suggestions.append(table(['建议 ID', '类型', '上下文 / 说明', '操作'], rows.map((s) => {
+        const id = String(s.suggestion_id || s.uuid || '');
+        return [id, text(s.type), text(s.title || s.description || `${text(s.context)}${s.reference ? ` / ${text(s.reference)}` : ''}`), button('应用建议', async () => {
+          if (!await confirmAction('应用官方修复建议', `将提交建议 ${id}。请确认已备份并了解该建议的影响；结果未知时不要连续重复提交。`, { suggestion_id: id })) return;
+          await apply(id, s.type);
+          await loadRepair();
+          await fetchState(true);
+        }, 'small-button', !allowed || !/^[A-Za-z0-9_-]{4,64}$/.test(id))];
+      })));
+      suggestions.append(note('建议列表来自官方 ha resolution CLI；应用建议不等同于修复完成，需复查 issues、日志与组件状态。'));
+    };
     const actions = node('div', 'toolbar');
     actions.append(
       button('修复 / 重启 Supervisor', async () => {
         await runAt(output, 'ha.action', { target: 'supervisor', action: 'restart' }, '修复 Supervisor',
           '先清除 haos-supervisor.service 的 failed / start-limit 状态，再重启 Supervisor 服务。会中断 Supervisor 管理的容器；若容器或镜像损坏，启动脚本可能重新拉取镜像。结果未知时不要连续重复提交，先刷新状态并查看 Supervisor 日志。');
       }, 'primary', !canSupervisorRestart),
+      button('修复 Supervisor 仓库 / 容器', async () => {
+        await runAt(output, 'ha.action', { target: 'supervisor', action: 'repair' }, '修复 Supervisor 仓库 / 容器',
+          '调用官方 ha supervisor repair；可能重建 Supervisor 容器或修复本地仓库。不会绕过 Supervisor token，结果未知时先核对日志。');
+      }, '', !canSupervisorRepair),
+      button('检查 Core 配置', async () => {
+        await runAt(output, 'ha.action', { target: 'core', action: 'check' }, '检查 Core 配置');
+      }, '', !canCoreCheck),
       button('启动 Core', async () => {
         await runAt(output, 'ha.action', { target: 'core', action: 'start' }, '启动 Home Assistant Core',
           '仅在 Supervisor 与 HA CLI 可用时执行；会启动 Core 容器并等待实际状态回读。');
@@ -971,9 +1051,68 @@
         await runAt(output, 'ha.action', { target: 'core', action: 'restart' }, '重启 Home Assistant Core',
           '会中断 Home Assistant Core 服务并等待实际状态回读；请先确认配置与备份。');
       }, '', !canCoreRestart),
+      button('Supervisor 健康检查', async () => {
+        await runAt(output, 'repair.check', { action: 'healthcheck' }, 'Supervisor 健康检查');
+        await loadRepair();
+      }, '', !allowed),
+      loadRepair,
       button('刷新状态', async () => { await fetchState(true); }, 'small-button')
     );
-    p.append(actions, output, note('修复顺序：先修复 / 重启 Supervisor；Supervisor 恢复且 HA CLI 可用后，再启动或重启 Core。后端只调用现有 haos-supervisor.service 与官方 HA CLI，不直接操作受管容器。结果状态为 unknown 表示命令已返回但尚未证明就绪，请刷新状态与日志，不要自动重复。'));
+    p.append(actions, output, suggestions, note('修复顺序：先读取官方修复建议或修复 / 重启 Supervisor，再启动或重启 Core。后端仅调用官方 ha resolution / supervisor / core CLI 与现有 haos-supervisor.service，不直接操作受管容器。结果状态为 unknown 表示命令已返回但尚未证明就绪，请刷新状态与日志，不要自动重复。'));
+    drawSuggestions();
+    return p;
+  }
+  function slotsPanel() {
+    const p = panel('A/B 启动槽位'); const output = node('div');
+    const status = () => obj(obj(S.slots.result).status);
+    const uboot = () => obj(obj(S.slots.result).uboot);
+    const draw = () => {
+      output.replaceChildren();
+      if (S.slots.error) { output.append(note(S.slots.error, 'danger')); return; }
+      if (!S.slots.result) { output.append(empty('尚未读取 A/B 槽位状态。')); return; }
+      const st = status(), ub = uboot(), attempts = obj(ub.attempts), osInfo = obj(S.slots.result.os_info);
+      const rows = list(st.slots).map((s) => [text(s.name), text(s.class), text(s.bootname), text(s.state), text(s.boot_status), text(s.device)]);
+      output.append(kv([
+        ['当前启动槽', text(st.booted, 'N/A')],
+        ['RAUC booted / primary', `${text(st.booted_raw || st.booted, 'N/A')} / ${text(st.boot_primary, 'N/A')}`],
+        ['RAUC boot_status', text(st.boot_status, 'N/A')],
+        ['OS 版本 / 待生效版本', `${text(osInfo.version, 'N/A')} / ${text(osInfo.version_pending, '无')}`],
+        ['U-Boot BOOT_ORDER', text(ub.order, 'N/A')],
+        ['剩余启动次数', `A: ${text(attempts.A, 'N/A')} · B: ${text(attempts.B, 'N/A')}`],
+        ['当前槽 mark-good', ub.marked_good === true ? '是（3 次）' : ub.marked_good === false ? '否' : 'N/A'],
+        ['切换门禁', S.slots.result.switch_ready === true ? '允许' : `禁止 · ${text(S.slots.result.switch_reason, '原因未提供')}`]
+      ]));
+      if (rows.length) output.append(table(['槽位项', '类别', 'A/B', '状态', '启动状态', '设备'], rows));
+      if (list(osInfo.boot_slots).length) output.append(table(['官方 boot_slots', '槽位', '状态', '启动状态', '版本'], list(osInfo.boot_slots).map((s) => [text(s.bootname), text(s.state), text(s.status), text(s.version)])));
+      output.append(note('切换写入 U-Boot BOOT_ORDER 并立即重启；当前槽未 mark-good、RAUC 忙、已有待重启更新或目标槽剩余次数为 0 时后端拒绝。kernel/rootfs 为 A/B，但 boot/DTB/SPL 共享，不能承诺整盘回滚。', 'warning'));
+    };
+    const load = async () => {
+      if (S.slots.busy || !S.csrf || !S.authenticated) return;
+      S.slots.busy = true; sync();
+      try {
+        S.slots.result = await action('slots.status', {}, '读取 A/B 启动槽状态');
+        S.slots.at = Date.now(); S.slots.error = '';
+      } catch (error) { S.slots.error = error.message; }
+      finally { S.slots.busy = false; sync(); draw(); }
+    };
+    const act = async (slot) => {
+      const current = text(status().booted, '未知');
+      const title = `切换到 ${slot} 槽并重启 · 高风险确认`;
+      const message = `将把 U-Boot BOOT_ORDER 设为 "${slot} ${slot === 'A' ? 'B' : 'A'}"，并立即经公开 HA CLI 请求重启宿主，从 ${slot} 槽启动（当前 ${current} 槽）。须已 mark-good 且目标槽剩余次数 > 0。重启会中断管理页面和所有容器；Rock 5B 引导区更新后软重启可能卡死，必要时需断电上电。`;
+      await runAt(output, 'slots.switch', { slot, confirm: true }, title, message);
+    };
+    const refresh = button('刷新槽位', load, 'small-button');
+    const toA = button('切换到 A 槽并重启', () => act('A'), 'danger-button');
+    const toB = button('切换到 B 槽并重启', () => act('B'), 'danger-button');
+    const sync = () => {
+      refresh.disabled = S.slots.busy || !S.csrf || !S.authenticated;
+      const ready = S.slots.result?.ok === true && !S.demo && S.slots.result.switch_ready === true;
+      const current = status().booted, attempts = obj(uboot().attempts);
+      toA.disabled = S.slots.busy || !ready || current === 'A' || !(Number(attempts.A) > 0);
+      toB.disabled = S.slots.busy || !ready || current === 'B' || !(Number(attempts.B) > 0);
+    };
+    p.append(append(node('div', 'toolbar'), refresh, toA, toB), output);
+    sync(); draw(); if (!S.slots.at && S.authenticated) load();
     return p;
   }
   function hostPowerPanel() {
@@ -1018,13 +1157,23 @@
     id.append(identity([['板型 / 主机名', `${text(host.board, 'N/A · 后端未提供板型')} / ${text(host.hostname)}`], ['OS / 发行修订', `${text(host.os_version)} / ${text(host.revision)}`], ['内核 / 架构', `${text(host.kernel)} / ${text(host.architecture)}`], ['运行时间', text(host.uptime, 'N/A · 未提供运行时间')]]));
     if (host.reason) id.append(note(host.reason));
     root.append(id);
-    root.append(append(node('div', 'grid four'), metricCard('CPU · 总体使用率', /^(cpu[._]usage|cpu[._]total[._]usage|cpu[._]total|cpu_usage_percent)$/i), metricCard('内存 · 使用量 / 比例', /^(memory[._]used[._]percent|memory[._]usage|memory[._]used|memory_usage_percent)$/i), metricCard('数据盘 · 已用空间', /^(disk[._]usage|disk[._]used[._]percent|data[._]usage|disk_usage_percent)$/i), metricCard('CPU · 温度', TEMPERATURE, { kind: 'cpu' })));
+    root.append(append(node('div', 'grid four'), metricCard('CPU · 总体使用率', /^(cpu[._]usage|cpu[._]total[._]usage|cpu[._]total|cpu_usage_percent)$/i), metricCard('内存 · 使用量 / 比例', /^(memory[._]used|memory[._]usage|memory_usage_percent|memory[._]used[._]percent)$/i, { pairPattern: /^(memory[._]used[._]percent|memory[._]usage_percent|memory_usage_percent)$/i }), metricCard('数据盘 · 已用空间', /^(disk[._]usage|disk[._]used[._]percent|data[._]usage|disk_usage_percent)$/i), metricCard('CPU · 温度', TEMPERATURE, { kind: 'cpu' })));
     root.append(append(node('div', 'grid two'), trend('CPU 短期趋势', /^(cpu[._]usage|cpu[._]total[._]usage|cpu[._]total|cpu_usage_percent)$/i), trend('温度短期趋势', TEMPERATURE, { kind: 'cpu' })));
     const components = panel('组件状态', link('进入日志与诊断 →', 'logs'));
     const services = list(S.state?.services);
     if (!services.length) components.append(empty('N/A · 后端未提供组件状态。宿主与应用故障应分别核对。'));
     else components.append(table(['组件', '状态', '版本', '原因 / 最近错误', '检查'], services.map((s) => [text(s.id), statusBadge(serviceStatus(s)), text(s.version), text(s.reason, '未提供异常原因'), button(LOG_SOURCES.some(([id]) => id === s.id) ? '查看日志' : '日志来源未支持', () => openLogs(s.id), 'small-button', !LOG_SOURCES.some(([id]) => id === s.id))]), '状态来自最近一次宿主快照；不是自动维修建议'));
-    root.append(components, repairPanel(), serviceControlPanel(), hostPowerPanel());
+    root.append(components, repairPanel(), serviceControlPanel(), slotsPanel(), hostPowerPanel());
+    const storage = panel('本地硬盘空间监控');
+    const disks = list(S.state?.disks);
+    storage.append(disks.length ? table(['标识', '挂载点', '容量', '已用', '使用率', '可用', '保护 / 原因'], disks.map((d) => [
+      text(d.id), text(d.mount), bytesLabel(d.total_bytes), bytesLabel(d.used_bytes),
+      typeof d.used_percent === 'number' ? `${number(d.used_percent)} %` : 'N/A',
+      bytesLabel(d.free_bytes), text(d.reason, '文件系统只读；不提供格式化或卷删除')
+    ])) : empty('N/A · 未提供本地挂载容量；不推测空间或健康状态。'));
+    storage.append(note('容量随快照刷新；使用率按 statvfs 的 total / free 计算，不等于 SMART 健康结论。详细明细见「磁盘」页。'));
+    root.append(storage);
+    if (obj(host.config_import).warning) root.append(note(obj(host.config_import).warning, 'warning'));
     const events = panel('近期事件');
     const auditEvents = list(obj(S.state?.settings).audit).map((a) => ({ time: a.time, target: a.target || 'host', message: `${text(a.operation)} · ${text(a.status)}` }));
     const records = list(S.state?.events || obj(S.state?.settings).events || auditEvents);
@@ -1092,9 +1241,104 @@
     const caption = p.querySelector('.chart-caption');
     caption.textContent = `${time(start)} — ${time(end)} · ${text(valid[0]?.unit, '单位未提供')} · ${fresh() ? '后端历史' : '历史快照，当前采集已过期'} · 间断不插值`;
     // Do not replace an expanded numeric table during a reader's keyboard navigation.
-    if (tableTarget && !tableTarget.contains(document.activeElement)) tableTarget.replaceChildren(table(['采样时间', '数值', '状态 / 原因'], points.slice(-120).map((v) => [time(v.t), v.value === null ? 'N/A' : number(v.value), v.value === null ? v.reason : '有效历史样本']), '最近 120 个历史点；图表上限 15 分钟'));
+    if (tableTarget && !tableTarget.contains(document.activeElement)) tableTarget.replaceChildren(table(['采样时间', `数值（${text(valid[0]?.unit, '单位未提供')}）`, '状态 / 原因'], points.slice(-120).map((v) => [time(v.t), v.value === null ? 'N/A' : `${number(v.value)} ${text(valid[0]?.unit, '')}`.trim(), v.value === null ? v.reason : '有效历史样本']), '最近 120 个历史点；图表上限 15 分钟'));
   }
 
+  function networkPanel() {
+    const p = panel('IPv4 地址配置 · 官方 ha network update');
+    const statusOut = node('div'); const out = node('div'); const execution = node('div');
+    const iface = select([['', '读取后选择接口']]);
+    const method = select([['auto', '自动 DHCP (auto)'], ['static', '静态 IPv4 (static)'], ['disabled', '禁用 IPv4 (disabled)']]);
+    const address = input('text', '', 32); address.placeholder = '192.168.1.50/24'; address.autocomplete = 'off';
+    const gateway = input('text', '', 32); gateway.placeholder = '192.168.1.1'; gateway.autocomplete = 'off';
+    const dns = input('text', '', 64); dns.placeholder = '192.168.1.1, 1.1.1.1'; dns.autocomplete = 'off';
+    const form = node('form'); const reason = note('');
+    const preview = node('button', '', '预览网络修改'); preview.type = 'submit';
+    const confirmOut = node('div');
+    let approved = null; let busy = false;
+    const allowed = () => !!S.csrf && S.authenticated && !S.stateError;
+    const params = () => {
+      if (!iface.value || !method.value) return null;
+      const data = { interface: iface.value, method: method.value };
+      if (method.value === 'static') {
+        if (!address.value.trim()) return null;
+        data.address = address.value.trim();
+        if (gateway.value.trim()) data.gateway = gateway.value.trim();
+        if (dns.value.trim()) data.dns = dns.value.split(/[\s,;]+/).filter(Boolean).slice(0, 2);
+      }
+      return data;
+    };
+    const sync = () => {
+      const staticMode = method.value === 'static';
+      address.disabled = gateway.disabled = dns.disabled = !staticMode || busy || !allowed();
+      const ready = allowed() && !!params() && !busy;
+      preview.disabled = !ready;
+      confirmOut.replaceChildren();
+      const r = obj(S.network.result);
+      reason.textContent = r.fixture ? '隔离演示：不读取或修改宿主网络。' : text(r.reason, '须先读取官方网络配置；静态变更可能中断当前连接，后端提供 120 秒宿主计时回退。');
+    };
+    const load = async () => {
+      if (busy || !allowed()) return;
+      busy = true; sync();
+      try {
+        S.network.result = await action('network.status', {}, '读取官方网络配置');
+        S.network.at = Date.now(); S.network.error = '';
+      } catch (error) { S.network.error = error.message; }
+      finally { busy = false; draw(); sync(); }
+    };
+    const draw = () => {
+      statusOut.replaceChildren(); confirmOut.replaceChildren();
+      if (S.network.error) statusOut.append(note(S.network.error, 'danger'));
+      const r = obj(S.network.result);
+      const rows = list(r.interfaces);
+      const current = iface.value;
+      iface.replaceChildren(node('option', '', '选择网络接口'), ...rows.map((n) => { const o = node('option', '', `${n.name}${n.primary ? '（主接口）' : ''}`); o.value = n.name; return o; }));
+      if (rows.some((n) => n.name === current)) iface.value = current;
+      else if (rows.some((n) => n.primary)) iface.value = rows.find((n) => n.primary).name;
+      statusOut.append(rows.length ? table(['接口', '连接', 'IPv4 方式', '地址', '网关', 'DNS'], rows.map((n) => [
+        text(n.name), statusBadge(n.connected === true ? 'active' : n.connected === false ? 'inactive' : 'unknown'),
+        text(n.method), text(n.address), text(n.gateway), text(Array.isArray(n.nameservers) ? n.nameservers.join(', ') : n.nameservers)
+      ])) : empty('N/A · 后端未提供官方 ha network info 接口列表。'));
+      const pending = obj(r.pending_confirmation);
+      if (pending.token) {
+        statusOut.append(note(`待确认网络变更：接口 ${text(pending.interface)}，旧地址 ${text(pending.old_address, '自动')} → 新地址 ${text(pending.new_address, '自动')}；剩余 ${number(pending.seconds_left, 0)} 秒。请先用新地址重新连接并核对可达性，再确认；超时未确认将由宿主自动回退。`, 'warning'));
+        const confirmNew = button('确认新连接可达并取消回退', async () => {
+          confirmNew.disabled = true;
+          await runAt(confirmOut, 'network.confirm', { token: pending.token, confirm: true }, '确认网络新连接');
+          await load(); await fetchState(true);
+        }, 'primary', !allowed());
+        statusOut.append(confirmNew, confirmOut);
+      }
+    };
+    const apply = button('应用已预览的网络修改', async () => {
+      if (!approved || !params() || JSON.stringify(params()) !== JSON.stringify(approved.params) || Date.now() >= approved.expires) { invalidate(); return; }
+      const data = { token: approved.token, confirm: true };
+      if (!await confirmAction('应用网络地址变更 · 高风险确认',
+        `将经官方 ha network update 修改接口 ${approved.params.interface} 为 ${approved.params.method}${approved.params.address ? ` (${approved.params.address})` : ''}。当前网页连接可能立即中断；宿主在 ${S.network.result?.rollback_seconds || 120} 秒内未收到“确认新连接可达”会自动回退旧配置。请保留串口 / 本地救援，结果未知时不要重复提交。`, data)) return;
+      approved = null; apply.disabled = true; preview.disabled = true;
+      await runAt(execution, 'network.apply', data, '应用网络地址变更');
+      await load(); await fetchState(true);
+    }, 'danger-button', true);
+    function invalidate() { approved = null; apply.disabled = true; out.replaceChildren(note('参数已变化或预览过期，必须重新预览。')); }
+    iface.addEventListener('change', () => { invalidate(); sync(); });
+    method.addEventListener('change', () => { invalidate(); sync(); });
+    [address, gateway, dns].forEach((input) => input.addEventListener('input', invalidate));
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault(); const data = params(); if (busy || !allowed() || !data) return;
+      approved = null; busy = true; preview.disabled = true; apply.disabled = true;
+      const result = await runAt(out, 'network.preview', data, '网络修改预览');
+      busy = false; preview.disabled = !params();
+      if (!result || JSON.stringify(data) !== JSON.stringify(params())) return;
+      const ok = result.ok === true && result.supported === true && result.readonly === false && validToken(result.token) && typeof result.ttl === 'number' && result.ttl > 0;
+      out.prepend(note(ok ? `允许应用 · 有效 ${result.ttl} 秒 · ${text(result.effect, '官方 ha network update')}。${text(result.reason, '')}` : `预览禁用：${text(result.reason, '后端未确认可写能力')}`, ok ? '' : 'warning'));
+      approved = ok ? { token: result.token, params: data, expires: Date.now() + result.ttl * 1000 } : null;
+      apply.disabled = !approved || !allowed();
+    });
+    append(form, append(node('div', 'form-grid'), field('网络接口', iface), field('IPv4 方式', method), field('静态地址（CIDR）', address), field('网关（可选）', gateway), field('DNS（逗号分隔，可选）', dns)), reason, append(node('div', 'form-actions'), preview, apply), out, execution);
+    p.append(statusOut, form);
+    sync(); draw(); if (!S.network.at && allowed()) load();
+    return p;
+  }
   function configDescriptor(key) {
     return obj(obj(obj(S.state?.settings).fields)[key]);
   }
@@ -1145,7 +1389,7 @@
       approved = null;
       if (result) {
         const r = obj(result);
-        if (r.rollback_deadline || r.rollback_seconds || r.confirmation_required) applyOutput.prepend(note(`宿主回退保护：截止 ${time(r.rollback_deadline)} / ${text(r.rollback_seconds)} 秒。旧连接 ${text(r.old_address)} → 新连接 ${text(r.new_address)}。本合同未提供独立网络确认操作，请按后端返回的正式路径确认；无法确认则等待宿主回退。`, 'warning'));
+        if (r.rollback_deadline || r.rollback_seconds || r.confirmation_required) applyOutput.prepend(note(`宿主回退保护：截止 ${time(r.rollback_deadline)} / ${text(r.rollback_seconds)} 秒。旧连接 ${text(r.old_address)} → 新连接 ${text(r.new_address)}。请在「系统配置 → 网络」使用网络确认入口核对新连接；无法确认则等待宿主回退。`, 'warning'));
         else if (risky) applyOutput.prepend(note('未收到宿主回退与新连接确认信息，不宣称网络/SSH已安全生效。请通过救援入口核对。', 'warning'));
       }
     }
@@ -1174,9 +1418,9 @@
     const keys = CONFIG.filter(([, , g]) => g === group).map(([key]) => key);
     const p = panel(group === '网络' ? '实际网络接口' : group === '服务与环境' ? '逐服务参数与环境' : '当前参数');
     if (group === '网络') {
-      const interfaces = list(host.network || host.interfaces);
       p.append(interfaces.length ? table(['接口', '状态', '地址', '网关', 'DNS', '来源'], interfaces.map((n) => [n.name || n.id, statusBadge(n.status), text(n.addresses || n.address || n.ipv4), n.gateway, text(n.dns), n.source])) : empty('N/A · 未发现网络接口或后端未提供网络信息。'));
-      p.append(note('网络变更须宿主计时回退与新连接验证。本页面不将浏览器倒计时冒充宿主回退，不凭原连接在线确认新配置。', 'warning'));
+      p.append(note('IPv4 地址修改使用下方官方 ha network update 入口，须经预览、显式确认和新连接确认；120 秒内未确认由宿主自动回退旧配置。', 'warning'));
+      root.append(p, networkPanel(), configEditor(keys)); return;
     } else if (group === '服务与环境') p.append(note('仅固定服务字段；禁止全局环境注入、任意 unit、LD_PRELOAD、PYTHONPATH。敏感值遮蔽，未修改值不回传。'));
     p.append(parameterTable(keys)); root.append(p, configEditor(keys));
   }
@@ -1252,7 +1496,7 @@
     const p = panel('SSH · 结构化救援事务');
     let snapshot = obj(obj(S.state?.host).ssh || obj(S.state?.settings).ssh);
     let pending = snapshot.pending; let approved = null; let busy = false; let disposed = false;
-    let rollbackAttempted = false; let inputRevision = 0;
+    let rollbackAttempted = false; let inputRevision = 0; let keyBusy = false;
     // Confirmation codes belong only to this mounted component, never to S.tasks or storage.
     let confirmationCode = ''; let codeTransaction = ''; let codePhase = '';
     const summary = node('div'); const keysView = node('div'); const transactions = node('div');
@@ -1265,6 +1509,13 @@
     const addKeys = node('textarea'); addKeys.rows = 4; addKeys.maxLength = 32768;
     addKeys.autocomplete = 'off'; addKeys.spellcheck = false;
     addKeys.placeholder = 'ssh-ed25519 AAAA… public-key-comment（每行一条公钥）';
+    const keyComment = input('text', 'haos-rock5b-web', 80);
+    keyComment.setAttribute('aria-label', '生成密钥的注释');
+    const keyUpload = input('file'); keyUpload.accept = '.pub,text/plain';
+    keyUpload.setAttribute('aria-label', '上传 OpenSSH 公钥文件');
+    const sshPassword = input('password', '', 256);
+    sshPassword.autocomplete = 'current-password';
+    sshPassword.setAttribute('aria-label', '停用 SSH 时重新输入当前管理员密码');
     const removals = new Map();
     const live = () => !disposed && S.active && S.authenticated && S.page === 'access' && p.isConnected;
     const authorized = () => live() && !!S.csrf;
@@ -1273,7 +1524,7 @@
     const transactionId = (value) => typeof value === 'string' && value.length > 0 && value.length <= 256;
     const phaseLabel = (phase) => ({ armed: '已保存恢复记录', trial: '等待新 SSH 连接确认', final: '等待收口后的第二次新连接确认', disable: '等待独立重新认证确认', recovery_required: '需人工恢复', committed: '已提交', rolled_back: '已回退' }[phase] || text(phase, '阶段未提供'));
     function clearCode() { confirmationCode = ''; codeTransaction = ''; codePhase = ''; codeView.replaceChildren(); }
-    disposeSSH = () => { disposed = true; approved = null; clearCode(); addKeys.value = ''; };
+    disposeSSH = () => { disposed = true; approved = null; clearCode(); addKeys.value = ''; sshPassword.value = ''; };
     function editReason() {
       if (!authorized()) return '会话未授权或组件已离开；修改已禁用。';
       if (busy) return '正在等待同步 SSH 响应；不等待普通 Tasks，不自动重试。';
@@ -1294,6 +1545,7 @@
       }
       const value = Number(port.value);
       if (!/^\d+$/.test(port.value) || !Number.isSafeInteger(value) || value < 1024 || value > 65535) throw new Error('SSH 端口必须是 1024–65535 的整数。');
+      if (!S.demo && value !== configured.port) throw new Error('生产 SSH 端口固定为官方 22222；根文件系统只读，自定义端口需镜像级 overlay。');
       const result = {};
       if (configured.enabled !== true) result.enabled = true;
       if (value !== configured.port) result.port = value;
@@ -1312,20 +1564,65 @@
       try { changes(); valid = true; validation.textContent = enabled.value === 'false' ? '停用仅提交 enabled:false；端口与密钥不会混入事务。请保留串口救援。' : '仅提交修改字段；公钥解析、来源冲突与救援保护由宿主再次核验。'; }
       catch (error) { validation.textContent = error.message; }
       enabled.disabled = !!blocked;
-      port.disabled = addKeys.disabled = !!blocked || enabled.value !== 'true';
+      port.disabled = !!blocked || enabled.value !== 'true' || !S.demo;
+      addKeys.disabled = !!blocked || enabled.value !== 'true';
+      generateKey.disabled = keyBusy || !!blocked || enabled.value !== 'true' || !window.HAOSKeyGen;
+      keyComment.disabled = keyUpload.disabled = keyBusy || !!blocked || enabled.value !== 'true';
       removals.forEach(({ control, locked }) => { control.disabled = !!blocked || enabled.value !== 'true' || locked; });
       preview.disabled = !!blocked || !valid;
       apply.disabled = !!blocked || !approved || !valid;
       refresh.disabled = !authorized() || busy;
       rollback.disabled = !authorized() || busy || rollbackAttempted || !transactionId(pending?.id);
       if (proof) proof.disabled = !authorized() || busy || rollbackAttempted || snapshot.fixture !== true || !confirmationCode || pending?.id !== codeTransaction || pending?.phase !== codePhase;
-      reason.textContent = blocked || (S.demo ? '隔离 fixture 可编辑；模拟结果不改变本机或实机 SSH。' : '仅按宿主明确开放的能力编辑；后端会再次核验写入条件。');
+      const disableReady = !S.demo && snapshot.fixture === false && pending?.phase === 'disable' && !!confirmationCode && pending.id === codeTransaction && pending.phase === codePhase;
+      if (confirmDisable) confirmDisable.disabled = !authorized() || busy || rollbackAttempted || !disableReady || !sshPassword.value;
+      sshPassword.disabled = !authorized() || busy || rollbackAttempted || !disableReady;
+      reason.textContent = blocked || (S.demo ? '隔离 fixture 可编辑；模拟结果不改变本机或实机 SSH。' : '生产 SSH 端口固定为官方 22222；写入等价官方 CONFIG 导入结果，须新 SSH 连接确认。');
     }
     function invalidate() {
       inputRevision++; approved = null;
       previewOutput.replaceChildren(note('输入 / 选择已更改，旧预览失效；必须重新预览。'));
       syncButtons();
     }
+    function appendKeyLine(current, line) {
+      const base = current.trim(); const clean = line.trim();
+      return base ? `${base}\n${clean}` : clean;
+    }
+    const generateKey = button('浏览器生成 Ed25519 密钥对', async () => {
+      if (editReason() || keyBusy || !authorized() || !window.HAOSKeyGen) return;
+      keyBusy = true; syncButtons();
+      try {
+        const pair = await window.HAOSKeyGen.generateEd25519(keyComment.value);
+        if (!live()) return;
+        const blob = new Blob([pair.privateKey], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = node('a'); a.href = url; a.download = `haos-rock5b-ed25519-${Date.now()}.key`;
+        document.body.append(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        addKeys.value = appendKeyLine(addKeys.value, pair.publicKey);
+        invalidate();
+        execution.replaceChildren(note(`已在浏览器生成 Ed25519 密钥对（指纹 ${pair.fingerprint}）：私钥已下载到本地文件，仅此一次，不会发送到管理器；请将私钥保存到安全 SSH 客户端，公钥随下方事务提交。`, 'warning'));
+        announce('已在浏览器生成密钥对，私钥已下载到本地。');
+      } catch (error) { if (live()) execution.replaceChildren(note(`密钥生成失败：${error.message}`, 'danger')); }
+      finally { keyBusy = false; if (live()) syncButtons(); }
+    }, '', true);
+    keyUpload.addEventListener('change', async () => {
+      const file = keyUpload.files?.[0]; keyUpload.value = '';
+      if (!file || editReason() || keyBusy || !authorized()) return;
+      if (file.size > 65536) { execution.replaceChildren(note('公钥文件超过 64 KiB；仅接受 OpenSSH 公钥文本。', 'danger')); return; }
+      keyBusy = true; syncButtons();
+      try {
+        const content = await file.text();
+        if (!live()) return;
+        const lines = content.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        const publicKey = /^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256)[ \t]+[A-Za-z0-9+/]+={0,2}(?:[ \t]+[^\r\n]*)?$/;
+        if (!lines.length || lines.some((line) => !publicKey.test(line) || /PRIVATE[ \t]+KEY/i.test(line))) throw new Error('文件不是逐行 OpenSSH 公钥；不接收私钥、密码或带选项的 authorized_keys。');
+        addKeys.value = lines.reduce((value, line) => appendKeyLine(value, line), addKeys.value);
+        invalidate();
+        execution.replaceChildren(note(`已从 ${file.name} 读入 ${lines.length} 条公钥；未读取私钥，请预览差异后再应用。`));
+      } catch (error) { if (live()) execution.replaceChildren(note(`公钥文件读取失败：${error.message}`, 'danger')); }
+      finally { keyBusy = false; if (live()) syncButtons(); }
+    });
     function renderEvidence(resetInputs = false) {
       summary.replaceChildren(statusBadge(snapshot.status), kv([['环境', snapshot.fixture === true ? '隔离 fixture · 非实机' : '生产 / 非 fixture'], ['当前启用', typeof snapshot.enabled === 'boolean' ? snapshot.enabled ? '启用' : '停用' : 'N/A'], ['当前端口', snapshot.port], ['监听端口（快照）', list(snapshot.listening_ports).join(' / ') || '无监听 / 未提供'], ['持久配置启用', typeof snapshot.configured?.enabled === 'boolean' ? snapshot.configured.enabled ? '启用' : '停用' : 'N/A'], ['持久配置端口', snapshot.configured?.port], ['认证方式', '仅公钥认证；不开放密码登录'], ['快照原因', snapshot.reason]]));
       if (S.ssh.needsRefresh) summary.append(note('以上仍是旧快照。事务响应不是运行状态回读，请手动刷新。', 'warning'));
@@ -1357,7 +1654,7 @@
     // SSH broker calls return synchronously; bypass generic Tasks so one-time codes
     // cannot enter task parameters/results. Never retry a mutation automatically.
     async function request(operation, params) {
-      if (!authorized() || !['ssh.snapshot', 'ssh.preview', 'ssh.apply', 'ssh.rollback', 'demo.sshproof'].includes(operation) || (operation === 'demo.sshproof' && !S.demo)) throw new Error('SSH 操作未获授权。');
+      if (!authorized() || !['ssh.snapshot', 'ssh.preview', 'ssh.apply', 'ssh.rollback', 'ssh.confirm_disable', 'demo.sshproof'].includes(operation) || (operation === 'demo.sshproof' && !S.demo)) throw new Error('SSH 操作未获授权。');
       const response = await api('/api/action', 'POST', { operation, params });
       if (!response.result || typeof response.result !== 'object' || Array.isArray(response.result)) throw new Error('SSH 响应缺少同步 result；执行状态未知，请手动刷新。');
       return response.result;
@@ -1369,6 +1666,15 @@
       const value = node('pre', 'result-code', confirmationCode); value.tabIndex = 0;
       value.setAttribute('aria-label', '本阶段一次性 SSH 确认码');
       codeView.append(note('本阶段确认码仅在本组件显示一次；刷新网页、离开页面或会话失效即清除，不可从任务历史找回。请勿粘贴到日志、URL 或任务参数。', 'warning'), value);
+      if (S.demo) return;
+      if (pending.phase === 'disable') {
+        codeView.append(note('停用确认不通过 SSH：在下方重新输入当前管理员密码并点击「确认停用 SSH」，确认成功后会撤销所有网页会话。'));
+      } else {
+        const command = node('pre', 'result-code', `haos-manager ssh-confirm --transaction ${pending.id} --code ${confirmationCode}`);
+        command.tabIndex = 0;
+        command.setAttribute('aria-label', '新 SSH 连接中的确认命令');
+        codeView.append(note('请先用本事务新增的公钥，从真实新 SSH 连接登录 22222 端口（网页终端、串口与旧连接都不满足），再在该连接执行下列固定确认工具；每阶段均需新的连接证明。', 'warning'), command);
+      }
     }
     const refresh = button('刷新SSH状态', async () => {
       if (!authorized() || busy) return;
@@ -1445,7 +1751,24 @@
       } catch { if (live()) { S.ssh.needsRefresh = true; execution.replaceChildren(note('模拟确认被拒绝或结果未知；确认码已清除，不自动重试。请刷新 SSH 状态。', 'danger')); } }
       finally { busy = false; if (live()) syncButtons(); }
     }, '', true) : null;
+    const confirmDisable = S.demo ? null : button('确认停用 SSH', async () => {
+      if (!authorized() || busy || rollbackAttempted || snapshot.fixture !== false || pending?.phase !== 'disable' || !confirmationCode || pending.id !== codeTransaction || pending.phase !== codePhase || !sshPassword.value) return;
+      const id = codeTransaction; const code = confirmationCode; const password = sshPassword.value;
+      busy = true; S.ssh.needsRefresh = true; clearCode(); syncButtons();
+      try {
+        const result = await request('ssh.confirm_disable', { transaction_id: id, code, password });
+        if (!live()) return;
+        if (result.ok === true && result.status === 'committed') {
+          if (result.transaction) { snapshot.last_transaction = result.transaction; pending = null; }
+          execution.replaceChildren(note('宿主明确报告停用已提交；所有网页会话已撤销，请重新登录并刷新 SSH 状态核对。'));
+          announce('SSH 停用已提交；会话已撤销。');
+        } else execution.replaceChildren(note(`停用确认未得到明确成功结论：${text(result.reason, '请刷新 SSH 状态核对，不自动重试')}。`, 'warning'));
+        renderEvidence();
+      } catch { if (live()) { S.ssh.needsRefresh = true; execution.replaceChildren(note('停用确认被拒绝或结果未知；不自动重试。请刷新 SSH 状态核对阶段与恢复结论。', 'danger')); } }
+      finally { sshPassword.value = ''; busy = false; if (live()) syncButtons(); }
+    }, 'danger-button', true);
     form.addEventListener('input', (event) => { if ([enabled, port, addKeys].includes(event.target)) invalidate(); });
+    sshPassword.addEventListener('input', syncButtons);
     enabled.addEventListener('change', invalidate);
     form.addEventListener('submit', async (event) => {
       event.preventDefault(); if (editReason()) return;
@@ -1472,13 +1795,15 @@
       } catch (error) { if (live()) previewOutput.replaceChildren(note(error.message, 'danger')); }
       finally { busy = false; if (live()) syncButtons(); }
     });
-    append(form, append(node('div', 'form-grid'), field('SSH 启用 / 停用', enabled), field('SSH 端口（1024–65535）', port), field('添加公钥（仅 public key，每行一条；不接收私钥或密码）', addKeys, 'full')), keysView,
-      note('readonly / protected 公钥不能直接勾选删除。救援钥替换必须先添加新公钥并完成新连接确认，再另起事务删除可删除的旧钥；CONFIG 等来源冲突由宿主拒绝，不能用混合增删绕过保护。', 'warning'), validation, reason,
+    append(form, append(node('div', 'form-grid'), field('SSH 启用 / 停用', enabled), field(S.demo ? 'SSH 端口（1024–65535）' : 'SSH 端口（生产固定 22222）', port), field('添加公钥（仅 public key，每行一条；不接收私钥或密码）', addKeys, 'full'), append(node('div', 'form-grid'), field('生成密钥注释', keyComment), field('或上传 .pub 公钥文件', keyUpload)), append(node('div', 'form-actions'), generateKey)), keysView,
+      note('readonly / protected 公钥不能直接勾选删除。救援钥替换必须先添加新公钥并完成新连接确认，再另起事务删除可删除的旧钥；CONFIG 等来源冲突由宿主拒绝，不能用混合增删绕过保护。浏览器生成的私钥只下载一次、不发送到管理器；请妥善保管私钥，仅在确认阶段用新公钥建立真实 SSH 连接。', 'warning'), validation, reason,
       append(node('div', 'form-actions'), preview, apply), previewOutput);
     if (writable(snapshot) && writable(latest())) {
       append(p, summary, form, node('h3', '', '事务 / 宿主回退状态'), transactions,
-        note(S.demo ? '模拟按钮仅调用 fixture 的内部新会话证明，不接收 SSH 密码或真实凭据；每阶段均需手动确认，非实机。' : '生产没有网页“新 SSH 确认”按钮。应从真实新 SSH 连接运行宿主固定确认工具；当前生产 SSH 写入暂未支持，确认路径禁用。不能用原连接或网页会话代替新连接证明。', 'warning'),
-        append(node('div', 'actions'), refresh, rollback, proof), execution, codeView);
+        note(S.demo ? '模拟按钮仅调用 fixture 的内部新会话证明，不接收 SSH 密码或真实凭据；每阶段均需手动确认，非实机。' : '生产没有网页“新 SSH 确认”按钮。启用 / 改钥须从真实新 SSH 连接运行 haos-manager ssh-confirm；停用须重新输入当前管理员密码并撤销所有网页会话。不能用原连接、网页终端或串口代替新连接证明。', 'warning'),
+        append(node('div', 'actions'), refresh, rollback, proof),
+        S.demo ? null : append(node('div', 'form-grid'), field('停用确认：重新输入当前管理员密码', sshPassword), append(node('div', 'form-actions'), confirmDisable)),
+        execution, codeView);
     } else {
       append(p, summary, note(`当前仅提供只读查看，不显示修改控件：${text(snapshot.reason, '后端未声明 SSH 写入可用')}`, 'warning'),
         node('h3', '', '事务 / 宿主回退状态'), transactions,
@@ -1566,6 +1891,51 @@
     devices.append(note('节点身份来自采集快照，有效性见顶部状态；动态发现 card / render 编号，节点存在不代表加速已通过。'));
     root.append(devices);
   }
+  function fanPanel(entries) {
+    const p = panel('系统风扇 · 档位监控与手动调整');
+    const cooling = entries.filter((d) => d.kind === 'fan' || d.kind === 'cooling');
+    p.append(cooling.length ? table(['冷却设备', '类型', '当前档位', '可调范围', '保护 / 说明'], cooling.map((d) => [
+      text(d.id), text(d.type),
+      typeof d.state === 'number' ? `${number(d.state, 0)} / ${text(d.max_state, 'N/A')}` : 'N/A',
+      d.readonly === false ? `${text(d.min_state ?? 0, '0')}–${text(d.max_state, 'N/A')} · 可手动` : '只读',
+      text(d.reason, '非风扇 cooling device')
+    ])) : empty('N/A · 后端未提供 cooling_device 风扇节点；不推测风扇状态。'));
+    const fan = cooling.find((d) => d.readonly === false && Number.isInteger(d.max_state) && Number.isInteger(d.min_state));
+    const out = node('div'); const exec = node('div');
+    const levels = fan ? Array.from({ length: fan.max_state - fan.min_state + 1 }, (_, i) => [String(fan.min_state + i), `档位 ${fan.min_state + i}${fan.min_state + i === 0 ? ' · 恢复自动调速' : ''}`]) : [];
+    const level = select(levels);
+    const form = node('form'); const reason = note('');
+    const preview = node('button', '', '预览风扇档位'); preview.type = 'submit';
+    let approved = null; let busy = false;
+    const allowed = () => !!fan && !!S.csrf && S.authenticated && !S.stateError;
+    const apply = button('应用手动档位', async () => {
+      if (!approved || Number(level.value) !== approved.level || Date.now() >= approved.expires) { invalidate(); return; }
+      const params = { service: 'fan', changes: { level: approved.level }, revision: approved.revision };
+      if (!await confirmAction('手动调整系统风扇档位', '将写入 /sys/class/thermal/cooling_device cur_state 并回读，重启后不保留。两线风扇无 RPM 传感器，PWM 不证明转动；低于 55 °C 时温控不会改写手动档位，超过 55 °C 后温控可能覆盖手动值；设为 0 恢复自动调速。', params)) return;
+      approved = null; apply.disabled = true; preview.disabled = true;
+      await runAt(exec, 'config.apply', params, '手动调整系统风扇档位');
+      await fetchState(true);
+    }, 'primary', true);
+    function invalidate() { approved = null; apply.disabled = true; out.replaceChildren(note('档位已变化或预览过期，必须重新预览。')); }
+    level.addEventListener('change', invalidate);
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault(); if (busy || !allowed() || !level.value) return;
+      const target = Number(level.value);
+      approved = null; busy = true; preview.disabled = true; apply.disabled = true;
+      const result = await runAt(out, 'config.preview', { service: 'fan', changes: { level: target } }, '风扇档位预览');
+      busy = false; preview.disabled = !allowed();
+      if (!result || target !== Number(level.value)) return;
+      const ok = result.ok === true && result.supported === true && result.readonly === false && result.service === 'fan'
+        && typeof result.revision === 'string' && /^[a-f0-9]{64}$/.test(result.revision) && result.changes?.level === target;
+      out.prepend(note(ok ? `可执行 · 当前档位 ${text(result.current, 'N/A')} → ${target} / ${text(result.max_state, 'N/A')}。${text(result.reason, '')}` : `调整禁用：${text(result.reason, '后端未声明可写风扇设备')}`, ok ? '' : 'warning'));
+      approved = ok ? { level: target, revision: result.revision, expires: Date.now() + 300000 } : null;
+      apply.disabled = !approved || !allowed();
+    });
+    append(form, append(node('div', 'form-grid'), field('手动档位（0 恢复自动）', level)), reason, append(node('div', 'form-actions'), preview, apply), out, exec);
+    reason.textContent = fan ? `已识别 ${fan.id} (${text(fan.type)})；后端按板级 pwm-fan 温控合同回读。${text(fan.reason, '')}` : '未发现可手动调整的 pwm-fan cooling device；手动写入保持禁用。';
+    p.append(form);
+    return p;
+  }
   function renderHardware(root) {
     const labels = ['全部', 'CPU', 'GPU', 'NPU', 'MPP / VPU', 'RGA', '温控'];
     root.append(tabs(labels, S.hardwareTab, (tab) => { S.hardwareTab = tab; renderPage(); }));
@@ -1576,8 +1946,9 @@
     devices.append(visible.length ? table(['设备身份', '类型', 'governor', '当前频率', '频率范围 / 可用值', '状态 / 原因'], visible.map((d) => [d.id, text(d.kind), text(d.governor), d.kind === 'cpu' ? `${number(d.current_khz, 0)} kHz` : d.kind === 'devfreq' ? `${number(metricReading({ value: d.current_hz, unit: 'Hz' }).value)} MHz` : 'N/A', d.kind === 'cpu' ? `${number(d.min_khz, 0)}–${number(d.max_khz, 0)} kHz · 可用 ${text(d.available_frequencies)} · ${text(d.available_governors)}` : text(d.available_frequencies), `${d.readonly === false ? '运行时能力' : '只读'} · ${text(d.reason)}`])) : empty('N/A · 未提供该类参数设备清单；不代表监控节点不存在。'));
     root.append(devices);
     const tuning = panel('参数与统计开关 · 与监控隔离');
-    append(tuning, note('两线风扇没有 RPM 传感器，PWM 不证明转动；NPU 各核心、MPP 各引擎、RGA 各调度器分别展示。GPU 没有整设备 busy 来源时利用率 N/A。'), note('CPU 运行时写入仅在隔离 fixture 中可用；生产后端已在边界禁用 CPU 写入（持久恢复与板端验收未完成），网页不暴露生产 CPU 写入口。GPU / devfreq / 风扇 / MPP interval / Panthor profiling 写入仍只读，不更改热保护。', 'warning'), button('GPU / 风扇 / MPP 写入 · 只读', null, '', true));
+    append(tuning, note('两线风扇没有 RPM 传感器，PWM 不证明转动；NPU 各核心、MPP 各引擎、RGA 各调度器分别展示。GPU 没有整设备 busy 来源时利用率 N/A。'), note('CPU 运行时写入仅在隔离 fixture 中可用；生产后端已在边界禁用 CPU 写入（持久恢复与板端验收未完成），网页不暴露生产 CPU 写入口。GPU / devfreq / MPP interval / Panthor profiling 写入仍只读，不更改热保护。', 'warning'), button('GPU / devfreq / MPP 写入 · 只读', null, '', true));
     root.append(tuning);
+    if (['全部', '温控'].includes(S.hardwareTab)) root.append(fanPanel(entries));
     if (['全部', 'CPU'].includes(S.hardwareTab)) root.append(cpuEditor(entries));
   }
   function cpuEditor(entries) {
@@ -1642,7 +2013,7 @@
     const metrics = S.metrics?.metrics.filter(hardwareMatches) || [];
     const rows = metrics.map((m) => {
       const reason = metricReason(m); const reading = metricReading(m); const row = node('tr');
-      [append(node('div'), node('span', '', metricTitle(m)), node('span', 'mono', m.id), node('span', 'muted mono', text(m.device, '设备未提供'))), `${reason ? 'N/A' : number(reading.value)} ${reading.unit}`, reason || '有效采样', text(m.source, 'N/A · 来源未提供'), time(S.metrics.sample_time)].forEach((v) => row.append(append(node('td'), v instanceof Node ? v : node('span', '', v))));
+      [append(node('div'), node('span', '', metricTitle(m)), node('span', 'mono', m.id), node('span', 'muted mono', text(m.device, '设备未提供'))), `${reason ? 'N/A' : `${number(reading.value)}${reading.unit ? ` ${reading.unit}` : ''}`}`, reason || '有效采样', text(m.source, 'N/A · 来源未提供'), time(S.metrics.sample_time)].forEach((v) => row.append(append(node('td'), v instanceof Node ? v : node('span', '', v))));
       return row;
     });
     if (!rows.length) { const row = node('tr'); const cell = node('td', '', `N/A · ${metricReason(null)}`); cell.colSpan = 5; row.append(cell); rows.push(row); }
@@ -1670,6 +2041,8 @@
     if (dockerAvailable() === false || c.status === 'unavailable') return 'N/A · Docker 不可达';
     const validStatus = r.status === 'ok' || (r.status === 'warming' && !key.endsWith('_per_second') && key !== 'cpu_percent');
     if (!validStatus || typeof value !== 'number' || !Number.isFinite(value) || value < 0) return `N/A · ${text(r.reason, '未提供有效资源采样')}`;
+    if (unit === 'bytes') return bytesLabel(value);
+    if (unit === 'bytes/s') return `${bytesLabel(value)}/s`;
     return `${number(value, key === 'cpu_percent' || key.endsWith('_per_second') ? 1 : 0)} ${unit}`;
   }
   function containerResources(c) {
@@ -1681,7 +2054,7 @@
   }
   function haAllowed(service, target, act) {
     if (!service || S.stateError || service.disabled === true || service.readonly === true) return false;
-    const fixed = target === 'core' ? ['info', 'check', 'start', 'stop', 'restart', 'update', 'options'] : target === 'supervisor' ? ['info', 'restart', 'update'] : [];
+    const fixed = target === 'core' ? ['info', 'check', 'start', 'stop', 'restart', 'update', 'options'] : target === 'supervisor' ? ['info', 'restart', 'update', 'repair'] : [];
     return fixed.includes(act) && capabilities(service).includes(act);
   }
   function renderContainers(root) {
@@ -1843,7 +2216,7 @@
       finally {
         if (S.addons.at === null) S.addons.at = Date.now();
         S.addons.busy = false;
-        if (addons.isConnected) { drawAddons(); syncAddon(); }
+        if (addons.isConnected) { drawAddons(); syncAddon(); drawOfficial(); }
         else if (S.page === 'containers' && S.authenticated) renderPage();
       }
     }
@@ -1868,8 +2241,52 @@
     }, 'primary');
     addonSelect.addEventListener('change', syncAddon); addonAct.addEventListener('change', syncAddon); addonLines.addEventListener('input', syncAddon); addonVersion.addEventListener('input', syncAddon); addonInstall.addEventListener('input', syncAddon);
     append(addons, note('加载项清单与操作仅通过官方 HA CLI；运行中的对应容器可直接进入终端并预选，不读取或修改 addon options，不通过 Docker 启停受管容器。安装/卸载与版本选择在 CLI 能力不足时会只读拒绝。'), append(node('div', 'toolbar'), addonLoad), addonOut, addonTable, append(node('div', 'toolbar'), field('已安装加载项', addonSelect), field('操作', addonAct), field('新加载项 slug（install）', addonInstall), field('版本（可选，仅 update）', addonVersion), field('日志行数（1–500）', addonLines, 'compact')), addonReason, addonSubmit, addonResult);
-    drawAddons(); syncAddon(); root.append(addons);
+    const official = panel('官方版本选择 · 受管 Core / Supervisor / Add-ons');
+    const officialOut = node('div'); const officialTable = node('div');
+    const officialLoad = button('读取官方版本', loadOfficial);
+    let officialBusy = false;
+    const officialAllowed = () => !!S.csrf && S.authenticated && !S.stateError;
+    const canPinCoreVersion = () => target.value === 'core' && act.value === 'update' && haAllowed(serviceMatch('core'), 'core', 'update') && Array.isArray(serviceMatch('core')?.capabilities) && serviceMatch('core').capabilities.includes('version');
+    const updateFlag = (v) => v === true ? '有可用更新' : v === false ? '无' : '未提供';
+    function drawOfficial() {
+      const r = obj(S.official.result); const core = obj(r.core); const supervisor = obj(r.supervisor); const osInfo = obj(r.os);
+      const coreLatest = text(core.version_latest, '');
+      const rows = [
+        ['Home Assistant Core', 'core', text(core.version), coreLatest, updateFlag(core.update_available),
+          coreLatest && CORE_VERSION.test(coreLatest) && canPinCoreVersion()
+            ? button('填入 Core 更新版本', () => { target.value = 'core'; act.value = 'update'; version.value = coreLatest; sync(); version.focus(); }, 'small-button')
+            : node('span', 'muted', '只读（CLI 未声明 --version 或未授权）')],
+        ['Supervisor', 'supervisor', text(supervisor.version), text(supervisor.version_latest), updateFlag(supervisor.update_available),
+          node('span', 'muted', '仅官方渠道更新，不支持任意版本')],
+        ['Home Assistant OS', 'os', text(osInfo.version), text(osInfo.version_pending, '无'), '—',
+          node('span', 'muted', '宿主 OS 使用独立 OTA 入口')]
+      ];
+      list(r.addons).forEach((item) => {
+        const slug = text(item.slug, ''); const latest = text(item.version_latest, '');
+        const installed = addonRows.some((row) => row.slug === slug);
+        rows.push([text(item.name, slug), slug, text(item.version), latest, updateFlag(item.update_available),
+          latest && installed && addonAvailable()
+            ? button('填入加载项更新版本', () => { addonAct.value = 'update'; addonSelect.value = slug; addonVersion.value = latest; syncAddon(); addonVersion.focus(); }, 'small-button')
+            : node('span', 'muted', installed ? '请先核对加载项操作能力' : '未安装')]);
+      });
+      officialTable.replaceChildren(rows.length ? table(['受管对象', '标识', '当前版本', '官方版本 / 待生效', '更新标记', '选用'], rows) : empty('尚未读取官方版本；点击「读取官方版本」按官方 ha core/addons/supervisor/os info 获取。'));
+    }
+    async function loadOfficial() {
+      if (officialBusy || !officialAllowed()) return;
+      officialBusy = true; officialLoad.disabled = true;
+      officialOut.replaceChildren(note('正在通过官方 HA CLI 读取版本；等待宿主任务结果，不会自动重试。'));
+      try {
+        const result = await action('official.versions', {}, '读取官方版本');
+        if (!result || result.ok !== true) throw new Error('官方版本读取失败或未返回有效结果。');
+        S.official.result = result; S.official.at = Date.now(); S.official.error = '';
+        officialOut.replaceChildren(note(`官方来源：${text(result.source, 'public HA CLI')} · ${time(S.official.at)} · ${text(result.reason, '')}`));
+      } catch (error) { S.official.error = error.message; officialOut.replaceChildren(note(error.message, 'danger')); }
+      finally { officialBusy = false; officialLoad.disabled = !officialAllowed(); drawOfficial(); }
+    }
+    append(official, note('版本直接读取官方 ha core/addons/supervisor/os info 的 version_latest；选用后仅填入上方对应更新表单，仍须经既有能力检查与二次确认。独立容器不按此处版本自动拉取可变镜像 tag，仍须本地已批准 ARM64 digest。'), append(node('div', 'toolbar'), officialLoad), officialOut, officialTable);
+    drawAddons(); syncAddon(); drawOfficial(); root.append(addons, official);
     if (!S.addons.at && addonAvailable()) loadAddons();
+    if (!S.official.at && officialAllowed()) loadOfficial();
   }
   function renderContainerDetail(destination, c) {
     const kind = containerClass(c); const id = text(c.id, '');
@@ -1981,11 +2398,26 @@
   function renderDisks(root) {
     const p = panel('磁盘 / 分区 / 挂载');
     const entries = Array.isArray(S.state?.disks) ? S.state.disks : [];
-    p.append(entries.length ? table(['设备标识', '挂载点', '容量 / 可用（字节）', 'inode（后端字段 / 数量）', '保护 / 原因'], entries.map((d) => {
+    p.append(entries.length ? table(['设备标识', '挂载点', '容量 / 可用', 'inode（后端字段 / 数量）', '保护 / 原因'], entries.map((d) => {
       const inodes = Object.entries(d).filter(([key]) => /inode/i.test(key));
-      return [d.id, d.mount, `${number(d.total_bytes, 0)} / ${number(d.free_bytes, 0)}`, inodes.length ? inodes.map(([key, value]) => `${key}: ${typeof value === 'number' && Number.isFinite(value) && value >= 0 ? number(value, 0) : 'N/A · 未提供有效数值'}`).join(' · ') : 'N/A · 当前快照未提供 inode 采样', text(d.reason, '文件系统只读；不提供格式化或卷删除')];
+      return [d.id, d.mount, `${bytesLabel(d.total_bytes)} / ${bytesLabel(d.free_bytes)}`, inodes.length ? inodes.map(([key, value]) => `${key}: ${typeof value === 'number' && Number.isFinite(value) && value >= 0 ? number(value, 0) : 'N/A · 未提供有效数值'}`).join(' · ') : 'N/A · 当前快照未提供 inode 采样', text(d.reason, '文件系统只读；不提供格式化或卷删除')];
     })) : empty('N/A · 未提供挂载数据，不推测容量或健康状态。'));
-    root.append(p);
+    const official = panel('官方 swap / 数据盘只读汇总');
+    const officialOut = node('div');
+    const officialLoad = button('读取官方存储信息', async () => {
+      if (!S.authenticated || !S.csrf) return;
+      officialLoad.disabled = true;
+      officialOut.replaceChildren(note('正在读取官方 ha os config swap info / ha os datadisk list / ha host disks usage…'));
+      try {
+        const result = await action('diagnostics.read', { section: 'storage' }, '官方存储信息');
+        const data = obj(result?.data);
+        officialOut.replaceChildren(resultBlock(result), note('仅只读展示官方 HA CLI 返回的 swap、数据盘与磁盘用量，不执行格式化、挂载或卷变更。'));
+        if (result?.ok === true) officialOut.append(node('pre', 'result-code', safeJSON({ swap_official: data.swap_official, datadisk: data.datadisk, usage: data.usage }, 65536)));
+      } catch (error) { officialOut.replaceChildren(note(error.message, 'danger')); }
+      finally { officialLoad.disabled = !S.authenticated || !S.csrf; }
+    }, 'primary');
+    official.append(note('官方 swap / 数据盘状态与本地 statvfs 容量相互独立；任一来源不可用按 N/A 降级。'), append(node('div', 'toolbar'), officialLoad), officialOut);
+    root.append(p, official);
     const occupancy = panel('占用分类 / SMART'); occupancy.append(note('N/A · 后端快照未提供占用分类或 SMART 健康数据；容量与 inode 仅按实际返回字段展示，不推断磁盘健康。')); root.append(occupancy);
     const clean = panel('安全清理 · 选择明确 ID → 预览 → 确认');
     clean.append(note('仅已接管且停止的独立容器。后端 disk.preview 要求 1–32 个明确完整 ID；空数组不是发现候选接口。预览返回的 ids / token 才是可执行范围，不删除卷、镜像、日志、HA 数据或回退资产。', 'warning'));
@@ -2012,7 +2444,7 @@
       const allowed = result.ok === true && validToken(result.token) && Array.isArray(result.ids) && JSON.stringify(result.ids) === JSON.stringify(ids) && typeof result.ttl === 'number' && result.ttl > 0;
       approved = allowed ? { token: result.token, ids: result.ids.slice(), expires: Date.now() + result.ttl * 1000 } : null;
       apply.disabled = !approved || !S.csrf;
-      output.prepend(note(allowed ? `后端已核验 ${result.ids.length} 个固定对象 · 预计 ${number(result.estimated_bytes, 0)} 字节 · 有效 ${result.ttl} 秒。选择改变必须重新预览。` : `清理禁用：${text(result.reason, '预览未返回有效 token / ids / ttl')}`, allowed ? '' : 'warning'));
+      output.prepend(note(allowed ? `后端已核验 ${result.ids.length} 个固定对象 · 预计 ${bytesLabel(result.estimated_bytes)} · 有效 ${result.ttl} 秒。选择改变必须重新预览。` : `清理禁用：${text(result.reason, '预览未返回有效 token / ids / ttl')}`, allowed ? '' : 'warning'));
     }, 'primary', true);
     function invalidate() {
       approved = null; apply.disabled = true;
@@ -2116,7 +2548,7 @@
   }
   function diagnosticsPanel() {
     const p = panel('系统诊断 · 原生只读');
-    const section = select([['overview', '总览（HA CLI 信息）'], ['host', '宿主信息'], ['network', '网络信息'], ['resolution', '修复建议 / issues'], ['jobs', '后台任务'], ['supervisor', 'Supervisor'], ['core', 'Core'], ['storage', '存储 / swap / 启动槽']]);
+    const section = select([['overview', '总览（HA CLI 信息）'], ['host', '宿主信息'], ['network', '网络信息'], ['resolution', '修复建议 / issues'], ['jobs', '后台任务'], ['supervisor', 'Supervisor'], ['core', 'Core'], ['os', 'OS 信息 / 启动槽'], ['mounts', '挂载点'], ['time', '时间 / 时区'], ['storage', '存储 / swap / 启动槽']]);
     const out = node('div'); const read = button('读取诊断', async () => {
       if (!S.authenticated || !S.csrf) return;
       read.disabled = true; out.replaceChildren(note('正在读取公开 HA CLI 与宿主只读信息…'));

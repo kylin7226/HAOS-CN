@@ -60,7 +60,9 @@ def redact(value):
 class Runner:
     """Only internal fixed argv, no shell, inherited secrets, proxies or stdin."""
     BINARIES = {"/usr/bin/ha", "/usr/bin/systemctl", "/usr/bin/journalctl", "/usr/sbin/haos-rock5b-update",
-                "/sbin/ip", "/usr/bin/openssl", "/usr/bin/rauc"}
+                "/sbin/ip", "/usr/bin/openssl", "/usr/bin/rauc",
+                "/usr/sbin/fw_printenv", "/usr/bin/fw_printenv",
+                "/usr/sbin/fw_setenv", "/usr/bin/fw_setenv"}
     LIMIT = 1024 * 1024
 
     def __init__(self, fixture: bool = False):

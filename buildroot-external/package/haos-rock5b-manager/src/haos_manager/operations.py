@@ -28,6 +28,7 @@ from .containers import Containers, _gather
 from .files import FILE_MUTATIONS, FILE_OPERATIONS, Files
 from .hardware import Hardware
 from .ssh import SSH
+from .ssh_live import LiveSSH
 from .host import Host, Rejected, Runner, Store, fields, integer, readonly, redact, text
 
 
@@ -47,7 +48,15 @@ class Operations:
         ("host", "shutdown"): ["/usr/bin/ha", "host", "shutdown", "--no-progress", "--raw-json"],
         ("network", "info"): ["/usr/bin/ha", "network", "info", "--no-progress", "--raw-json"],
         ("resolution", "info"): ["/usr/bin/ha", "resolution", "info", "--no-progress", "--raw-json"],
+        ("resolution", "healthcheck"): ["/usr/bin/ha", "resolution", "healthcheck", "--no-progress", "--raw-json"],
+        ("os", "info"): ["/usr/bin/ha", "os", "info", "--no-progress", "--raw-json"],
+        ("os", "swap_info"): ["/usr/bin/ha", "os", "config", "swap", "info", "--no-progress", "--raw-json"],
+        ("os", "datadisk_list"): ["/usr/bin/ha", "os", "datadisk", "list", "--no-progress", "--raw-json"],
+        ("host", "disks_usage"): ["/usr/bin/ha", "host", "disks", "usage", "--no-progress", "--raw-json"],
+        ("mounts", "info"): ["/usr/bin/ha", "mounts", "info", "--no-progress", "--raw-json"],
+        ("time", "info"): ["/usr/bin/ha", "time", "info", "--no-progress", "--raw-json"],
         ("jobs", "info"): ["/usr/bin/ha", "jobs", "info", "--no-progress", "--raw-json"],
+        ("supervisor", "repair"): ["/usr/bin/ha", "supervisor", "repair", "--no-progress", "--raw-json"],
     }
     UNITS = {"supervisor": "haos-supervisor.service", "docker": "docker.service",
              "ssh": "dropbear.service", "ntp": "systemd-timesyncd.service"}
@@ -58,9 +67,10 @@ class Operations:
             "ssh": ["/usr/bin/journalctl", "--no-pager", "--output=short-iso", "--unit=dropbear.service"],
             "journal": ["/usr/bin/journalctl", "--no-pager", "--output=short-iso"],
             "manager": ["/usr/bin/journalctl", "--no-pager", "--output=short-iso", "--unit=haos-manager.service", "--unit=haos-manager-broker.service"]}
-    MUTATIONS = {"config.apply", "ssh.apply", "ssh.rollback", "container.adopt", "container.action", "container.rebuild",
+    MUTATIONS = {"config.apply", "ssh.apply", "ssh.confirm_disable", "ssh.rollback", "container.adopt", "container.action", "container.rebuild",
                  "container.rollback", "disk.clean", "inventory.refresh", "ota.check", "ota.install", "ota.url_install",
-                 "backups.create", "backups.restore", "backups.remove", "service.action", "host.power",
+                 "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "slots.switch",
+                 "network.apply", "network.confirm", "repair.check", "repair.apply",
                  "manager.credentials", "manager.listener"} | FILE_MUTATIONS
     BACKUP_SLUG = r"[a-z0-9][a-z0-9_-]{0,79}"
     SERVICE_UNITS = {"docker", "ssh", "ntp"}
@@ -72,6 +82,7 @@ class Operations:
     OTA_BINARY = "/usr/sbin/haos-rock5b-update"
     MANAGER_VERSION = "0.1.0"
     SUPERVISOR_RESTART_WAIT = 20
+    NETWORK_ROLLBACK_SECONDS = 120
 
     def __init__(self, state_dir: Path, fixture: bool = False):
         if type(fixture) is not bool:
@@ -81,7 +92,7 @@ class Operations:
         self.runner = Runner(fixture)
         self.store = Store(self.state_dir, fixture)
         self.host = Host(fixture)
-        self.ssh = SSH(self.store, fixture)
+        self.ssh = SSH(self.store, fixture) if fixture else LiveSSH(self.store)
         self.hardware = Hardware(fixture)
         self.containers = Containers(self.store, fixture)
         self.containers.inventory_source = self._inventory_sources
@@ -93,6 +104,8 @@ class Operations:
         self._ha_lock = asyncio.Lock()
         self._ui_previews = {}
         self._scenario = "normal"
+        self._network_pending = None
+        self._network_previews = {}
 
     async def _cli_data(self, argv, timeout=5):
         output = await self.runner.run(argv, timeout=timeout)
@@ -138,7 +151,7 @@ class Operations:
         if key not in self._cli_capabilities:
             help_text = await self.runner.run(["/usr/bin/ha", target, action, "--help"], timeout=3)
             self._cli_capabilities[key] = bool(re.search(
-                rf"(?m)^\s*(?:-[A-Za-z],\s*)?--{re.escape(option)}\s+(?:string|uint32|bool)\b", help_text))
+                rf"(?m)^\s*(?:-[A-Za-z],\s*)?--{re.escape(option)}\s+(?:string(?:Array)?|uint32|bool)\b", help_text))
         return self._cli_capabilities[key]
 
     async def _managed_state(self, target, data, slug=None):
@@ -373,8 +386,11 @@ class Operations:
             if target == "host" and action in {"reboot", "shutdown"}:
                 return {"ok": True, "fixture": True, "target": target, "action": action, "status": "accepted",
                         "reason": "fixture only; host connection would drop in production"}
-            if target in {"host", "network", "resolution", "jobs"} and action == "info":
+            if target in {"host", "network", "resolution", "jobs", "os", "time", "mounts"} and action in {"info", "list", "healthcheck"}:
                 return {"ok": True, "fixture": True, "target": target, "action": action, "data": {"fixture": True, "target": target}}
+            if target == "supervisor" and action == "repair":
+                return {"ok": True, "fixture": True, "target": target, "action": action, "status": "accepted",
+                        "reason": "fixture only; no host Supervisor repair executed"}
             if target == "addons" and action in {"install", "uninstall"}:
                 return {"ok": True, "fixture": True, "target": target, "action": action,
                         "data": {"slug": slug, "state": "started" if action == "install" else "removed"}}
@@ -650,30 +666,37 @@ class Operations:
     async def _diagnostics(self, params):
         fields(params, {"section"}, {"section"})
         section = text(params["section"], r"[a-z]+", 24)
-        sections = {"host", "network", "resolution", "jobs", "supervisor", "core", "storage", "overview"}
+        sections = {"host", "network", "resolution", "jobs", "supervisor", "core", "storage", "overview",
+                    "os", "mounts", "time"}
         if section not in sections:
             raise Rejected("unsupported diagnostics section")
         if self.fixture:
             return {"ok": True, "fixture": True, "section": section, "data": {"fixture": True, "section": section}}
-        targets = [section] if section != "overview" else ["host", "network", "resolution", "jobs", "supervisor", "core"]
+        targets = [section] if section != "overview" else ["host", "network", "resolution", "jobs", "supervisor", "core", "os", "mounts", "time"]
         data = {}
         async def fetch(name):
             if name == "storage":
                 return await self._storage_diagnostics()
+            if name == "resolution":
+                return await self._diagnostic_cli("resolution", "info")
             argv = self.HA_ACTIONS.get((name, "info"))
             if argv is None:
                 return {"unavailable": True}
-            try:
-                return self._safe_ha(await self._cli_data(argv, timeout=6))
-            except (Rejected, TimeoutError, OSError, KeyError, TypeError):
-                return {"unavailable": True, "reason": f"public {name} info unavailable"}
+            return await self._diagnostic_cli(name, "info", argv)
         results = await _gather(*(fetch(name) for name in targets))
         for name, value in zip(targets, results):
             data[name] = value
         return {"ok": True, "section": section, "data": data}
 
+    async def _diagnostic_cli(self, name, action, argv=None):
+        try:
+            return self._safe_ha(await self._cli_data(argv or self.HA_ACTIONS[(name, action)], timeout=6))
+        except (Rejected, TimeoutError, OSError, KeyError, TypeError):
+            return {"unavailable": True, "reason": f"public {name} {action} unavailable"}
+
     async def _storage_diagnostics(self):
-        result = {"swap": None, "filesystems": {}, "boot_slots": None, "host": None}
+        result = {"swap": None, "filesystems": {}, "boot_slots": None, "host": None,
+                  "swap_official": None, "datadisk": None, "usage": None, "mounts": None}
         try:
             with Path("/proc/swaps").open() as stream:
                 lines = stream.read(8192).splitlines()
@@ -684,7 +707,9 @@ class Operations:
             try:
                 info = os.statvfs(mount)
                 total, free = info.f_blocks * info.f_frsize, info.f_bavail * info.f_frsize
-                result["filesystems"][mount] = {"total": total, "free": free, "used": max(0, total - free)}
+                used = max(0, total - free)
+                result["filesystems"][mount] = {"total": total, "free": free, "used": used,
+                                                 "used_percent": round(used / total * 100, 1) if total > 0 else None}
             except OSError:
                 result["filesystems"][mount] = {"unavailable": True}
         try:
@@ -693,10 +718,11 @@ class Operations:
                 result["boot_slots"] = slots.get("slots")
         except (Rejected, OSError, TimeoutError, ValueError, TypeError):
             pass
-        try:
-            result["host"] = self._safe_ha(await self._cli_data(self.HA_ACTIONS[("host", "info")], timeout=6))
-        except (Rejected, OSError, TimeoutError, ValueError, TypeError):
-            pass
+        result["host"] = await self._diagnostic_cli("host", "info")
+        result["swap_official"] = await self._diagnostic_cli("os", "swap_info")
+        result["datadisk"] = await self._diagnostic_cli("os", "datadisk_list")
+        result["usage"] = await self._diagnostic_cli("host", "disks_usage")
+        result["mounts"] = await self._diagnostic_cli("mounts", "info")
         return result
 
     @staticmethod
@@ -989,15 +1015,161 @@ class Operations:
                          "dns": dns, "source": "ip -json address"})
         return rows
 
-    async def _slot(self):
-        # Read-only RAUC status; the booted slot schema is not board-verified, so
-        # any unexpected shape degrades to N/A rather than a guessed slot.
+    @staticmethod
+    def _fw_tool(kind):
+        candidates = ("/usr/sbin/fw_printenv", "/usr/bin/fw_printenv") if kind == "get" else (
+            "/usr/sbin/fw_setenv", "/usr/bin/fw_setenv")
+        for candidate in candidates:
+            if Path(candidate).is_file():
+                return candidate
+        return None
+
+    async def _rauc_status(self):
+        raw = json.loads(await self.runner.run(["/usr/bin/rauc", "status", "--output-format=json"], timeout=5))
+        if not isinstance(raw, dict):
+            raise Rejected("RAUC status schema unavailable")
+        slots, booted = [], None
+        for item in raw.get("slots", [])[:16]:
+            if not isinstance(item, dict) or len(item) != 1:
+                continue
+            name, info = next(iter(item.items()))
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", name) or not isinstance(info, dict):
+                continue
+            entry = {"name": name}
+            for key in ("class", "state", "boot_status", "bootname", "device"):
+                value = info.get(key)
+                if isinstance(value, str) and len(value) <= 128:
+                    entry[key] = value
+            if entry.get("state") == "booted" and entry.get("bootname") in ("A", "B"):
+                booted = entry["bootname"]
+            slots.append(entry)
+        raw_booted = raw.get("booted")
+        if booted is None and isinstance(raw_booted, str):
+            match = re.search(r"(?:^|[^A-Za-z])([AB])(?:\s*\)|$)", raw_booted)
+            if match:
+                booted = match.group(1)
+        compatible = raw.get("compatible")
+        primary = raw.get("boot_primary")
+        boot_status = raw.get("boot_status")
+        return {"compatible": compatible if isinstance(compatible, str) and len(compatible) <= 128 else None,
+                "booted": booted,
+                "booted_raw": raw_booted if isinstance(raw_booted, str) and len(raw_booted) <= 128 else None,
+                "boot_primary": primary if isinstance(primary, str) and len(primary) <= 64 else None,
+                "boot_status": boot_status if isinstance(boot_status, str) and len(boot_status) <= 32 else None,
+                "slots": slots}
+
+    async def _uboot_bootstate(self):
+        tool = self._fw_tool("get")
+        if tool is None:
+            return {"available": False, "order": None, "attempts": {}, "marked_good": False}
+        async def read(name):
+            try:
+                return (await self.runner.run([tool, "-n", name], timeout=5)).strip()
+            except (Rejected, OSError, TimeoutError):
+                return None
+        order, left_a, left_b = await _gather(read("BOOT_ORDER"), read("BOOT_A_LEFT"), read("BOOT_B_LEFT"))
+        attempts = {}
+        for slot, value in (("A", left_a), ("B", left_b)):
+            if isinstance(value, str) and re.fullmatch(r"[0-9]{1,2}", value):
+                attempts[slot] = int(value)
+        return {"available": bool(attempts),
+                "order": order if isinstance(order, str) and re.fullmatch(r"[AB](?:\s+[AB])?", order) else None,
+                "attempts": attempts, "marked_good": False}
+
+    async def _os_info(self):
         try:
-            data = json.loads(await self.runner.run(["/usr/bin/rauc", "status", "--output-format=json"], timeout=5))
+            data = await self._cli_data(self.HA_ACTIONS[("os", "info")], timeout=6)
+        except (Rejected, OSError, TimeoutError, ValueError, TypeError):
+            return {"unavailable": True, "reason": "public ha os info unavailable"}
+        def safe(value, limit=128):
+            return value if isinstance(value, str) and len(value) <= limit else None
+        slots = []
+        for item in (data.get("boot_slots") if isinstance(data.get("boot_slots"), list) else [])[:8]:
+            if isinstance(item, dict):
+                slots.append({key: safe(item.get(key), 64) for key in ("bootname", "state", "status", "version")})
+        return {"version": safe(data.get("version")), "version_pending": safe(data.get("version_pending")),
+                "channel": safe(data.get("channel"), 32), "boot_slots": slots}
+
+    async def _slots_status(self):
+        status = await self._rauc_status()
+        uboot = await self._uboot_bootstate()
+        os_info = await self._os_info()
+        booted = status["booted"]
+        uboot["marked_good"] = bool(booted and uboot["attempts"].get(booted) == 3)
+        try:
+            await self.ota_runner.run([self.OTA_BINARY, "ready"], timeout=10)
+            ready, ready_reason = True, "RAUC 空闲、当前槽已 mark-good、无待重启更新，允许切换"
+        except (Rejected, OSError, TimeoutError):
+            ready, ready_reason = False, "现有宿主更新门禁未通过（RAUC 忙、当前槽未 mark-good 或已有待重启更新）"
+        return {"ok": True, "fixture": False, "status": status, "uboot": uboot, "os_info": os_info,
+                "switch_ready": ready, "switch_reason": ready_reason,
+                "reason": "只读读取 RAUC、U-Boot 与 ha os info 启动状态；切换会调用公开 HA CLI 重启宿主"}
+
+    @staticmethod
+    def _slots_fixture():
+        return {"ok": True, "fixture": True,
+                "status": {"compatible": "haos-rock5b", "booted": "A", "booted_raw": "A",
+                           "boot_primary": "kernel.0", "boot_status": "good",
+                           "slots": [{"name": "kernel.0", "class": "kernel", "state": "booted",
+                                      "boot_status": "good", "bootname": "A"},
+                                     {"name": "kernel.1", "class": "kernel", "state": "inactive",
+                                      "boot_status": "good", "bootname": "B"}]},
+                "uboot": {"available": True, "order": "A B", "attempts": {"A": 3, "B": 3}, "marked_good": True},
+                "os_info": {"version": "18.5.0.3", "version_pending": None, "channel": "stable",
+                            "boot_slots": [{"bootname": "A", "state": "booted", "status": "good", "version": "18.5.0.3"},
+                                           {"bootname": "B", "state": "inactive", "status": "good", "version": "18.5.dev511013887570001"}]},
+                "switch_ready": False, "switch_reason": "隔离演示不读取真实 RAUC / U-Boot 状态",
+                "reason": "fixture only; no host boot state is read or changed"}
+
+    async def _slots_switch(self, params):
+        fields(params, {"slot", "confirm"}, {"slot", "confirm"})
+        slot = text(params["slot"], r"[AB]", 1)
+        if params["confirm"] is not True:
+            raise Rejected("切换启动槽须显式确认")
+        if self.fixture:
+            return {"ok": True, "fixture": True, "slot": slot, "status": "accepted",
+                    "automatic_reboot": False, "reason": "fixture only; host boot state and connection are unchanged"}
+        if os.geteuid() != 0:
+            return readonly("启动槽切换需要 root broker")
+        set_tool, get_tool = self._fw_tool("set"), self._fw_tool("get")
+        if set_tool is None or get_tool is None:
+            return readonly("fw_setenv / fw_printenv 不可用，无法切换启动槽")
+        try:
+            info = await self._slots_status()
+        except (Rejected, OSError, TimeoutError, ValueError, TypeError):
+            return self._unknown("RAUC / U-Boot 启动状态无法确认；未修改启动顺序，未重启")
+        booted = info["status"]["booted"]
+        if booted not in ("A", "B"):
+            return self._unknown("无法确定当前启动槽；未修改启动顺序，未重启")
+        if slot == booted:
+            return readonly(f"当前已经从 {slot} 槽启动，无需切换")
+        if not info["switch_ready"]:
+            return readonly(info["switch_reason"])
+        attempts = info["uboot"]["attempts"].get(slot)
+        if attempts is None or attempts <= 0:
+            return readonly(f"{slot} 槽剩余启动次数不可用或为 0，拒绝切换")
+        order = f"{slot} {'A' if slot == 'B' else 'B'}"
+        previous = info["uboot"]["order"]
+        try:
+            await self.runner.run([set_tool, "BOOT_ORDER", order], timeout=10)
+            readback = (await self.runner.run([get_tool, "-n", "BOOT_ORDER"], timeout=5)).strip()
+        except (Rejected, OSError, TimeoutError):
+            return self._unknown("写入 U-Boot 启动顺序失败或回读不可用；请核对 fw_printenv BOOT_ORDER，未执行重启")
+        if readback != order:
+            return self._unknown("U-Boot 启动顺序回读不一致；请核对 fw_printenv BOOT_ORDER，未执行重启")
+        try:
+            await self._cli_data(self._ha_argv("host", "reboot"), timeout=15)
+        except (Rejected, TimeoutError, OSError):
+            return self._unknown(f"启动顺序已设为 {order}，但宿主重启请求未获证明；请核对串口/连接状态，不要重复提交")
+        return {"ok": True, "slot": slot, "from": booted, "order": order, "previous_order": previous,
+                "status": "accepted", "automatic_reboot": True,
+                "reason": "U-Boot 启动顺序已写入并回读确认，宿主重启请求已接受；连接将中断，请重新上线后核对启动槽并确认 mark-good"}
+
+    async def _slot(self):
+        try:
+            return (await self._rauc_status())["booted"]
         except (Rejected, OSError, TimeoutError, ValueError, TypeError):
             return None
-        slot = data.get("booted") if isinstance(data, dict) else None
-        return slot if isinstance(slot, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", slot) else None
 
     def _manager_paths(self):
         return self.state_dir.parent / "web" / "config.json", self.state_dir / "admin.json"
@@ -1102,13 +1274,362 @@ class Operations:
         asyncio.create_task(restart())
         return {"ok": True, "port": port, "restart_scheduled": True}
 
+    @staticmethod
+    def _safe_str(value, limit=128):
+        return value if isinstance(value, str) and len(value) <= limit else None
+
+    @staticmethod
+    def _network_update_argv(interface, method, address=None, gateway=None, dns=None):
+        argv = ["/usr/bin/ha", "network", "update", interface, "--ipv4-method", method,
+                "--no-progress", "--raw-json"]
+        if method == "static":
+            argv += ["--ipv4-address", address]
+            if gateway:
+                argv += ["--ipv4-gateway", gateway]
+            for server in dns or []:
+                argv += ["--ipv4-nameserver", server]
+        return argv
+
+    def _rollback_params(self, interface, ipv4):
+        if not isinstance(ipv4, dict):
+            return None
+        method = self._safe_str(ipv4.get("method"), 16)
+        if method not in ("auto", "static", "disabled"):
+            return None
+        params = {"interface": interface, "method": method}
+        if method == "static":
+            address = self._safe_str(ipv4.get("address"), 64)
+            try:
+                ipaddress.IPv4Interface(address)
+            except (ValueError, TypeError):
+                return None
+            params["address"] = address
+            gateway = self._safe_str(ipv4.get("gateway"), 64)
+            if gateway:
+                try:
+                    ipaddress.IPv4Address(gateway)
+                except ValueError:
+                    return None
+                params["gateway"] = gateway
+            nameservers = ipv4.get("nameservers")
+            if isinstance(nameservers, list) and 1 <= len(nameservers) <= 2:
+                try:
+                    for server in nameservers:
+                        ipaddress.IPv4Address(server)
+                except (ValueError, TypeError):
+                    return None
+                params["dns"] = [str(server) for server in nameservers]
+        return params
+
+    def _network_pending_snapshot(self):
+        pending = self._network_pending
+        if not pending:
+            return None
+        left = max(0, int(pending["deadline"] - time.monotonic()))
+        return {"token": pending["token"], "interface": pending["interface"],
+                "old_address": pending["old_address"], "new_address": pending["new_address"],
+                "seconds_left": left, "last_result": pending.get("last_result")}
+
+    async def _network_status(self):
+        pending = self._network_pending_snapshot()
+        if self.fixture:
+            return {"ok": True, "fixture": True, "interfaces": [{"name": "eth0", "type": "ethernet",
+                    "connected": True, "primary": True, "method": "auto", "address": "192.168.1.50/24",
+                    "gateway": "192.168.1.1", "nameservers": ["192.168.1.1"]}],
+                    "local": [], "pending_confirmation": pending,
+                    "reason": "fixture only; no host network is read or changed"}
+        official = await self._diagnostic_cli("network", "info")
+        local = await self._network()
+        rows = []
+        for item in (official.get("interfaces", []) if isinstance(official, dict) else [])[:32]:
+            if not isinstance(item, dict):
+                continue
+            name = self._safe_str(item.get("name"), 15)
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", name):
+                continue
+            ipv4 = item.get("ipv4") if isinstance(item.get("ipv4"), dict) else {}
+            rows.append({"name": name, "type": self._safe_str(item.get("type"), 32),
+                         "connected": item.get("connected"), "primary": item.get("primary"),
+                         "method": self._safe_str(ipv4.get("method"), 16),
+                         "address": self._safe_str(ipv4.get("address"), 64),
+                         "gateway": self._safe_str(ipv4.get("gateway"), 64),
+                         "nameservers": [self._safe_str(v, 64) for v in (ipv4.get("nameservers") or [])[:4]
+                                         if isinstance(v, str) and len(v) <= 64]})
+        return {"ok": True, "interfaces": rows, "local": local, "pending_confirmation": pending,
+                "official_available": not bool(official.get("unavailable")),
+                "reason": "官方 ha network info 与本地 ip -json address；修改须经预览、确认与 120 秒回退保护"}
+
+    async def _network_preview(self, params):
+        fields(params, {"interface", "method", "address", "gateway", "dns"}, {"interface", "method"})
+        interface = text(params["interface"], r"[A-Za-z0-9_.-]{1,15}", 15)
+        method = text(params["method"], r"(?:auto|static|disabled)", 16)
+        plan = {"interface": interface, "method": method}
+        if method == "static":
+            address = text(params.get("address"), r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}/(?:[0-9]|[12][0-9]|3[0-2])", 32)
+            try:
+                ipaddress.IPv4Interface(address)
+            except ValueError as exc:
+                raise Rejected("invalid IPv4 CIDR address") from exc
+            plan["address"] = address
+            if "gateway" in params:
+                gateway = text(params["gateway"], r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}", 32)
+                try:
+                    ipaddress.IPv4Address(gateway)
+                except ValueError as exc:
+                    raise Rejected("invalid IPv4 gateway") from exc
+                plan["gateway"] = gateway
+            if "dns" in params:
+                dns = params["dns"]
+                if type(dns) is not list or not 1 <= len(dns) <= 2:
+                    raise Rejected("DNS list must contain 1-2 IPv4 addresses")
+                for server in dns:
+                    text(server, r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}", 32)
+                    try:
+                        ipaddress.IPv4Address(server)
+                    except ValueError as exc:
+                        raise Rejected("invalid IPv4 nameserver") from exc
+                plan["dns"] = list(dns)
+        elif set(params) - {"interface", "method"}:
+            raise Rejected("auto/disabled methods do not accept static address fields")
+        if self.fixture:
+            return {"ok": True, "fixture": True, "supported": True, "readonly": False,
+                    "service": "network", "changes": plan, "revision": "fixture",
+                    "requires_new_connection": True, "rollback_seconds": self.NETWORK_ROLLBACK_SECONDS,
+                    "reason": "fixture only; no host network change"}
+        if os.geteuid() != 0:
+            return readonly("网络写入需要 root broker")
+        if self._network_pending is not None:
+            return readonly("已有待确认的网络变更，请先确认新连接或等待宿主回退")
+        status = await self._network_status()
+        current = next((item for item in status["interfaces"] if item["name"] == interface), None)
+        if current is None:
+            return readonly("接口未在官方 ha network info 中发现，拒绝修改")
+        rollback = self._rollback_params(interface, {"method": current.get("method"),
+                                                     "address": current.get("address"),
+                                                     "gateway": current.get("gateway"),
+                                                     "nameservers": current.get("nameservers")})
+        if rollback is None:
+            return readonly("当前接口配置不能构成可回退基准，拒绝修改")
+        if not await self._supports("network", "update", "ipv4-method"):
+            return readonly("已安装 HA CLI 不支持 ha network update --ipv4-method")
+        if method == "static" and not await self._supports("network", "update", "ipv4-address"):
+            return readonly("已安装 HA CLI 不支持 ha network update --ipv4-address")
+        if method == "static" and "dns" in plan and not await self._supports("network", "update", "ipv4-nameserver"):
+            return readonly("已安装 HA CLI 不支持 ha network update --ipv4-nameserver")
+        token = secrets.token_urlsafe(24)
+        self._network_previews = {key: val for key, val in self._network_previews.items() if val["expires"] > time.monotonic()}
+        self._network_previews[token] = {"expires": time.monotonic() + 300, "plan": plan, "rollback": rollback}
+        return {"ok": True, "supported": True, "readonly": False, "service": "network",
+                "changes": plan, "current": current, "token": token, "ttl": 300,
+                "requires_new_connection": True, "rollback_seconds": self.NETWORK_ROLLBACK_SECONDS,
+                "effect": "经官方 ha network update 修改接口 IPv4 并启动 120 秒宿主计时回退；须用新连接确认",
+                "reason": "静态地址变更可能中断当前网页连接；120 秒内未完成网络确认将由宿主按旧配置回退"}
+
+    async def _network_apply(self, params):
+        fields(params, {"token", "confirm"}, {"token", "confirm"})
+        token = text(params["token"], r"[A-Za-z0-9_-]{1,100}", 100)
+        if params["confirm"] is not True:
+            raise Rejected("网络地址变更须显式确认")
+        if self.fixture:
+            return {"ok": True, "fixture": True, "status": "accepted", "automatic_reboot": False,
+                    "reason": "fixture only; host network is unchanged"}
+        if os.geteuid() != 0:
+            return readonly("网络写入需要 root broker")
+        preview = self._network_previews.pop(token, None)
+        if preview is None or preview["expires"] <= time.monotonic():
+            raise Rejected("网络预览过期、已使用或无效")
+        plan, rollback = preview["plan"], preview["rollback"]
+        if self._network_pending is not None:
+            return readonly("已有待确认的网络变更，请先确认或等待回退")
+        try:
+            await self._cli_data(self._network_update_argv(**plan), timeout=30)
+        except (Rejected, TimeoutError, OSError):
+            return self._unknown("网络变更未获证明；请通过串口/本地救援核对当前地址，不要盲目重试")
+        confirm_token = secrets.token_urlsafe(24)
+        deadline = time.monotonic() + self.NETWORK_ROLLBACK_SECONDS
+        self._network_pending = {"token": confirm_token, "deadline": deadline, "interface": plan["interface"],
+                                 "old_address": rollback.get("address"), "new_address": plan.get("address"),
+                                 "task": None}
+        async def rollback_later():
+            await asyncio.sleep(self.NETWORK_ROLLBACK_SECONDS)
+            if self._network_pending is None or self._network_pending["token"] != confirm_token:
+                return
+            try:
+                await self._cli_data(self._network_update_argv(**rollback), timeout=30)
+                self._network_pending["last_result"] = "rolled_back"
+            except (Rejected, TimeoutError, OSError):
+                self._network_pending["last_result"] = "rollback_failed"
+            self._network_pending = None
+        self._network_pending["task"] = asyncio.create_task(rollback_later())
+        return {"ok": True, "status": "applied", "interface": plan["interface"], "changes": plan,
+                "old_address": rollback.get("address"), "new_address": plan.get("address"),
+                "pending_confirmation": {"token": confirm_token, "seconds": self.NETWORK_ROLLBACK_SECONDS,
+                                         "deadline": time.time() + self.NETWORK_ROLLBACK_SECONDS},
+                "reason": "官方 ha network update 已接受；请在 120 秒内用新地址重新连接并确认，否则宿主自动回退旧配置"}
+
+    async def _network_confirm(self, params):
+        fields(params, {"token", "confirm"}, {"token", "confirm"})
+        token = text(params["token"], r"[A-Za-z0-9_-]{1,100}", 100)
+        if params["confirm"] is not True:
+            raise Rejected("网络确认须显式确认")
+        if self.fixture:
+            return {"ok": True, "fixture": True, "status": "confirmed"}
+        pending = self._network_pending
+        if pending is None or pending["token"] != token:
+            raise Rejected("待确认的网络变更不存在或令牌不匹配")
+        if pending.get("task") is not None:
+            pending["task"].cancel()
+        self._network_pending = None
+        return {"ok": True, "status": "confirmed", "interface": pending["interface"],
+                "reason": "新连接已确认，宿主计时回退已取消"}
+
+    async def _official_versions(self):
+        if self.fixture:
+            return {"ok": True, "fixture": True,
+                    "core": {"version": "2026.12.0", "version_latest": "2026.12.1", "update_available": True},
+                    "supervisor": {"version": "2026.12.0", "version_latest": "2026.12.1", "update_available": True},
+                    "os": {"version": "18.5.0.3", "version_pending": None},
+                    "addons": [{"slug": "core_ssh", "name": "SSH & Web Terminal", "version": "17.0.0",
+                                "version_latest": "17.1.0", "update_available": True}],
+                    "source": "fixture public HA CLI",
+                    "reason": "fixture only; managed Core/addon official versions"}
+        async def safe(argv):
+            try:
+                return self._safe_ha(await self._cli_data(argv, timeout=6))
+            except (Rejected, OSError, TimeoutError, ValueError, TypeError):
+                return {"unavailable": True}
+        core, supervisor, os_data, addons = await _gather(
+            safe(self.HA_ACTIONS[("core", "info")]),
+            safe(self.HA_ACTIONS[("supervisor", "info")]),
+            safe(self.HA_ACTIONS[("os", "info")]),
+            safe(self._ha_argv("addons")))
+        addon_rows = []
+        for item in (addons.get("addons", []) if isinstance(addons, dict) else [])[:8]:
+            if not isinstance(item, dict):
+                continue
+            slug = item.get("slug")
+            if not isinstance(slug, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", slug):
+                continue
+            detail = await safe(self._ha_argv("addons", "info", slug))
+            addon_rows.append({"slug": slug, "name": self._safe_str(item.get("name"), 128),
+                               "version": self._safe_str(item.get("version"), 64),
+                               "version_latest": self._safe_str(detail.get("version_latest"), 64),
+                               "update_available": item.get("update_available")})
+        return {"ok": True,
+                "core": {"version": core.get("version"), "version_latest": core.get("version_latest"),
+                         "update_available": core.get("update_available")},
+                "supervisor": {"version": supervisor.get("version"), "version_latest": supervisor.get("version_latest"),
+                               "update_available": supervisor.get("update_available")},
+                "os": {"version": os_data.get("version"), "version_pending": os_data.get("version_pending")},
+                "addons": addon_rows, "source": "public HA CLI",
+                "reason": "直接读取官方 ha core/addons/supervisor/os info 的 version_latest；受管对象按官方版本更新，独立容器仍须本地已批准 ARM64 digest，不自动拉取可变 tag"}
+
+    async def _repair_status(self):
+        if self.fixture:
+            return {"ok": True, "fixture": True, "info": {"fixture": True}, "issues": [], "suggestions": [],
+                    "source": "fixture public HA resolution CLI"}
+        info = await self._diagnostic_cli("resolution", "info")
+        issues = self._safe_ha(info.get("issues", [])) if isinstance(info, dict) else []
+        suggestions = self._safe_ha(info.get("suggestions", [])) if isinstance(info, dict) else []
+        if not isinstance(issues, list):
+            issues = []
+        if not isinstance(suggestions, list):
+            suggestions = []
+        rows = []
+        for item in issues[:12]:
+            if not isinstance(item, dict):
+                continue
+            rows.append({"issue_id": self._safe_str(item.get("uuid") or item.get("issue_id"), 64),
+                         "type": self._safe_str(item.get("type"), 64),
+                         "context": self._safe_str(item.get("context"), 64),
+                         "reference": self._safe_str(item.get("reference"), 128),
+                         "description": self._safe_str(item.get("description") or item.get("title"), 256)})
+        fixes = []
+        for item in suggestions[:32]:
+            if not isinstance(item, dict):
+                continue
+            fixes.append({"suggestion_id": self._safe_str(item.get("uuid") or item.get("suggestion_id"), 64),
+                          "type": self._safe_str(item.get("type"), 64),
+                          "context": self._safe_str(item.get("context"), 64),
+                          "reference": self._safe_str(item.get("reference"), 128),
+                          "auto": item.get("auto"),
+                          "title": self._safe_str(item.get("title"), 256),
+                          "description": self._safe_str(item.get("description"), 512)})
+        return {"ok": True, "info": info, "issues": [row for row in rows if row["issue_id"]],
+                "suggestions": [row for row in fixes if row["suggestion_id"]],
+                "source": "public ha resolution info"}
+
+    async def _repair_check(self, params):
+        fields(params, {"action"}, {"action"})
+        action = text(params["action"], r"healthcheck", 16)
+        if self.fixture:
+            return {"ok": True, "fixture": True, "action": action, "status": "accepted"}
+        if os.geteuid() != 0:
+            return readonly("修复检查需要 root broker")
+        try:
+            data = await self._cli_data(self.HA_ACTIONS[("resolution", action)], timeout=30)
+        except (Rejected, TimeoutError, OSError):
+            return self._unknown("官方修复检查未获证明；请核对 Supervisor 日志")
+        return {"ok": True, "action": action, "data": self._safe_ha(data)}
+
+    async def _repair_apply(self, params):
+        fields(params, {"suggestion_id", "confirm"}, {"suggestion_id", "confirm"})
+        suggestion_id = text(params["suggestion_id"], r"[A-Za-z0-9_-]{4,64}", 64)
+        if params["confirm"] is not True:
+            raise Rejected("应用修复建议须显式确认")
+        if self.fixture:
+            return {"ok": True, "fixture": True, "suggestion_id": suggestion_id, "status": "accepted"}
+        if os.geteuid() != 0:
+            return readonly("应用修复建议需要 root broker")
+        argv = ["/usr/bin/ha", "resolution", "suggestion", "apply", suggestion_id,
+                "--no-progress", "--raw-json"]
+        try:
+            data = await self._cli_data(argv, timeout=60)
+        except (Rejected, TimeoutError, OSError):
+            return self._unknown("修复建议调用未获证明；请核对 Supervisor 修复建议列表与日志")
+        return {"ok": True, "suggestion_id": suggestion_id, "status": "applied", "data": self._safe_ha(data),
+                "reason": "官方 ha resolution suggestion apply 已返回；请重新读取修复建议核对问题是否消除"}
+
+    def _config_import_status(self):
+        if self.fixture:
+            return {"usb_present": False, "boot_config_present": False, "config_mount": False,
+                    "service_active": False, "warning": None, "readonly": True}
+        usb_present = Path("/dev/disk/by-label/CONFIG").exists()
+        boot_config_present = Path("/mnt/boot/CONFIG").exists()
+        config_mount = False
+        try:
+            with Path("/proc/mounts").open() as stream:
+                for line in stream.read(4096).splitlines():
+                    if len(line.split()) > 1 and line.split()[1] == "/mnt/config":
+                        config_mount = True
+                        break
+        except OSError:
+            pass
+        service_active = False
+        try:
+            service_active = subprocess.run(
+                ["/usr/bin/systemctl", "is-active", "haos-config.service"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5, shell=False,
+                env={"PATH": "/usr/bin:/usr/sbin:/bin:/sbin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+                check=False).stdout.decode("utf-8", "replace").strip() == "active"
+        except (OSError, subprocess.SubprocessError):
+            pass
+        detected = usb_present or boot_config_present or config_mount or service_active
+        return {"usb_present": usb_present, "boot_config_present": boot_config_present,
+                "config_mount": config_mount, "service_active": service_active, "readonly": True,
+                "warning": ("检测到 CONFIG USB / haos-config 来源：官方导入会在启动或 ha os import 时覆盖 "
+                            "/root/.ssh/authorized_keys；缺少 authorized_keys 时还会删除宿主公钥并停止 Dropbear 22222，"
+                            "与管理器 LiveSSH 写入冲突。导入前请核对公钥来源。") if detected else None}
+
     async def _host_extras(self):
         if self.fixture:
             return {"uptime": "3 天 4 小时 5 分钟（fixture）", "slot": "A（fixture）",
                     "network": [{"name": "eth0", "status": "up", "addresses": "192.168.1.50/24",
-                                 "gateway": "192.168.1.1", "dns": "192.168.1.1", "source": "fixture"}]}
+                                 "gateway": "192.168.1.1", "dns": "192.168.1.1", "source": "fixture"}],
+                    "config_import": self._config_import_status()}
         slot, network = await _gather(self._slot(), self._network())
-        return {"uptime": self._uptime(), "slot": slot, "network": network}
+        return {"uptime": self._uptime(), "slot": slot, "network": network,
+                "config_import": self._config_import_status()}
 
     async def dispatch(self, operation: str, params: dict) -> dict:
         """Bounded structured errors; all mutations require a root production broker.
@@ -1126,7 +1647,12 @@ class Operations:
         backups.restore/remove: {slug, confirm:true}
         service.action: {name:docker|ssh|ntp, action:start|stop|restart, confirm:true}
         host.power: {action:reboot|shutdown, confirm:true}
-        diagnostics.read: {section:overview|host|network|resolution|jobs|supervisor|core|storage}
+        slots.status: {}; slots.switch: {slot:A|B, confirm:true}
+        diagnostics.read: {section:overview|host|network|resolution|jobs|supervisor|core|storage|os|mounts|time}
+        network.status: {}; network.preview: {interface, method:auto|static|disabled, address?, gateway?, dns?}
+        network.apply: {token, confirm:true}; network.confirm: {token, confirm:true}
+        official.versions: {}
+        repair.status: {}; repair.check: {action:healthcheck}; repair.apply: {suggestion_id, confirm:true}
         inventory.refresh: {} (internal only; not exposed by the browser broker allowlist)
         container.inspect: {id:full 64hex}
         container.adopt: {id, confirm:true}; container.action: {id, action}
@@ -1144,16 +1670,21 @@ class Operations:
                 return await asyncio.to_thread(self.files.handle, operation, params)
             if operation == "ssh.snapshot":
                 fields(params, set())
-                return self.ssh.snapshot()
+                return await asyncio.to_thread(self.ssh.snapshot) if not self.fixture else self.ssh.snapshot()
             if operation == "ssh.preview":
                 fields(params, {"changes"}, {"changes"})
-                return self.ssh.preview(params["changes"])
+                return await asyncio.to_thread(self.ssh.preview, params["changes"]) if not self.fixture else self.ssh.preview(params["changes"])
             if operation == "ssh.apply":
                 fields(params, {"preview_token", "confirm"}, {"preview_token", "confirm"})
-                return self.ssh.apply(params["preview_token"], params["confirm"])
+                return await asyncio.to_thread(self.ssh.apply, params["preview_token"], params["confirm"]) if not self.fixture else self.ssh.apply(params["preview_token"], params["confirm"])
+            if operation == "ssh.confirm_disable":
+                if self.fixture:
+                    raise Rejected("隔离演示不使用管理员密码确认停用")
+                fields(params, {"transaction_id", "code", "password"}, {"transaction_id", "code", "password"})
+                return await asyncio.to_thread(self.ssh.confirm_disable, params["transaction_id"], params["code"], params["password"])
             if operation == "ssh.rollback":
                 fields(params, {"transaction_id", "confirm"}, {"transaction_id", "confirm"})
-                return self.ssh.rollback(params["transaction_id"], params["confirm"])
+                return await asyncio.to_thread(self.ssh.rollback, params["transaction_id"], params["confirm"]) if not self.fixture else self.ssh.rollback(params["transaction_id"], params["confirm"])
             if operation == "manager.credentials":
                 return await self._manager_credentials(params)
             if operation == "manager.listener":
@@ -1188,7 +1719,7 @@ class Operations:
                                      "reason": "service snapshot deadline exceeded"}]
                         containers = [{"id": "docker", "status": "unavailable", "readonly": True,
                                        "reason": "Docker snapshot deadline exceeded; host snapshot remains available"}]
-                ssh = self.ssh.snapshot()
+                ssh = await asyncio.to_thread(self.ssh.snapshot) if not self.fixture else self.ssh.snapshot()
                 try:
                     async with asyncio.timeout(8):
                         extras = await self._host_extras()
@@ -1231,8 +1762,32 @@ class Operations:
                 return await self._service_action(params)
             if operation == "host.power":
                 return await self._host_power(params)
+            if operation == "slots.status":
+                fields(params, set())
+                return self._slots_fixture() if self.fixture else await self._slots_status()
+            if operation == "slots.switch":
+                return await self._slots_switch(params)
             if operation == "diagnostics.read":
                 return await self._diagnostics(params)
+            if operation == "network.status":
+                fields(params, set())
+                return await self._network_status()
+            if operation == "network.preview":
+                return await self._network_preview(params)
+            if operation == "network.apply":
+                return await self._network_apply(params)
+            if operation == "network.confirm":
+                return await self._network_confirm(params)
+            if operation == "official.versions":
+                fields(params, set())
+                return await self._official_versions()
+            if operation == "repair.status":
+                fields(params, set())
+                return await self._repair_status()
+            if operation == "repair.check":
+                return await self._repair_check(params)
+            if operation == "repair.apply":
+                return await self._repair_apply(params)
             if operation == "ha.action":
                 return await self._ha(params)
             if operation == "container.images":

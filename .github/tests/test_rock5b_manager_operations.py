@@ -80,6 +80,11 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
             raise Rejected("unexpected binary")
 
         ops.runner.run = run
+        ops.ssh.snapshot = Mock(return_value={"ok": False, "readonly": True, "supported": True,
+                                             "fixture": False, "status": "inactive", "enabled": False,
+                                             "port": 22222, "listening_ports": [], "configured": {},
+                                             "public_keys": [], "sources": [], "pending": None,
+                                             "last_transaction": None, "reason": "非 HAOS 测试环境"})
         result = await ops.dispatch("snapshot", {})
         host = result["host"]
         self.assertEqual(host["slot"], "A")
@@ -1648,23 +1653,30 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const source = fs.readFileSync(process.argv[1], 'utf8');
-const S = {authenticated: true, csrf: 'csrf', demo: false, stateError: ''};
+const S = {authenticated: true, csrf: 'csrf', demo: false, stateError: '', repair: {result: null, error: '', at: 0}};
 let supervisor = {id: 'supervisor', status: 'failed', disabled: false, actions: ['restart'], reason: 'systemd unit failed'};
 let core = {id: 'core', status: 'unavailable', disabled: false, actions: [], reason: 'HA CLI unavailable'};
 const calls = [];
 const button = (label, handler, cls, disabled) => ({tag: 'button', label, handler, cls, disabled: !!disabled});
-const node = (tag, cls, value) => ({tag, cls, value, children: [], append(...items) { this.children.push(...items); return this; }});
+const node = (tag, cls, value) => ({tag, cls, value, children: [], append(...items) { this.children.push(...items); return this; }, replaceChildren(...items) { this.children = [...items]; return this; }});
 const panel = (title) => ({tag: 'section', title, children: [], append(...items) { this.children.push(...items); return this; }});
 const kv = (rows) => ({tag: 'kv', rows});
 const note = (value, kind) => ({tag: 'note', text: value, kind});
+const empty = (value) => ({tag: 'empty', text: value});
+const table = (headers, rows) => ({tag: 'table', headers, rows});
 const append = (target, ...items) => { target.append(...items); return target; };
 const context = {
-  S, button, node, panel, kv, note, append,
-  capabilities: (item) => Array.isArray(item?.actions) ? item.actions : [],
+  S, button, node, panel, kv, note, empty, table, append,
+  list: (value) => Array.isArray(value) ? value : [],
+  obj: (value) => value && typeof value === 'object' ? value : {},
   text: (value, fallback = '') => (value === null || value === undefined || value === '' ? fallback : String(value)),
+  time: () => 'now',
+  capabilities: (item) => Array.isArray(item?.actions) ? item.actions : [],
   serviceMatch: (id) => id === 'supervisor' ? supervisor : id === 'core' ? core : null,
   serviceStatus: (service) => service ? service.status : 'unknown',
+  action: async (operation, params) => { calls.push({operation, params}); S.repair.result = {ok: true, issues: [], suggestions: []}; return S.repair.result; },
   runAt: async (output, operation, params, title) => { calls.push({operation, params, title}); return {ok: true}; },
+  confirmAction: async () => true,
   fetchState: async () => { calls.push({refresh: true}); }
 };
 vm.createContext(context);
@@ -1674,10 +1686,11 @@ vm.runInContext(source.slice(source.indexOf('  function haAllowed('), source.ind
   const p = context.repairPanel();
   const toolbar = p.children.find((item) => item.tag === 'div' && item.cls === 'toolbar');
   const buttons = toolbar.children;
-  assert.deepEqual(buttons.map((item) => item.label), ['修复 / 重启 Supervisor', '启动 Core', '重启 Core', '刷新状态']);
+  assert.deepEqual(buttons.slice(0, 4).map((item) => item.label), ['修复 / 重启 Supervisor', '修复 Supervisor 仓库 / 容器', '检查 Core 配置', '启动 Core']);
+  assert.deepEqual(buttons.slice(4).map((item) => item.label), ['重启 Core', 'Supervisor 健康检查', '读取官方修复建议', '刷新状态']);
   assert.equal(buttons[0].disabled, false);
-  assert.equal(buttons[1].disabled, true);
-  assert.equal(buttons[2].disabled, true);
+  assert.equal(buttons[3].disabled, true);
+  assert.equal(buttons[4].disabled, true);
   const warning = p.children.find((item) => item.tag === 'note' && item.kind === 'warning');
   assert.match(warning.text, /先执行“修复 \/ 重启 Supervisor”/);
   await buttons[0].handler();
@@ -1685,12 +1698,14 @@ vm.runInContext(source.slice(source.indexOf('  function haAllowed('), source.ind
   assert.equal(calls[0].params.action, 'restart');
   assert.equal(calls[0].operation, 'ha.action');
 
-  supervisor = {id: 'supervisor', status: 'active', disabled: false, actions: ['info', 'restart', 'update'], reason: 'systemd unit'};
+  supervisor = {id: 'supervisor', status: 'active', disabled: false, actions: ['info', 'restart', 'repair', 'update'], reason: 'systemd unit'};
   core = {id: 'core', status: 'stopped', disabled: false, actions: ['info', 'check', 'start', 'stop', 'restart', 'update', 'options'], reason: 'HA CLI'};
   const ready = context.repairPanel();
   const readyButtons = ready.children.find((item) => item.tag === 'div' && item.cls === 'toolbar').children;
   assert.equal(readyButtons[1].disabled, false);
   assert.equal(readyButtons[2].disabled, false);
+  assert.equal(readyButtons[3].disabled, false);
+  assert.equal(readyButtons[4].disabled, false);
   assert.ok(!ready.children.some((item) => item.tag === 'note' && item.kind === 'warning'));
 
   S.authenticated = false;
@@ -1725,7 +1740,8 @@ const S = {
   authenticated: true, demo: false, csrf: 'csrf', state: {old: true}, sessionGeneration: 0,
   metrics: {old: true}, stateError: '', metricError: '', stateAt: 123, stateBusy: false, metricsBusy: false,
   tasks: [], taskSeq: 0, taskReads: 0, rollbackTokens: new Map(), rebuildTargets: new Map(), selectedContainer: '',
-  ota: {result: {}, at: 1, busy: false, reason: ''}, ssh: {needsRefresh: false},
+  ota: {result: {}, at: 1, busy: false, reason: ''}, slots: {result: {}, at: 1, busy: false, error: ''}, ssh: {needsRefresh: false},
+  network: {result: {}, at: 1, busy: false, error: ''}, repair: {result: {}, at: 1, busy: false, error: ''}, official: {},
   logs: {source: 'host', lines: 200, filter: '', paused: false, follow: true, busy: false, text: 'old', at: 1, truncated: true},
   terminal: {unavailable: ''}
 };
@@ -1747,6 +1763,8 @@ assert.equal(S.authenticated, false);
 assert.equal(S.state, null);
 assert.equal(S.metrics, null);
 assert.equal(S.logs.text, '');
+assert.equal(S.slots.result, null);
+assert.equal(S.slots.at, null);
 assert.equal(S.tasks.length, 0);
 assert.equal(S.stateBusy, false);
 assert.equal(S.taskReads, 0);

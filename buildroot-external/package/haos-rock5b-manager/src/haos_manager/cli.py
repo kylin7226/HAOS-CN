@@ -147,11 +147,34 @@ def change_password():
     print("密码已更新。现有网页会话在到期前仍有效，请主动退出登录；未重启任何服务。")
 
 
+def ssh_confirm(transaction_id, code):
+    dependencies()
+    connection = os.environ.get("SSH_CONNECTION")
+    if not connection:
+        raise ValueError("必须从真实新 SSH 连接执行确认；网页终端或串口不满足")
+    if not isinstance(code, str) or len(code) != 32 or any(ch not in "0123456789abcdef" for ch in code):
+        raise ValueError("确认码无效")
+    from .host import Store
+    from .ssh_live import LiveSSH
+    live = LiveSSH(Store(ROOT / "private"))
+    if transaction_id is None:
+        transaction = live._transaction()
+        if not transaction or transaction["phase"] not in {"trial", "final"}:
+            raise ValueError("没有等待新 SSH 连接确认的事务")
+        transaction_id = transaction["id"]
+    result = live.confirm_from_ssh(transaction_id, code, connection)
+    print(json.dumps(result, ensure_ascii=False))
+    if result.get("ok") is not True:
+        raise ValueError(result.get("reason", "SSH 确认未成功"))
+
+
 def main():
     parser = argparse.ArgumentParser(prog="haos-manager")
-    parser.add_argument("command", choices=("init", "restore", "check-deps", "broker", "web", "demo", "passwd"))
+    parser.add_argument("command", choices=("init", "restore", "check-deps", "broker", "web", "demo", "passwd", "ssh-confirm"))
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--demo-vendor", type=Path, help="仅隔离演示使用的已核验本地终端资源目录")
+    parser.add_argument("--code", help="ssh-confirm 使用的一次性确认码")
+    parser.add_argument("--transaction", help="ssh-confirm 使用的可选事务 ID")
     args = parser.parse_args()
     if args.command == "demo":
         from .demo import serve
@@ -173,6 +196,8 @@ def main():
         initialize()
     elif args.command == "passwd":
         change_password()
+    elif args.command == "ssh-confirm":
+        ssh_confirm(args.transaction, args.code)
     elif args.command == "restore":
         ensure_initialized()
     elif args.command == "broker":
