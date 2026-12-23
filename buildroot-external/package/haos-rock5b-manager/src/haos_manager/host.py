@@ -60,7 +60,7 @@ def redact(value):
 class Runner:
     """Only internal fixed argv, no shell, inherited secrets, proxies or stdin."""
     BINARIES = {"/usr/bin/ha", "/usr/bin/systemctl", "/usr/bin/journalctl", "/usr/sbin/haos-rock5b-update",
-                "/sbin/ip", "/usr/bin/openssl", "/usr/bin/rauc",
+                "/sbin/ip", "/usr/bin/openssl", "/usr/bin/rauc", "/usr/bin/timedatectl",
                 "/usr/sbin/fw_printenv", "/usr/bin/fw_printenv",
                 "/usr/sbin/fw_setenv", "/usr/bin/fw_setenv"}
     LIMIT = 1024 * 1024
@@ -188,9 +188,9 @@ class Host:
         "manager": {"port"},
     }
     REASONS = {
-        "host": "主机名、时区和 NTP 写入 /mnt/overlay 持久化文件并回读，失败恢复旧文件；网络与 SSH 写入暂未支持",
-        "network": "网络写入暂未支持：尚未实现宿主计时回退和变更后新连接验证",
-        "ssh": "SSH 写入暂未支持：尚未实现宿主回退守护、CONFIG 公钥冲突及新 SSH 连接验证",
+        "host": "主机名、时区和 NTP 写入 /mnt/overlay 持久化文件并回读，失败恢复旧文件",
+        "network": "网络 IPv4 请使用网络页的独立接口：预览、执行、120 秒宿主计时回退与新连接确认",
+        "ssh": "SSH 公钥与启停请使用 SSH 页的独立事务接口：预览、确认、回读与失败回退",
         "manager": "监听端口与登录凭据请使用管理设置页的独立接口修改；通用配置入口不直接改写监听",
     }
     OVERLAY = {

@@ -44,9 +44,13 @@
     'backups.list', 'backups.create', 'backups.restore', 'backups.remove',
     'service.action', 'host.power', 'slots.status', 'slots.switch', 'diagnostics.read',
     'network.status', 'network.preview', 'network.apply', 'network.confirm',
-    'official.versions', 'repair.status', 'repair.check', 'repair.apply'
+    'official.versions', 'repair.status', 'repair.check', 'repair.apply',
+    'images.list', 'images.preview', 'images.clean', 'journal.status', 'journal.preview', 'journal.clean',
+    'mirrors.status', 'mirrors.preview', 'mirrors.apply', 'auth.list', 'auth.reset', 'core.safe_restart',
+    'store.list', 'store.add', 'store.remove', 'recorder.status', 'recorder.preview', 'recorder.apply',
+    'time.sync', 'netcheck.run', 'supervisor.recover'
   ]);
-  const ASYNC_OPERATIONS = new Set(['config.apply', 'ha.action', 'container.adopt', 'container.action', 'container.rebuild', 'container.rollback', 'disk.clean', 'ota.check', 'ota.install', 'ota.url_install', 'backups.create', 'backups.restore', 'backups.remove', 'service.action', 'host.power', 'network.apply', 'official.versions', 'repair.status', 'repair.check', 'repair.apply']);
+  const ASYNC_OPERATIONS = new Set(['config.apply', 'ha.action', 'container.adopt', 'container.action', 'container.rebuild', 'container.rollback', 'disk.clean', 'ota.check', 'ota.install', 'ota.url_install', 'backups.create', 'backups.restore', 'backups.remove', 'service.action', 'host.power', 'network.apply', 'official.versions', 'repair.status', 'repair.check', 'repair.apply', 'images.clean', 'journal.clean', 'mirrors.apply', 'auth.reset', 'core.safe_restart', 'store.add', 'store.remove', 'recorder.apply', 'time.sync', 'supervisor.recover']);
   const CORE_VERSION = /^[0-9]{4}\.(?:0|[1-9][0-9]?)\.(?:0|[1-9][0-9]{0,2})(?:b[0-9]{1,3})?$/;
   const OTA_VERSION = /^(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.[1-9][0-9]{0,5}$/;
   const LOG_SOURCES = [['host', '宿主 journal'], ['kernel', '内核'], ['core', 'Home Assistant Core'], ['supervisor', 'Supervisor'], ['docker', 'Docker 服务'], ['ssh', 'SSH'], ['journal', 'Journal'], ['manager', '管理器']];
@@ -1058,7 +1062,18 @@
       loadRepair,
       button('刷新状态', async () => { await fetchState(true); }, 'small-button')
     );
-    p.append(actions, output, suggestions, note('修复顺序：先读取官方修复建议或修复 / 重启 Supervisor，再启动或重启 Core。后端仅调用官方 ha resolution / supervisor / core CLI 与现有 haos-supervisor.service，不直接操作受管容器。结果状态为 unknown 表示命令已返回但尚未证明就绪，请刷新状态与日志，不要自动重复。'));
+    const advanced = node('div', 'toolbar');
+    advanced.append(
+      button('Core 安全模式重启', async () => {
+        await runAt(output, 'core.safe_restart', { confirm: true }, 'Core 安全模式重启',
+          '将调用官方 ha core restart --safe-mode：自定义集成与加载项被禁用，仅保留核心功能，用于排查配置或集成导致的启动失败。会中断 Home Assistant 服务并等待实际运行状态回读；恢复正常需再次普通重启 Core。');
+      }, '', !canCoreRestart),
+      button('Supervisor 启动修复（重启 + repair + 回读）', async () => {
+        await runAt(output, 'supervisor.recover', { confirm: true }, 'Supervisor 启动修复',
+          '依次执行 Supervisor 重启、官方 ha supervisor repair，并回读全部系统容器运行状态。可能重建 Supervisor 容器或重新拉取镜像；结果未知时先核对日志与容器状态，不要连续重复提交。');
+      }, '', !allowed)
+    );
+    p.append(actions, advanced, output, suggestions, note('修复顺序：先读取官方修复建议或修复 / 重启 Supervisor，再启动或重启 Core。后端仅调用官方 ha resolution / supervisor / core CLI 与现有 haos-supervisor.service，不直接操作受管容器。结果状态为 unknown 表示命令已返回但尚未证明就绪，请刷新状态与日志，不要自动重复。'));
     drawSuggestions();
     return p;
   }
@@ -1080,7 +1095,7 @@
         ['U-Boot BOOT_ORDER', text(ub.order, 'N/A')],
         ['剩余启动次数', `A: ${text(attempts.A, 'N/A')} · B: ${text(attempts.B, 'N/A')}`],
         ['当前槽 mark-good', ub.marked_good === true ? '是（3 次）' : ub.marked_good === false ? '否' : 'N/A'],
-        ['切换门禁', S.slots.result.switch_ready === true ? '允许' : `禁止 · ${text(S.slots.result.switch_reason, '原因未提供')}`]
+        ['切换条件', S.slots.result.switch_ready === true ? '允许' : `禁止 · ${text(S.slots.result.switch_reason, '原因未提供')}`]
       ]));
       if (rows.length) output.append(table(['槽位项', '类别', 'A/B', '状态', '启动状态', '设备'], rows));
       if (list(osInfo.boot_slots).length) output.append(table(['官方 boot_slots', '槽位', '状态', '启动状态', '版本'], list(osInfo.boot_slots).map((s) => [text(s.bootname), text(s.state), text(s.status), text(s.version)])));
@@ -1423,6 +1438,110 @@
       root.append(p, networkPanel(), configEditor(keys)); return;
     } else if (group === '服务与环境') p.append(note('仅固定服务字段；禁止全局环境注入、任意 unit、LD_PRELOAD、PYTHONPATH。敏感值遮蔽，未修改值不回传。'));
     p.append(parameterTable(keys)); root.append(p, configEditor(keys));
+    if (group === '服务与环境') root.append(mirrorsPanel(), timeNetPanel());
+  }
+
+  function mirrorsPanel() {
+    const p = panel('Docker 镜像源 · 换源 / 热加载 / 回读');
+    const summary = node('div'); const output = node('div'); const execution = node('div');
+    const editorWrap = node('div'); const reason = note('尚未读取镜像源状态。');
+    let snapshot = null; let approved = null; let busy = false;
+    const allowed = () => !!S.csrf && S.authenticated && !S.stateError;
+    const editor = node('textarea'); editor.rows = 4; editor.maxLength = 2048; editor.spellcheck = false;
+    editor.placeholder = '每行一个 https 镜像源根地址（1–8 条），例如 https://docker.1ms.run';
+    editor.setAttribute('aria-label', '镜像源列表，每行一个 https 地址');
+    const mirrorLines = () => editor.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    const validInput = () => {
+      const lines = mirrorLines();
+      return lines.length >= 1 && lines.length <= 8 && lines.every((line) => /^https:\/\/\S+$/.test(line));
+    };
+    function invalidate() {
+      approved = null; apply.disabled = true;
+      output.replaceChildren(note('输入已变化或预览过期，必须重新预览。'));
+      sync();
+    }
+    const preview = button('生成换源预览', async () => {
+      if (busy || !allowed() || !validInput()) return;
+      approved = null; busy = true; sync();
+      const result = await runAt(output, 'mirrors.preview', { mirrors: mirrorLines() }, '镜像源换源预览');
+      busy = false;
+      if (result?.ok === true && validToken(result.token) && typeof result.ttl === 'number' && result.ttl > 0) {
+        approved = { token: result.token, expires: Date.now() + result.ttl * 1000 };
+        output.prepend(note(`预览有效 ${result.ttl} 秒：新增 ${list(result.added).length} 条 · 移除 ${list(result.removed).length} 条。应用将写入持久化 overlay 并 SIGHUP 热加载，回读生效值；未生效自动恢复旧配置。`));
+      }
+      sync();
+    }, 'primary', true);
+    const apply = button('确认应用镜像源', async () => {
+      if (!approved || Date.now() >= approved.expires) { invalidate(); return; }
+      const params = { token: approved.token, confirm: true };
+      if (!await confirmAction('应用镜像源', '将改写 daemon.json 的 registry-mirrors 并向 Docker 发送 SIGHUP 热加载；等待窗口内未回读到生效值时自动恢复旧配置。拉取镜像将优先走新镜像源。', { mirrors: mirrorLines() })) return;
+      if (!approved || Date.now() >= approved.expires) { invalidate(); return; }
+      approved = null; sync();
+      await runAt(execution, 'mirrors.apply', params, '应用镜像源');
+      await load();
+    }, 'danger-button', true);
+    async function load() {
+      if (busy || !allowed()) return;
+      busy = true; approved = null; sync();
+      summary.replaceChildren(note('正在读取 daemon.json 配置与 Docker 生效镜像源…'));
+      try {
+        const result = await action('mirrors.status', {}, '镜像源状态');
+        snapshot = result?.ok === true ? result : null;
+        if (snapshot) {
+          summary.replaceChildren(kv([
+            ['配置值（daemon.json）', list(snapshot.configured).join('\n') || '（未配置镜像源）'],
+            ['生效值（Docker info）', snapshot.effective_status === 'ok' ? list(snapshot.effective).join('\n') || '（无镜像源）' : 'N/A · Docker info 不可读'],
+            ['持久化写入', snapshot.writable === true ? '可用 · overlay 绑定挂载' : '不可用']
+          ]));
+          reason.textContent = text(snapshot.reason, '');
+          if (snapshot.writable === true && !editor.value) editor.value = list(snapshot.configured).join('\n');
+        } else { summary.replaceChildren(resultBlock(result)); reason.textContent = '状态读取失败；修改入口保持禁用。'; }
+      } catch (error) { snapshot = null; summary.replaceChildren(note(error.message, 'danger')); }
+      finally { busy = false; sync(); }
+    }
+    const loadButton = button('读取镜像源状态', load);
+    function sync() {
+      const writable = snapshot?.ok === true && snapshot.writable === true;
+      loadButton.disabled = busy || !allowed();
+      editorWrap.hidden = !writable;
+      preview.disabled = busy || !allowed() || !writable || !validInput();
+      apply.disabled = busy || !allowed() || !writable || !approved;
+      if (snapshot && !writable) reason.textContent = `${text(snapshot.reason, '当前镜像未启用 daemon.json 持久化挂载')}；不提供修改入口。`;
+    }
+    editor.addEventListener('input', invalidate);
+    editorWrap.append(field('镜像源列表（每行一个 https 根地址）', editor), append(node('div', 'actions'), preview, apply), output, execution);
+    append(p, note('换源写入 /mnt/overlay/etc/docker/daemon.json（绑定挂载到 /etc/docker/daemon.json），重启后保留。仅接受公网 https 根地址；预览后 300 秒内确认有效。', ''), append(node('div', 'toolbar'), loadButton), summary, reason, editorWrap);
+    sync(); if (allowed()) load();
+    return p;
+  }
+
+  function timeNetPanel() {
+    const p = panel('时间同步与网络检查');
+    const output = node('div'); const netOut = node('div');
+    const allowed = () => !!S.csrf && S.authenticated;
+    const sync = button('立即同步时间（重启 timesyncd）', async () => {
+      await runAt(output, 'time.sync', { confirm: true }, '时间同步',
+        '将重启 systemd-timesyncd 并等待 NTPSynchronized 回读；同步可能引起系统时间跳变，影响依赖时间的服务与证书校验。');
+    }, 'primary', !allowed());
+    const check = button('运行网络检查（网关 / DNS / 镜像源）', async () => {
+      if (!allowed()) return;
+      check.disabled = true;
+      netOut.replaceChildren(note('正在对固定目标做 DNS 解析与 TCP 连通检查…'));
+      try {
+        const result = await action('netcheck.run', {}, '网络检查');
+        if (result?.ok === true && Array.isArray(result.targets)) {
+          const kinds = { gateway: '网关', dns: 'DNS', mirror: '镜像源' };
+          netOut.replaceChildren(result.targets.length ? table(['目标', '类型', '解析地址', 'DNS 解析', 'TCP 连通', '延迟', '错误'], result.targets.map((t) => [
+            text(t.target), kinds[t.kind] || text(t.kind), text(t.address),
+            t.resolved === true ? '成功' : '失败', t.tcp_ok === true ? '可达' : '不可达',
+            typeof t.latency_ms === 'number' && t.latency_ms >= 0 ? `${t.latency_ms} ms` : 'N/A', text(t.error, '—')
+          ])) : empty(text(result.reason, '未发现网关、DNS 或镜像源检查目标。')));
+        } else netOut.replaceChildren(resultBlock(result));
+      } catch (error) { netOut.replaceChildren(note(error.message, 'danger')); }
+      finally { check.disabled = !allowed(); }
+    }, '', !allowed());
+    append(p, note('检查目标固定为默认网关、resolv.conf DNS 与 daemon.json 镜像源主机，不接受任意地址探测；TCP 探测仅连接对应服务端口。'), append(node('div', 'toolbar'), sync, check), output, netOut);
+    return p;
   }
 
   function otaInstallReason() {
@@ -2284,10 +2403,164 @@
       finally { officialBusy = false; officialLoad.disabled = !officialAllowed(); drawOfficial(); }
     }
     append(official, note('版本直接读取官方 ha core/addons/supervisor/os info 的 version_latest；选用后仅填入上方对应更新表单，仍须经既有能力检查与二次确认。独立容器不按此处版本自动拉取可变镜像 tag，仍须本地已批准 ARM64 digest。'), append(node('div', 'toolbar'), officialLoad), officialOut, officialTable);
-    drawAddons(); syncAddon(); drawOfficial(); root.append(addons, official);
+    drawAddons(); syncAddon(); drawOfficial(); root.append(addons, official, storePanel(), authPanel(), recorderPanel());
     if (!S.addons.at && addonAvailable()) loadAddons();
     if (!S.official.at && officialAllowed()) loadOfficial();
   }
+  function storePanel() {
+    const p = panel('加载项仓库 · 官方 HA CLI');
+    const out = node('div'); const tableOut = node('div'); const execution = node('div');
+    let rows = []; let busy = false;
+    const allowed = () => !!S.csrf && S.authenticated && !S.stateError;
+    const url = input('url', '', 200); url.placeholder = 'https://github.com/owner/repo（公网 https 仓库地址）'; url.autocomplete = 'off';
+    function draw() {
+      tableOut.replaceChildren(rows.length ? table(['名称', 'Slug', '保护', '操作'], rows.map((r) => [
+        text(r.name), text(r.slug), r.protected === true ? '官方 / 本地 · 受保护' : '可删除',
+        r.protected === true ? node('span', 'muted', '—') : button('删除仓库', async () => {
+          const slug = String(r.slug);
+          await runAt(execution, 'store.remove', { slug, confirm: true }, `删除加载项仓库 · ${slug}`,
+            `将调用官方 ha store delete ${slug}。仍被已安装加载项使用的仓库会被 CLI 拒绝；删除后该仓库的加载项不再出现在商店。执行后回读仓库列表确认。`);
+          await load();
+        }, 'small-button', !allowed() || busy)
+      ])) : empty('尚未读取仓库列表，或 Supervisor 未返回仓库。'));
+    }
+    async function load() {
+      if (busy || !allowed()) return;
+      busy = true; sync();
+      out.replaceChildren(note('正在读取 ha supervisor info 的仓库列表…'));
+      try {
+        const result = await action('store.list', {}, '加载项仓库列表');
+        if (result?.ok === true && Array.isArray(result.repositories)) {
+          rows = result.repositories.slice(0, 64).map((r) => obj(r));
+          out.replaceChildren(note(`已读取 ${rows.length} 个仓库；core / local 受保护，不可删除。`));
+        } else { rows = []; out.replaceChildren(resultBlock(result)); }
+      } catch (error) { rows = []; out.replaceChildren(note(error.message, 'danger')); }
+      finally { busy = false; sync(); draw(); }
+    }
+    const add = button('添加仓库', async () => {
+      const value = url.value.trim();
+      if (busy || !allowed()) return;
+      if (!/^https:\/\/\S+$/.test(value) || value.length > 200) { execution.replaceChildren(note('仓库地址必须是公网 https 地址（最长 200 字符），最终由后端核验。', 'danger')); return; }
+      await runAt(execution, 'store.add', { url: value, confirm: true }, '添加加载项仓库',
+        `将调用官方 ha store add ${value} 并刷新商店，随后回读仓库列表确认新增。第三方仓库的加载项由仓库作者维护，安装前请自行核对来源。`);
+      await load();
+    }, 'primary', true);
+    const loadButton = button('读取仓库列表', load, '', true);
+    function sync() {
+      loadButton.disabled = busy || !allowed();
+      add.disabled = busy || !allowed() || !/^https:\/\/\S+$/.test(url.value.trim());
+      url.disabled = busy || !allowed();
+    }
+    url.addEventListener('input', sync);
+    append(p, note('仓库增删仅通过官方 ha store add / delete；添加与删除均回读 supervisor info 的 addons_repositories 确认。被已安装加载项使用的仓库删除会被拒绝。'), append(node('div', 'toolbar'), loadButton), out, tableOut, append(node('div', 'toolbar'), field('新仓库 https 地址', url), add), execution);
+    sync(); draw(); if (allowed()) load();
+    return p;
+  }
+
+  function authPanel() {
+    const p = panel('HA 账号密码重置 · 官方 HA CLI');
+    const out = node('div'); const execution = node('div');
+    let users = []; let busy = false;
+    const allowed = () => !!S.csrf && S.authenticated && !S.stateError;
+    const userSelect = select([]);
+    const password = input('password', '', 128); password.autocomplete = 'new-password';
+    const repeat = input('password', '', 128); repeat.autocomplete = 'new-password';
+    const reason = node('p', 'small muted');
+    const validPassword = (value) => value.length >= 8 && value.length <= 128 && !/[\u0000-\u001f]/.test(value);
+    const load = button('读取 HA 用户', async () => {
+      if (busy || !allowed()) return;
+      busy = true; sync();
+      out.replaceChildren(note('正在读取 ha auth list…'));
+      try {
+        const result = await action('auth.list', {}, 'HA 用户列表');
+        if (result?.ok === true && Array.isArray(result.users)) {
+          users = result.users.slice(0, 64).map((u) => obj(u));
+          out.replaceChildren(table(['用户名', '名称', '所有者', '启用', '仅本地'], users.map((u) => [text(u.username), text(u.name), u.is_owner === true ? '是' : '否', u.is_active === true ? '是' : '否', u.local_only === true ? '是' : '否'])));
+        } else { users = []; out.replaceChildren(resultBlock(result)); }
+      } catch (error) { users = []; out.replaceChildren(note(error.message, 'danger')); }
+      finally { busy = false; sync(); }
+    }, '', true);
+    const submit = button('重置密码', async () => {
+      if (busy || !allowed()) return;
+      const username = userSelect.value;
+      if (!username || !validPassword(password.value) || password.value !== repeat.value) { sync(); return; }
+      await runAt(execution, 'auth.reset', { username, password: password.value, confirm: true }, `重置 HA 密码 · ${username}`,
+        `将调用官方 ha auth reset 重置用户 ${username} 的密码，并回读用户仍处于启用状态。密码只随本次请求提交，不在结果、任务记录或审计中显示；重置后该用户已登录的会话可能失效。`);
+      password.value = ''; repeat.value = ''; sync();
+    }, 'danger-button', true);
+    function sync() {
+      const current = userSelect.value;
+      userSelect.replaceChildren(...users.map((u) => { const o = node('option', '', `${text(u.username)} · ${text(u.name)}`); o.value = String(u.username); return o; }));
+      if (users.some((u) => String(u.username) === current)) userSelect.value = current;
+      load.disabled = busy || !allowed();
+      userSelect.disabled = busy || !allowed() || !users.length;
+      password.disabled = repeat.disabled = busy || !allowed() || !users.length;
+      submit.disabled = busy || !allowed() || !userSelect.value || !validPassword(password.value) || password.value !== repeat.value;
+      reason.textContent = !users.length ? '先读取 HA 用户列表；不凭猜测提供用户名。' : !validPassword(password.value) ? '密码需 8–128 位且不含控制字符；最终由 HA 密码策略核验。' : password.value !== repeat.value ? '两次输入的密码不一致。' : '密码不会显示或记录；提交前须再次确认。';
+    }
+    userSelect.addEventListener('change', sync); password.addEventListener('input', sync); repeat.addEventListener('input', sync);
+    append(p, note('仅通过官方 ha auth list / reset；不读取、显示或存储现有密码。重置后请用新密码登录 Home Assistant 验证。'), append(node('div', 'toolbar'), load), out, append(node('div', 'form-grid'), field('HA 用户', userSelect), field('新密码', password), field('重复新密码', repeat)), reason, append(node('div', 'actions'), submit), execution);
+    sync();
+    return p;
+  }
+
+  function recorderPanel() {
+    const p = panel('历史数据保留 · recorder.purge_keep_days');
+    const summary = node('div'); const output = node('div'); const execution = node('div');
+    let snapshot = null; let approved = null; let busy = false;
+    const allowed = () => !!S.csrf && S.authenticated && !S.stateError;
+    const days = input('number', '', 3); days.min = '1'; days.max = '365'; days.step = '1';
+    const validDays = () => /^\d+$/.test(days.value) && Number(days.value) >= 1 && Number(days.value) <= 365;
+    async function load() {
+      if (busy || !allowed()) return;
+      busy = true; approved = null; sync();
+      summary.replaceChildren(note('正在读取 configuration.yaml 与数据库大小…'));
+      try {
+        const result = await action('recorder.status', {}, 'recorder 保留配置');
+        snapshot = result?.ok === true ? result : null;
+        if (snapshot) summary.replaceChildren(kv([
+          ['当前保留天数', `${number(snapshot.purge_keep_days, 0)} 天 · ${snapshot.source === 'configured' ? '显式配置' : 'HA 默认'}`],
+          ['数据库大小', bytesLabel(snapshot.db_bytes)],
+          ['配置文件', text(snapshot.config_path)], ['数据库文件', text(snapshot.db_path)]
+        ]));
+        else summary.replaceChildren(resultBlock(result));
+      } catch (error) { snapshot = null; summary.replaceChildren(note(error.message, 'danger')); }
+      finally { busy = false; sync(); }
+    }
+    const loadButton = button('读取保留配置', load, '', true);
+    const preview = button('生成修改预览', async () => {
+      if (busy || !allowed() || !validDays()) return;
+      approved = null; busy = true; sync();
+      const result = await runAt(output, 'recorder.preview', { days: Number(days.value) }, 'recorder 保留天数预览');
+      busy = false;
+      if (result?.ok === true && validToken(result.token) && typeof result.ttl === 'number' && result.ttl > 0) {
+        approved = { token: result.token, days: Number(days.value), expires: Date.now() + result.ttl * 1000 };
+        output.prepend(note(`预览有效 ${result.ttl} 秒：${number(result.current, 0)} 天 → ${number(result.target, 0)} 天。应用将写入 configuration.yaml 并重启 Core；失败自动恢复旧配置。`));
+      }
+      sync();
+    }, 'primary', true);
+    const apply = button('确认修改并重启 Core', async () => {
+      if (!approved || Date.now() >= approved.expires || Number(days.value) !== approved.days) { invalidate(); return; }
+      const params = { token: approved.token, confirm: true };
+      if (!await confirmAction('修改 recorder 保留天数', `将把 purge_keep_days 改为 ${approved.days} 天并重启 Home Assistant Core。历史数据按新保留天数在运行中清理，缩短保留会永久删除更早的历史；请先备份。失败时自动恢复旧配置并再次重启 Core。`, params)) return;
+      if (!approved || Date.now() >= approved.expires) { invalidate(); return; }
+      approved = null; sync();
+      await runAt(execution, 'recorder.apply', params, '应用 recorder 保留天数');
+      await load();
+    }, 'danger-button', true);
+    function invalidate() { approved = null; output.replaceChildren(note('输入已变化或预览过期，必须重新预览。')); sync(); }
+    function sync() {
+      loadButton.disabled = busy || !allowed();
+      days.disabled = busy || !allowed();
+      preview.disabled = busy || !allowed() || !validDays();
+      apply.disabled = busy || !allowed() || !approved;
+    }
+    days.addEventListener('input', invalidate);
+    append(p, note('仅修改 recorder 块的 purge_keep_days（1–365 天）；内联或 !include 的 recorder 配置会被拒绝。写入后回读配置并等待 Core 运行状态确认。'), append(node('div', 'toolbar'), loadButton), summary, append(node('div', 'toolbar'), field('保留天数（1–365）', days), preview, apply), output, execution);
+    sync(); if (allowed()) load();
+    return p;
+  }
+
   function renderContainerDetail(destination, c) {
     const kind = containerClass(c); const id = text(c.id, '');
     const p = panel(`${text(c.name || c.id)} · ${classificationLabel(c)}`, button('关闭详情', () => { destination.replaceChildren(); S.selectedContainer = ''; }));
@@ -2461,6 +2734,132 @@
     });
     candidates.append(rows.length ? table(['选择', '对象', '完整 ID', '状态', '保护 / 原因'], rows) : empty('没有容器快照候选，不生成示例对象。'));
     append(clean, candidates, preview, output, append(node('div', 'actions'), apply), execution); root.append(clean);
+    root.append(imagesCleanupPanel(), journalPanel());
+  }
+
+  function imagesCleanupPanel() {
+    const p = panel('镜像清理 · 选择未保护镜像 → 预览 → 确认');
+    p.append(note('被容器使用、带 io.hass.* 标签的 HA 系统镜像、本地已批准 digest 与回退事务备份镜像受保护，不可选。仅删除明确选择的镜像 ID（1–32 个）；不删除容器、卷、日志或 HA 数据。', 'warning'));
+    const summary = node('div'); const out = node('div'); const candidates = node('div'); const execution = node('div');
+    let rows = []; let approved = null; let busy = false; let checks = [];
+    const allowed = () => !!S.csrf && S.authenticated && !S.stateError && dockerAvailable() === true;
+    const selectedIds = () => checks.filter((x) => x.input.checked && !x.input.disabled).map((x) => x.id);
+    function invalidate() {
+      approved = null; apply.disabled = true;
+      preview.disabled = busy || !allowed() || !selectedIds().length || selectedIds().length > 32;
+      out.replaceChildren(note('选择已变化或预览过期，必须重新预览（上限 32 个镜像）。'));
+    }
+    function draw() {
+      checks = [];
+      const tableRows = rows.map((r) => {
+        const box = input('checkbox'); box.value = String(r.id);
+        const selectable = r.protected !== true && /^sha256:[a-f0-9]{64}$/.test(String(r.id));
+        box.disabled = !selectable || !allowed();
+        box.setAttribute('aria-label', `选择清理镜像 ${text(list(r.tags)[0] || r.id)}${selectable ? '' : '，受保护不可选'}`);
+        checks.push({ id: String(r.id), input: box }); box.addEventListener('change', invalidate);
+        return [box, list(r.tags).join('\n') || '（无标签 · dangling）', String(r.id), bytesLabel(r.size_bytes), bytesLabel(r.shared_bytes), r.protected === true ? `受保护：${text(r.reason, '原因未提供')}` : '可清理 · 仍须服务端预览核验'];
+      });
+      candidates.replaceChildren(tableRows.length ? table(['选择', '标签', '镜像 ID', '大小', '共享', '保护 / 原因'], tableRows) : empty('尚未读取镜像清单，或引擎未返回镜像。'));
+    }
+    async function load() {
+      if (busy || !allowed()) return;
+      busy = true; approved = null; sync();
+      summary.replaceChildren(note('正在读取 Docker 镜像清单与层占用…'));
+      try {
+        const result = await action('images.list', {}, '镜像清单');
+        if (result?.ok === true && Array.isArray(result.images)) {
+          rows = result.images.slice(0, 256).map((r) => obj(r));
+          summary.replaceChildren(kv([['镜像层总占用', bytesLabel(result.layers_bytes)], ['未保护镜像可回收（估算）', bytesLabel(result.reclaimable_bytes)]]));
+        } else { rows = []; summary.replaceChildren(resultBlock(result)); }
+      } catch (error) { rows = []; summary.replaceChildren(note(error.message, 'danger')); }
+      finally { busy = false; sync(); draw(); }
+    }
+    const loadButton = button('读取镜像清单', load, '', true);
+    const preview = button('生成镜像清理预览', async () => {
+      const ids = selectedIds();
+      if (busy || !allowed() || !ids.length || ids.length > 32) return;
+      approved = null; busy = true; sync();
+      const result = await runAt(out, 'images.preview', { ids }, '镜像清理预览');
+      busy = false;
+      if (result?.ok === true && validToken(result.token) && Array.isArray(result.ids) && JSON.stringify(result.ids) === JSON.stringify(ids) && typeof result.ttl === 'number' && result.ttl > 0) {
+        approved = { token: result.token, ids: result.ids.slice(), expires: Date.now() + result.ttl * 1000 };
+        out.prepend(note(`后端已核验 ${result.ids.length} 个镜像 · 预计释放 ${bytesLabel(result.estimated_bytes)} · 有效 ${result.ttl} 秒。选择改变必须重新预览。`));
+      }
+      sync();
+    }, 'primary', true);
+    const apply = button('确认删除已预览镜像', async () => {
+      if (!approved || Date.now() >= approved.expires || JSON.stringify(selectedIds()) !== JSON.stringify(approved.ids)) { invalidate(); return; }
+      const params = { token: approved.token };
+      if (!await confirmAction('镜像清理', '不可逆删除。仅删除服务端 token 绑定的未保护镜像；执行时再次核验保护与指纹，目标变化即拒绝。删除后如需再用须重新拉取。执行结果未知时不自动重复。', { ids: approved.ids })) return;
+      if (!approved || Date.now() >= approved.expires) { invalidate(); return; }
+      approved = null; sync();
+      checks.forEach((x) => { x.input.disabled = true; });
+      await runAt(execution, 'images.clean', params, '镜像清理');
+      await load();
+    }, 'danger-button', true);
+    function sync() {
+      loadButton.disabled = busy || !allowed();
+      preview.disabled = busy || !allowed() || !selectedIds().length || selectedIds().length > 32;
+      apply.disabled = busy || !allowed() || !approved;
+    }
+    append(p, append(node('div', 'toolbar'), loadButton), summary, candidates, preview, out, append(node('div', 'actions'), apply), execution);
+    sync(); draw(); if (allowed()) load();
+    return p;
+  }
+
+  function journalPanel() {
+    const p = panel('Journal 日志清理 · vacuum');
+    const summary = node('div'); const out = node('div'); const execution = node('div');
+    let approved = null; let busy = false;
+    const allowed = () => !!S.csrf && S.authenticated && !S.stateError;
+    const mode = select([['size', '按大小上限（MiB）'], ['time', '按保留天数']]);
+    const value = input('number', ''); value.min = '32'; value.max = '4096'; value.step = '1';
+    const bounds = () => mode.value === 'size' ? [32, 4096] : [1, 90];
+    const validValue = () => { const [lo, hi] = bounds(); return /^\d+$/.test(value.value) && Number(value.value) >= lo && Number(value.value) <= hi; };
+    function invalidate() { approved = null; out.replaceChildren(note('输入已变化或预览过期，必须重新预览。')); sync(); }
+    async function load() {
+      if (busy || !allowed()) return;
+      busy = true; approved = null; sync();
+      summary.replaceChildren(note('正在读取 journalctl --disk-usage…'));
+      try {
+        const result = await action('journal.status', {}, 'journal 用量');
+        summary.replaceChildren(result?.ok === true ? kv([['当前 journal 占用', bytesLabel(result.usage_bytes)]]) : resultBlock(result));
+      } catch (error) { summary.replaceChildren(note(error.message, 'danger')); }
+      finally { busy = false; sync(); }
+    }
+    const loadButton = button('读取 journal 用量', load, '', true);
+    const preview = button('生成清理预览', async () => {
+      if (busy || !allowed() || !validValue()) return;
+      approved = null; busy = true; sync();
+      const result = await runAt(out, 'journal.preview', { mode: mode.value, value: Number(value.value) }, 'journal 清理预览');
+      busy = false;
+      if (result?.ok === true && validToken(result.token) && typeof result.ttl === 'number' && result.ttl > 0) {
+        approved = { token: result.token, expires: Date.now() + result.ttl * 1000 };
+        out.prepend(note(`预览有效 ${result.ttl} 秒：当前 ${bytesLabel(result.usage_bytes)} · ${text(result.target)}。仅清理已归档日志，活动日志不受影响。`));
+      }
+      sync();
+    }, 'primary', true);
+    const apply = button('确认清理 journal', async () => {
+      if (!approved || Date.now() >= approved.expires) { invalidate(); return; }
+      const params = { token: approved.token, confirm: true };
+      if (!await confirmAction('journal 日志清理', '将执行 journalctl vacuum，永久删除超出上限的已归档日志；执行后回读实际用量。被清理的历史日志无法恢复，排查问题前请先导出需要的日志。', params)) return;
+      if (!approved || Date.now() >= approved.expires) { invalidate(); return; }
+      approved = null; sync();
+      await runAt(execution, 'journal.clean', params, 'journal 日志清理');
+      await load();
+    }, 'danger-button', true);
+    function sync() {
+      const [lo, hi] = bounds(); value.min = String(lo); value.max = String(hi);
+      loadButton.disabled = busy || !allowed();
+      mode.disabled = value.disabled = busy || !allowed();
+      preview.disabled = busy || !allowed() || !validValue();
+      apply.disabled = busy || !allowed() || !approved;
+    }
+    mode.addEventListener('change', () => { value.value = ''; invalidate(); });
+    value.addEventListener('input', invalidate);
+    append(p, note('vacuum 仅删除已归档 journal 文件：按大小上限 32–4096 MiB，或按保留天数 1–90 天。不清理 HA / 容器日志文件。'), append(node('div', 'toolbar'), loadButton), summary, append(node('div', 'toolbar'), field('清理方式', mode), field('数值', value), preview, apply), out, execution);
+    sync(); if (allowed()) load();
+    return p;
   }
 
   function logSources() {

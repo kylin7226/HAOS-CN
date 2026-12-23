@@ -166,6 +166,20 @@ class Engine:
         # remove volumes, prune images, or touch active log files.
         return await self._request("DELETE", f"/containers/{identity}?force=false&v=false")
 
+    async def image_list(self):
+        return await self._request("GET", "/images/json")
+
+    async def df(self):
+        return await self._request("GET", "/system/df")
+
+    async def info(self):
+        return await self._request("GET", "/info")
+
+    async def image_remove(self, identity: str):
+        text(identity, r"sha256:[a-f0-9]{64}", 71)
+        # force=false: Docker itself refuses images referenced by any container.
+        return await self._request("DELETE", f"/images/{identity}?force=false")
+
 
 class FixtureEngine:
     """Deterministic isolated engine; faults/hooks are exclusively test controls."""
@@ -179,6 +193,9 @@ class FixtureEngine:
         self.containers = {FIXTURE_ID: self._container(FIXTURE_ID, "demo", FIXTURE_IMAGE),
                            MANAGED_ID: self._container(MANAGED_ID, "homeassistant", FIXTURE_IMAGE)}
         self.containers[MANAGED_ID]["Config"]["Labels"] = {"io.hass.type": "homeassistant"}
+        self.mirrors = ["https://mirror.example.invalid/"]
+        self.removed_images = set()
+        self.dangling_image = "sha256:" + "3" * 64
 
     @staticmethod
     def _container(identity, name, image):
@@ -203,7 +220,46 @@ class FixtureEngine:
 
     async def list(self):
         self._call("list")
-        return [{"Id": identity} for identity in sorted(self.containers)]
+        return [{"Id": identity, "ImageID": item["Image"]} for identity, item in sorted(self.containers.items())]
+
+    async def image_list(self):
+        self._call("image_list")
+        rows = []
+        for reference, item in sorted(self.images.items()):
+            if item["Id"] in self.removed_images:
+                continue
+            rows.append({"Id": item["Id"], "RepoTags": [reference.rsplit("@", 1)[0] + ":fixture"],
+                         "RepoDigests": [reference], "Size": 16384, "SharedSize": 4096,
+                         "Created": 1767225600, "Labels": item.get("Labels", {})})
+        if self.dangling_image not in self.removed_images:
+            rows.append({"Id": self.dangling_image, "RepoTags": [], "RepoDigests": [],
+                         "Size": 8192, "SharedSize": 0, "Created": 1767225600, "Labels": {}})
+        return rows
+
+    async def df(self):
+        self._call("df")
+        rows = await self.image_list()
+        used = [item["Image"] for item in self.containers.values()]
+        return {"LayersSize": sum(row["Size"] for row in rows),
+                "Images": [{"Id": row["Id"], "Size": row["Size"], "SharedSize": row["SharedSize"],
+                            "Containers": used.count(row["Id"])} for row in rows]}
+
+    async def info(self):
+        self._call("info")
+        return {"RegistryConfig": {"Mirrors": list(self.mirrors)}}
+
+    async def image_remove(self, identity):
+        self._call("image_remove", identity)
+        if any(item["Image"] == identity for item in self.containers.values()):
+            raise Rejected("image is in use by a container")
+        known = {item["Id"] for item in self.images.values()} | {self.dangling_image}
+        if identity not in known or identity in self.removed_images:
+            raise Rejected("image no longer exists")
+        self.removed_images.add(identity)
+        for reference, item in list(self.images.items()):
+            if item["Id"] == identity:
+                del self.images[reference]
+        return [{"Deleted": identity}]
 
     async def inspect(self, identity):
         self._call("inspect", identity)
@@ -893,6 +949,115 @@ class Containers:
                 return {"ok": False, "removed": removed, "reason": "cleanup stopped: target changed, expired or engine refused deletion"}
             return {"ok": True, "removed": removed}
 
+    IMAGE_ID = r"sha256:[a-f0-9]{64}"
+
+    async def _image_rows(self):
+        rows = await self.engine.image_list()
+        if type(rows) is not list or len(rows) > 512:
+            raise Rejected("image inventory limit exceeded")
+        listing = await self.engine.list()
+        if type(listing) is not list or len(listing) > 256:
+            raise Rejected("container inventory limit exceeded")
+        used = set()
+        for entry in listing:
+            value = entry.get("ImageID")
+            if isinstance(value, str) and re.fullmatch(self.IMAGE_ID, value):
+                used.add(value)
+        approved = set()
+        for reference in self.store.read("images.json", {}).get("arm64", [])[:64]:
+            if not isinstance(reference, str) or not re.fullmatch(IMAGE_PATTERN, reference):
+                continue
+            try:
+                item = await self.engine.image(reference)
+                if isinstance(item.get("Id"), str):
+                    approved.add(item["Id"])
+            except Rejected:
+                pass  # An approved digest that is not locally present protects nothing.
+        retained = set()
+        for transaction in self._transactions().values():
+            if transaction.get("status") != "restored":
+                image = (transaction.get("backup") or {}).get("Image")
+                if isinstance(image, str) and re.fullmatch(self.IMAGE_ID, image):
+                    retained.add(image)
+        result = []
+        for row in rows:
+            identity = text(row["Id"], self.IMAGE_ID, 71)
+            tags = row.get("RepoTags") or []
+            if type(tags) is not list or len(tags) > 64:
+                raise Rejected("invalid image tags")
+            labels = row.get("Labels") or {}
+            reasons = []
+            if identity in used:
+                reasons.append("容器使用中")
+            if any(isinstance(key, str) and key.startswith("io.hass.") for key in labels):
+                reasons.append("HA 系统镜像")
+            if identity in approved:
+                reasons.append("本地已批准镜像")
+            if identity in retained:
+                reasons.append("回滚事务保护")
+            result.append({"id": identity, "tags": tags, "size_bytes": max(0, int(row.get("Size", 0))),
+                           "shared_bytes": max(0, int(row.get("SharedSize", 0))),
+                           "created": int(row.get("Created", 0)),
+                           "protected": bool(reasons), "reason": "、".join(reasons) or "未被使用，可清理"})
+        if len({row["id"] for row in result}) != len(result):
+            raise Rejected("ambiguous image inventory")
+        return result
+
+    async def images_list(self):
+        async with self.lock:
+            rows = await self._image_rows()
+            usage = await self.engine.df()
+            layers = int(usage.get("LayersSize", 0))
+            reclaimable = sum(max(0, row["size_bytes"] - row["shared_bytes"])
+                              for row in rows if not row["protected"])
+            return {"ok": True, "images": rows, "layers_bytes": layers, "reclaimable_bytes": reclaimable}
+
+    async def images_preview(self, identities: list[str]):
+        if type(identities) is not list or not 1 <= len(identities) <= 32 or len(set(identities)) != len(identities):
+            raise Rejected("image cleanup requires unique explicit image IDs")
+        async with self.lock:
+            rows = {row["id"]: row for row in await self._image_rows()}
+            items, total = [], 0
+            for identity in identities:
+                text(identity, self.IMAGE_ID, 71)
+                row = rows.get(identity)
+                if row is None:
+                    raise Rejected("image no longer exists")
+                if row["protected"]:
+                    raise Rejected("image protected: " + row["reason"])
+                items.append({"id": identity, "fingerprint": hashlib.sha256(
+                    json.dumps([row["tags"], row["size_bytes"]], sort_keys=True).encode()).hexdigest()})
+                total += max(0, row["size_bytes"] - row["shared_bytes"])
+            token = self._token("image_cleanup")
+            self.plans[token] = {"kind": "image_cleanup", "items": items, "expires": self.clock() + self.TTL}
+            return {"ok": True, "token": token, "ttl": self.TTL, "ids": identities, "estimated_bytes": total,
+                    "scope": "仅未使用且未受保护的镜像；共享层按保守口径估算；删除不可回滚，可重新拉取"}
+
+    async def images_clean(self, token: str):
+        async with self.lock:
+            plan = self._consume(token, "image_cleanup")
+            before = int((await self.engine.df()).get("LayersSize", 0))
+            rows = {row["id"]: row for row in await self._image_rows()}
+            removed = []
+            try:
+                for entry in plan["items"]:
+                    if self.clock() >= plan["expires"]:
+                        raise Rejected("image cleanup preview expired")
+                    row = rows.get(entry["id"])
+                    fingerprint = hashlib.sha256(json.dumps(
+                        [row["tags"], row["size_bytes"]], sort_keys=True).encode()).hexdigest() if row else None
+                    if row is None or row["protected"] or fingerprint != entry["fingerprint"]:
+                        raise Rejected("image cleanup target changed or acquired protection")
+                    await self.engine.image_remove(entry["id"])
+                    removed.append(entry["id"])
+            except (Rejected, OSError):
+                return {"ok": False, "removed": removed,
+                        "reason": "image cleanup stopped: target changed, expired or engine refused deletion"}
+            after = int((await self.engine.df()).get("LayersSize", 0))
+            self.sample_cache = None
+            return {"ok": True, "removed": removed, "freed_bytes": max(0, before - after),
+                    "layers_bytes": after}
+
     def disks(self):
         def usage(total, free):
             used = max(0, total - free)
@@ -903,7 +1068,7 @@ class Containers:
             total, free = 64 * 1024**3, 40 * 1024**3
             return [{"id": "data", "mount": "/mnt/data", "total_bytes": total, "free_bytes": free,
                      **usage(total, free), "readonly": True,
-                     "reason": "only explicit adopted stopped-container cleanup is available"}]
+                     "reason": "容器清理见下方安全清理；镜像与日志清理见独立面板"}]
         result = []
         for name, path in (("data", "/mnt/data"), ("boot", "/mnt/boot"), ("overlay", "/mnt/overlay")):
             try:
@@ -911,7 +1076,7 @@ class Containers:
                 total, free = info.f_blocks * info.f_frsize, info.f_bavail * info.f_frsize
                 result.append({"id": name, "mount": path, "total_bytes": total, "free_bytes": free,
                                **usage(total, free), "readonly": True,
-                               "reason": "filesystem/volume/log/prune cleanup prohibited"})
+                               "reason": "卷与文件系统清理不提供；镜像与日志清理见独立面板"})
             except OSError:
                 result.append({"id": name, "readonly": True, "reason": "mount unavailable"})
         return result

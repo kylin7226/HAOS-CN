@@ -1,0 +1,14 @@
+[Unit]
+Description=Seed persistent Docker daemon configuration for Rock 5B manager
+DefaultDependencies=no
+Requires=mnt-overlay.mount
+After=mnt-overlay.mount
+Before=etc-docker-daemon.json.mount
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'mkdir -p /mnt/overlay/etc/docker && [ -f /mnt/overlay/etc/docker/daemon.json ] || cp -p /etc/docker/daemon.json /mnt/overlay/etc/docker/daemon.json'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=haos-bind.target

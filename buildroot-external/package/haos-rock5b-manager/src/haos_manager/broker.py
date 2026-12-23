@@ -14,7 +14,7 @@ from .protocol import MAX_MESSAGE, peer_uid, read_message, send_message
 from .terminal import Terminal
 from .tasks import Tasks
 
-OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.images", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "hardware.apply", "network.status", "network.preview", "network.apply", "network.confirm", "official.versions", "repair.status", "repair.check", "repair.apply", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ssh.confirm_disable", "ota.status", "ota.check", "ota.install", "ota.url_install", "backups.list", "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "slots.status", "slots.switch", "diagnostics.read", "settings.preview", "settings.apply", "manager.credentials", "manager.listener"))
+OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.images", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "network.status", "network.preview", "network.apply", "network.confirm", "official.versions", "repair.status", "repair.check", "repair.apply", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ssh.confirm_disable", "ota.status", "ota.check", "ota.install", "ota.url_install", "backups.list", "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "slots.status", "slots.switch", "diagnostics.read", "manager.credentials", "manager.listener", "images.list", "images.preview", "images.clean", "journal.status", "journal.preview", "journal.clean", "mirrors.status", "mirrors.preview", "mirrors.apply", "auth.list", "auth.reset", "core.safe_restart", "store.list", "store.add", "store.remove", "recorder.status", "recorder.preview", "recorder.apply", "time.sync", "netcheck.run", "supervisor.recover"))
 
 
 class Broker:
@@ -168,7 +168,7 @@ class Broker:
                         operation == "files.upload" and params.get("phase") != "finish"):
                     self.audit(operation, result.get("ok") is True)
             elif operation in OPERATIONS:
-                if operation in {"snapshot", "logs.read", "container.inspect", "container.images", "config.preview", "container.preview", "disk.preview", "ota.status", "ssh.preview", "settings.preview", "backups.list", "diagnostics.read", "slots.status", "network.status", "network.preview", "network.confirm"}:
+                if operation in {"snapshot", "logs.read", "container.inspect", "container.images", "config.preview", "container.preview", "disk.preview", "ota.status", "ssh.preview", "backups.list", "diagnostics.read", "slots.status", "network.status", "network.preview", "network.confirm", "images.list", "images.preview", "journal.status", "journal.preview", "mirrors.status", "mirrors.preview", "auth.list", "store.list", "recorder.status", "recorder.preview", "netcheck.run"}:
                     result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
                     if operation == "snapshot":
                         result = {**result, "tasks": self.tasks.list()}

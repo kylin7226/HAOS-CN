@@ -111,7 +111,7 @@ CI 审计对关闭变体执行零残留检查，并拒绝板级 overlay 携带�
 该开关化改造仅通过本地 fixture 回归，未做关闭选项的完整 AArch64 构建验证。
 
 **当前状态：部分实现，不是完整计划验收或可发行镜像。** 已有独立认证/broker/PTY、
-固定操作与后台任务、容器接管/镜像重建/失败恢复、限量日志、共享指标协议及十页网页。
+固定操作与后台任务、容器接管/镜像重建/失败恢复、限量日志、共享指标协议及十一页网页。
 两轮评审修复已完成：会话代际防陈旧响应、终端授权本地预留与 broker 失败回滚、登录/终端
 授权成功审计、审计有界只读尾部随快照下发、快照身份字段与 N/A 降级、本地 root `passwd`
 改密、CPU 写入仅 fixture（生产后端禁用）、任务未预期异常降级 unknown、Docker 响应解析
@@ -142,6 +142,16 @@ swap 与数据盘只读显示、`ha mounts/time/resolution info` 只读诊断、
 以及直接读取官方 `version_latest` 的 Core / 加载项版本选用；独立容器仍须本地已批准 ARM64 digest，
 不按官方版本自动拉取可变 tag。本轮新增的网络写入、风扇写入、修复建议、官方版本选用与各项只读汇总
 均仅通过隔离测试与公开 CLI 源码核对，尚未构建镜像或装板验证。
+2026-12-24 参照冬瓜 HAOS 伴侣页面与 SSH 实测，补入 8 项可移植能力（21 个操作）：
+Docker 悬空镜像清理（在用/HA 标签/已批准 digest 保护 + 预览令牌）、Docker 镜像源换源
+（daemon.json 经 `haos-manager-docker-conf.service` 种子 + `etc-docker-daemon.json.mount`
+绑定挂载持久化到 /mnt/data，SIGHUP 热加载 + 生效回读 + 失败自动回滚，绑定文件原位写入）、
+HA 用户密码重置（经 `ha auth reset`，密码不进结果/审计/任务记录）、Core 安全模式重启、
+加载项仓库增删（core/local 保护）、recorder 保留天数（YAML 写入 + Core 重启 + 回滚）、
+时间同步与固定目标网络连通检查（网关/DNS/镜像源）、Supervisor 启动修复
+（重启 + repair + 6 容器回读），另有 journal 按大小/天数限量清理（32–4096 MiB / 1–90 天）。
+全部走预览→确认→执行→回读→失败回滚→审计闭环；本地 527 项隔离测试通过（3 项跳过），
+并经本地 fixture 演示服务在浏览器逐项验证闭环；尚未构建镜像或装板验证。
 2026-12-23 板端初步验证了 dev 镜像 `18.5.dev511013887570001`：B 槽启动并 mark-good、首次自动初始化、
 HTTP 默认账号登录、`/api/state` 与 `/api/metrics`、诊断 overview/storage/jobs/core、备份列表、
 文件浏览与宿主配置预览，以及经管理器重启 NTP 和 Supervisor（重启后 healthy）；SSH 写入、备份增删恢复、

@@ -23,10 +23,15 @@ define HAOS_ROCK5B_MANAGER_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0644 $(@D)/tmpfiles.d/haos-manager.conf \
 		$(TARGET_DIR)/usr/lib/tmpfiles.d/haos-manager.conf
 	mkdir -p $(TARGET_DIR)/usr/lib/systemd/system/multi-user.target.wants \
-		$(TARGET_DIR)/usr/lib/systemd/system/sockets.target.wants
+		$(TARGET_DIR)/usr/lib/systemd/system/sockets.target.wants \
+		$(TARGET_DIR)/usr/lib/systemd/system/haos-bind.target.wants
 	for unit in $(@D)/systemd/*; do \
 		$(INSTALL) -D -m 0644 $$unit $(TARGET_DIR)/usr/lib/systemd/system/; \
 	done
+	ln -sf ../haos-manager-docker-conf.service \
+		$(TARGET_DIR)/usr/lib/systemd/system/haos-bind.target.wants/haos-manager-docker-conf.service
+	ln -sf ../etc-docker-daemon.json.mount \
+		$(TARGET_DIR)/usr/lib/systemd/system/haos-bind.target.wants/etc-docker-daemon.json.mount
 	ln -sf ../haos-manager-broker.service \
 		$(TARGET_DIR)/usr/lib/systemd/system/multi-user.target.wants/haos-manager-broker.service
 	ln -sf ../haos-manager-metrics.service \

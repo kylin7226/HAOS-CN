@@ -809,6 +809,10 @@ class ManagerArtifactAuditTests(unittest.TestCase):
             path = target / "usr/lib/systemd/system/sockets.target.wants/haos-manager.socket"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.symlink_to("../haos-manager.socket")
+            for name in ("haos-manager-docker-conf.service", "etc-docker-daemon.json.mount"):
+                path = target / "usr/lib/systemd/system/haos-bind.target.wants" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.symlink_to(f"../{name}")
             self.put(target, "etc/passwd", b"haos-manager:x:123:123:fixture:/:/sbin/nologin\n")
             self.put(target, "etc/shadow", b"haos-manager:!:0:0:99999:7:::\n")
             self.put(target, "usr/bin/rkmon-export", self.elf(), 0o755)
@@ -1086,7 +1090,7 @@ class ManagerArtifactAuditTests(unittest.TestCase):
                 (target / "usr/lib/systemd/system" / name).write_bytes(b"[Unit]\nRequires=docker.service\n")
                 with self.assertRaisesRegex(ValueError, "文件不匹配"):
                     self.audit_module.audit(target)
-        for relative in ("multi-user.target.wants/haos-manager-broker.service", "multi-user.target.wants/haos-manager-metrics.service", "multi-user.target.wants/haos-manager-restore.service", "sockets.target.wants/haos-manager.socket"):
+        for relative in ("multi-user.target.wants/haos-manager-broker.service", "multi-user.target.wants/haos-manager-metrics.service", "multi-user.target.wants/haos-manager-restore.service", "sockets.target.wants/haos-manager.socket", "haos-bind.target.wants/haos-manager-docker-conf.service", "haos-bind.target.wants/etc-docker-daemon.json.mount"):
             with self.subTest(relative=relative), self.fixture() as (_, target):
                 path = target / "usr/lib/systemd/system" / relative
                 path.unlink()
@@ -1465,7 +1469,9 @@ class IntegrationTests(unittest.TestCase):
                          "multi-user.target.wants/haos-manager-broker.service",
                          "multi-user.target.wants/haos-manager-metrics.service",
                          "multi-user.target.wants/haos-manager-restore.service",
-                         "sockets.target.wants/haos-manager.socket"):
+                         "sockets.target.wants/haos-manager.socket",
+                         "haos-bind.target.wants/haos-manager-docker-conf.service",
+                         "haos-bind.target.wants/etc-docker-daemon.json.mount"):
             self.assertIn(fragment, makefile)
 
     def test_kernel_and_npu_baseline_unchanged(self):

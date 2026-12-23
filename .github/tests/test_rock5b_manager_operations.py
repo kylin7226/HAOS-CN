@@ -4,6 +4,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -1946,6 +1947,34 @@ assert.equal(sidebar.attrs['aria-hidden'], undefined);
 assert.equal(toggle.attrs['aria-expanded'], 'false');
 """)
 
+    def test_companion_operations_registered_in_frontend_contracts(self):
+        from haos_manager.broker import OPERATIONS as BROKER_OPERATIONS
+        app = (ROOT / "buildroot-external/package/haos-rock5b-manager/assets/app.js").read_text(encoding="utf-8")
+
+        def frontend_set(name):
+            match = re.search(rf"const {name} = new Set\(\[(.*?)\]\)", app, re.S)
+            self.assertIsNotNone(match, name)
+            return set(re.findall(r"'([a-z][a-z._]*)'", match.group(1)))
+
+        operations, asynchronous = frontend_set("OPERATIONS"), frontend_set("ASYNC_OPERATIONS")
+        mutations = {"images.clean", "journal.clean", "mirrors.apply", "auth.reset", "core.safe_restart",
+                     "store.add", "store.remove", "recorder.apply", "time.sync", "supervisor.recover"}
+        reads = {"images.list", "images.preview", "journal.status", "journal.preview", "mirrors.status",
+                 "mirrors.preview", "auth.list", "store.list", "recorder.status", "recorder.preview", "netcheck.run"}
+        companion = mutations | reads
+        self.assertTrue(companion <= BROKER_OPERATIONS)
+        self.assertTrue(companion <= operations)
+        self.assertTrue(mutations <= Operations.MUTATIONS)
+        self.assertTrue(mutations <= asynchronous)
+        self.assertFalse(reads & asynchronous)
+        for marker in ("function imagesCleanupPanel()", "function journalPanel()", "function mirrorsPanel()",
+                       "function timeNetPanel()", "function storePanel()", "function authPanel()",
+                       "function recorderPanel()", "imagesCleanupPanel(), journalPanel()",
+                       "mirrorsPanel(), timeNetPanel()", "storePanel(), authPanel(), recorderPanel()",
+                       "'core.safe_restart'", "'supervisor.recover'"):
+            self.assertIn(marker, app)
+        self.assertNotIn("切换门禁", app)
+
 
 class HardwareDisplayTests(unittest.TestCase):
     def test_gpu_npu_display_contract(self):
@@ -2027,6 +2056,400 @@ context.fetchMetrics().then(() => {
 """
         result = subprocess.run(["node", "-e", script, str(ROOT / "buildroot-external/package/haos-rock5b-manager/assets/app.js")], capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class CompanionCapabilityTests(unittest.IsolatedAsyncioTestCase):
+    """A 清单能力：镜像清理、换源、HA 密码、安全模式、仓库、recorder、时间/网络、Supervisor 修复。"""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="manager-companion-")
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name)
+        self.ops = Operations(self.base / "never-created", fixture=True)
+        self.engine = self.ops.containers.engine
+        self.now = 100.0
+        self.ops.containers.clock = lambda: self.now
+
+    async def call(self, operation, **params):
+        return await self.ops.dispatch(operation, params)
+
+    async def test_images_list_protects_managed_approved_and_in_use(self):
+        result = await self.call("images.list")
+        self.assertTrue(result["ok"], result)
+        rows = {row["id"]: row for row in result["images"]}
+        dangling = rows["sha256:" + "3" * 64]
+        self.assertFalse(dangling["protected"])
+        self.assertEqual(dangling["tags"], [])
+        self.assertTrue(rows["sha256:" + "1" * 64]["protected"])
+        self.assertTrue(rows["sha256:" + "2" * 64]["protected"])
+        self.assertEqual(result["reclaimable_bytes"], 8192)
+        self.assertEqual(result["layers_bytes"], 16384 + 16384 + 8192)
+
+    async def test_images_preview_clean_readback_and_token_replay(self):
+        identity = "sha256:" + "3" * 64
+        preview = await self.call("images.preview", ids=[identity])
+        self.assertTrue(preview["ok"], preview)
+        self.assertEqual(preview["estimated_bytes"], 8192)
+        cleaned = await self.call("images.clean", token=preview["token"])
+        self.assertTrue(cleaned["ok"], cleaned)
+        self.assertEqual(cleaned["removed"], [identity])
+        self.assertEqual(cleaned["freed_bytes"], 8192)
+        replay = await self.call("images.clean", token=preview["token"])
+        self.assertFalse(replay["ok"])
+        listing = await self.call("images.list")
+        self.assertNotIn(identity, {row["id"] for row in listing["images"]})
+
+    async def test_images_preview_rejects_protected_unknown_and_invalid(self):
+        protected = await self.call("images.preview", ids=["sha256:" + "1" * 64])
+        self.assertFalse(protected["ok"])
+        unknown = await self.call("images.preview", ids=["sha256:" + "9" * 64])
+        self.assertFalse(unknown["ok"])
+        invalid = await self.call("images.preview", ids=["not-an-image"])
+        self.assertFalse(invalid["ok"])
+        empty = await self.call("images.preview", ids=[])
+        self.assertFalse(empty["ok"])
+
+    async def test_images_clean_stops_when_target_gains_protection(self):
+        identity = "sha256:" + "3" * 64
+        preview = await self.call("images.preview", ids=[identity])
+        self.engine.containers[FIXTURE_ID]["Image"] = identity
+        cleaned = await self.call("images.clean", token=preview["token"])
+        self.assertFalse(cleaned["ok"])
+        self.assertEqual(cleaned["removed"], [])
+
+    async def test_journal_status_preview_clean_and_bounds(self):
+        status = await self.call("journal.status")
+        self.assertEqual(status["usage_bytes"], 72 * 1024**2)
+        preview = await self.call("journal.preview", mode="size", value=64)
+        self.assertTrue(preview["ok"], preview)
+        cleaned = await self.call("journal.clean", token=preview["token"], confirm=True)
+        self.assertTrue(cleaned["ok"], cleaned)
+        self.assertGreater(cleaned["freed_bytes"], 0)
+        self.assertEqual(cleaned["usage_bytes"], status["usage_bytes"] - cleaned["freed_bytes"])
+        for params in ({"mode": "other", "value": 1}, {"mode": "size", "value": 1},
+                       {"mode": "time", "value": 0}, {"mode": "time", "value": 91}):
+            self.assertFalse((await self.call("journal.preview", **params))["ok"])
+        self.assertFalse((await self.call("journal.clean", token=preview["token"], confirm=False))["ok"])
+
+    async def test_mirrors_preview_apply_and_validation(self):
+        status = await self.call("mirrors.status")
+        self.assertTrue(status["ok"])
+        self.assertTrue(status["writable"])
+        preview = await self.call("mirrors.preview", mirrors=["https://docker.example.invalid", "https://docker.example.invalid/"])
+        self.assertTrue(preview["ok"], preview)
+        self.assertEqual(preview["target"], ["https://docker.example.invalid"])
+        applied = await self.call("mirrors.apply", token=preview["token"], confirm=True)
+        self.assertTrue(applied["ok"], applied)
+        self.assertEqual(self.engine.mirrors, ["https://docker.example.invalid"])
+        for url in ("http://docker.example.invalid", "https://127.0.0.1", "https://192.168.1.1",
+                    "https://user:pass@docker.example.invalid", "https://docker.example.invalid/path"):
+            self.assertFalse((await self.call("mirrors.preview", mirrors=[url]))["ok"])
+        self.assertFalse((await self.call("mirrors.preview", mirrors=[]))["ok"])
+
+    async def test_auth_list_reset_never_echoes_password(self):
+        listing = await self.call("auth.list")
+        self.assertTrue(listing["ok"])
+        self.assertEqual(listing["users"][0]["username"], "kylin")
+        secret = "new-secret-password-123"
+        result = await self.call("auth.reset", username="kylin", password=secret, confirm=True)
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn(secret, json.dumps(result))
+        self.assertFalse((await self.call("auth.reset", username="kylin", password="short", confirm=True))["ok"])
+        self.assertFalse((await self.call("auth.reset", username="ghost", password=secret, confirm=True))["ok"])
+        self.assertFalse((await self.call("auth.reset", username="kylin", password=secret, confirm=False))["ok"])
+
+    async def test_core_safe_restart_requires_confirmation(self):
+        self.assertFalse((await self.call("core.safe_restart", confirm=False))["ok"])
+        result = await self.call("core.safe_restart", confirm=True)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["safe_mode"])
+
+    async def test_store_list_add_remove_protects_core_and_local(self):
+        listing = await self.call("store.list")
+        self.assertTrue(listing["ok"])
+        protected = {repo["slug"] for repo in listing["repositories"] if repo["protected"]}
+        self.assertEqual(protected, {"core", "local"})
+        added = await self.call("store.add", url="https://github.com/example/addons", confirm=True)
+        self.assertTrue(added["ok"], added)
+        self.assertFalse((await self.call("store.add", url="http://github.com/example/addons", confirm=True))["ok"])
+        self.assertFalse((await self.call("store.remove", slug="core", confirm=True))["ok"])
+        removed = await self.call("store.remove", slug="a0d7b954", confirm=True)
+        self.assertTrue(removed["ok"], removed)
+
+    async def test_recorder_status_preview_apply_writes_config(self):
+        status = await self.call("recorder.status")
+        self.assertTrue(status["ok"])
+        self.assertEqual(status["purge_keep_days"], 10)
+        self.assertEqual(status["source"], "default")
+        preview = await self.call("recorder.preview", days=30)
+        self.assertTrue(preview["ok"], preview)
+        applied = await self.call("recorder.apply", token=preview["token"], confirm=True)
+        self.assertTrue(applied["ok"], applied)
+        self.assertEqual(applied["purge_keep_days"], 30)
+        after = await self.call("recorder.status")
+        self.assertEqual(after["purge_keep_days"], 30)
+        self.assertEqual(after["source"], "configured")
+        self.assertIn("recorder:\n  purge_keep_days: 30", self.ops._fixture_recorder)
+        self.assertFalse((await self.call("recorder.preview", days=0))["ok"])
+        self.assertFalse((await self.call("recorder.preview", days=366))["ok"])
+
+    async def test_time_sync_netcheck_and_supervisor_recover(self):
+        self.assertFalse((await self.call("time.sync", confirm=False))["ok"])
+        synced = await self.call("time.sync", confirm=True)
+        self.assertTrue(synced["ok"])
+        self.assertTrue(synced["synchronized"])
+        check = await self.call("netcheck.run")
+        self.assertTrue(check["ok"])
+        for row in check["targets"]:
+            self.assertIsInstance(row["resolved"], bool)
+            self.assertIsInstance(row["tcp_ok"], bool)
+            self.assertIsInstance(row["latency_ms"], int)
+        recovered = await self.call("supervisor.recover", confirm=True)
+        self.assertTrue(recovered["ok"], recovered)
+        self.assertEqual(len(recovered["containers"]), 6)
+        self.assertTrue(all(row["running"] for row in recovered["containers"]))
+
+    async def test_orphan_operations_removed_and_docker_offline_gates_images(self):
+        for operation in ("settings.preview", "settings.apply", "hardware.apply"):
+            result = await self.call(operation)
+            self.assertFalse(result["ok"])
+            self.assertTrue(result.get("readonly"))
+        await self.call("demo.scenario", name="docker-offline")
+        gated = await self.call("images.list")
+        self.assertFalse(gated["ok"])
+        self.assertTrue(gated.get("readonly"))
+
+
+class CompanionProductionTests(unittest.IsolatedAsyncioTestCase):
+    """生产路径：固定 argv、文件事务与回读，全部 mock，不触板。"""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="manager-companion-prod-")
+        self.addCleanup(self.temporary.cleanup)
+        self.base = Path(self.temporary.name)
+        self.ops = Operations(self.base / "prod", fixture=False)
+        self.root = patch("haos_manager.operations.os.geteuid", lambda: 0)
+        self.root.start()
+        self.addCleanup(self.root.stop)
+        real_fstat, real_stat = os.fstat, os.stat
+
+        def as_root(info):
+            values = list(info[:10])
+            values[4] = 0
+            return os.stat_result(values)
+
+        def root_fstat(fd):
+            return as_root(real_fstat(fd))
+
+        def root_stat(path, *args, **kwargs):
+            return as_root(real_stat(path, *args, **kwargs))
+
+        for name, replacement in (("fstat", root_fstat), ("stat", root_stat)):
+            change = patch(f"haos_manager.operations.os.{name}", replacement)
+            change.start()
+            self.addCleanup(change.stop)
+
+    async def call(self, operation, **params):
+        return await self.ops.dispatch(operation, params)
+
+    def _daemon_files(self, mirrors):
+        etc = self.base / "etc"
+        etc.mkdir(exist_ok=True)
+        overlay = self.base / "overlay-daemon.json"
+        overlay.write_text(json.dumps({"log-driver": "journald", "registry-mirrors": mirrors}, indent=4) + "\n")
+        daemon = etc / "daemon.json"
+        if daemon.exists():
+            daemon.unlink()
+        os.link(overlay, daemon)
+        self.ops.DAEMON_JSON = str(daemon)
+        self.ops.DAEMON_OVERLAY = str(overlay)
+        return daemon, overlay
+
+    async def test_mirrors_apply_hot_reload_readback_and_rollback(self):
+        daemon, overlay = self._daemon_files(["https://old.example.invalid"])
+        old_content = overlay.read_bytes()
+        calls = []
+
+        async def run(argv, timeout=15):
+            calls.append(argv)
+            self.assertEqual(argv[:4], ["/usr/bin/systemctl", "kill", "--signal=HUP", "docker.service"])
+            return ""
+
+        self.ops.runner.run = run
+        self.ops.containers.engine.info = AsyncMock(return_value={
+            "RegistryConfig": {"Mirrors": ["https://new.example.invalid/"]}})
+        preview = await self.call("mirrors.preview", mirrors=["https://new.example.invalid"])
+        self.assertTrue(preview["ok"], preview)
+        applied = await self.call("mirrors.apply", token=preview["token"], confirm=True)
+        self.assertTrue(applied["ok"], applied)
+        self.assertEqual(applied["effective"], ["https://new.example.invalid"])
+        self.assertEqual(json.loads(overlay.read_text())["registry-mirrors"], ["https://new.example.invalid"])
+        self.assertEqual(json.loads(overlay.read_text())["log-driver"], "journald")
+
+        before_second = overlay.read_bytes()
+        self.ops.containers.engine.info = AsyncMock(return_value={
+            "RegistryConfig": {"Mirrors": ["https://old.example.invalid/"]}})
+        preview = await self.call("mirrors.preview", mirrors=["https://broken.example.invalid"])
+        applied = await self.call("mirrors.apply", token=preview["token"], confirm=True)
+        self.assertFalse(applied["ok"])
+        self.assertTrue(applied["rolled_back"])
+        self.assertEqual(overlay.read_bytes(), before_second)
+
+    async def test_mirrors_status_readonly_without_persistent_mount(self):
+        etc = self.base / "etc"
+        etc.mkdir(exist_ok=True)
+        daemon = etc / "daemon.json"
+        daemon.write_text(json.dumps({"registry-mirrors": ["https://old.example.invalid"]}))
+        self.ops.DAEMON_JSON = str(daemon)
+        self.ops.DAEMON_OVERLAY = str(self.base / "absent-overlay.json")
+        self.ops.containers.engine.info = AsyncMock(return_value={"RegistryConfig": {"Mirrors": []}})
+        status = await self.call("mirrors.status")
+        self.assertTrue(status["ok"])
+        self.assertFalse(status["writable"])
+        preview = await self.call("mirrors.preview", mirrors=["https://new.example.invalid"])
+        self.assertFalse(preview["ok"])
+        self.assertTrue(preview.get("readonly"))
+
+    async def test_auth_reset_production_argv_and_readback(self):
+        secret = "prod-secret-password-456"
+        calls = []
+
+        async def run(argv, timeout=15):
+            calls.append(argv)
+            if argv[:3] == ["/usr/bin/ha", "auth", "list"]:
+                return json.dumps({"result": "ok", "data": {"users": [
+                    {"username": "kylin", "name": "Kylin", "is_owner": True, "is_active": True, "local_only": True}]}})
+            if argv[:3] == ["/usr/bin/ha", "auth", "reset"]:
+                self.assertIn("--password", argv)
+                self.assertEqual(argv[argv.index("--password") + 1], secret)
+                return json.dumps({"result": "ok", "data": {}})
+            raise Rejected("unexpected binary")
+
+        self.ops.runner.run = run
+        result = await self.call("auth.reset", username="kylin", password=secret, confirm=True)
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn(secret, json.dumps(result))
+        self.assertEqual(calls[0][:3], ["/usr/bin/ha", "auth", "list"])
+        self.assertEqual(calls[1][:3], ["/usr/bin/ha", "auth", "reset"])
+        self.assertEqual(calls[-1][:3], ["/usr/bin/ha", "auth", "list"])
+
+    async def test_store_add_readback_diff_and_remove_in_use_rejection(self):
+        before = {"repositories": [{"name": "Official apps", "slug": "core", "protected": True}]}
+        after = {"repositories": [{"name": "Official apps", "slug": "core", "protected": True},
+                                  {"name": "Example", "slug": "abcd1234", "protected": False}]}
+        self.ops._store_list = AsyncMock(side_effect=[before, after])
+        self.ops._cli_data = AsyncMock(return_value={})
+        added = await self.call("store.add", url="https://github.com/example/addons", confirm=True)
+        self.assertTrue(added["ok"], added)
+        self.assertEqual(added["added"], ["abcd1234"])
+        self.ops._store_list = AsyncMock(return_value=after)
+        self.ops._cli_data = AsyncMock(side_effect=Rejected("HA CLI rejected operation"))
+        removed = await self.call("store.remove", slug="abcd1234", confirm=True)
+        self.assertFalse(removed["ok"])
+        self.assertIn("仍被已安装加载项使用", removed["reason"])
+
+    async def test_recorder_apply_write_restart_readback_and_rollback(self):
+        config = self.base / "configuration.yaml"
+        config.write_text("default_config:\n\nrecorder:\n  purge_keep_days: 10\n  db_url: sqlite:///x\n")
+        self.ops.RECORDER_CONFIG = str(config)
+        self.ops.RECORDER_DB = str(self.base / "absent.db")
+        restarts = []
+
+        async def cli(argv, timeout=5):
+            if argv[:3] == ["/usr/bin/ha", "core", "restart"]:
+                restarts.append(argv)
+                return {}
+            if argv[:3] == ["/usr/bin/ha", "core", "info"]:
+                return {"version": "2026.12.3"}
+            raise Rejected("unexpected argv")
+
+        self.ops._cli_data = cli
+        self.ops._managed_state = AsyncMock(return_value={"Running": True, "Restarting": False,
+                                                          "StartedAt": "2026-01-01T00:00:01Z"})
+        preview = await self.call("recorder.preview", days=14)
+        self.assertTrue(preview["ok"], preview)
+        applied = await self.call("recorder.apply", token=preview["token"], confirm=True)
+        self.assertTrue(applied["ok"], applied)
+        self.assertEqual(applied["purge_keep_days"], 14)
+        content = config.read_text()
+        self.assertIn("purge_keep_days: 14", content)
+        self.assertIn("db_url: sqlite:///x", content)
+        self.assertEqual(len(restarts), 1)
+
+        original = config.read_text()
+        self.ops._cli_data = AsyncMock(side_effect=[Rejected("core restart failed"), {}])
+        preview = await self.call("recorder.preview", days=60)
+        applied = await self.call("recorder.apply", token=preview["token"], confirm=True)
+        self.assertFalse(applied["ok"])
+        self.assertTrue(applied["rolled_back"])
+        self.assertEqual(config.read_text(), original)
+
+    async def test_recorder_inline_include_rejected(self):
+        config = self.base / "configuration.yaml"
+        config.write_text("recorder: !include recorder.yaml\n")
+        self.ops.RECORDER_CONFIG = str(config)
+        result = await self.call("recorder.status")
+        self.assertFalse(result["ok"])
+        self.assertIn("!include", result["reason"])
+
+    async def test_time_sync_production_readback(self):
+        async def run(argv, timeout=15):
+            if argv[:2] == ["/usr/bin/systemctl", "restart"]:
+                self.assertEqual(argv[2], "systemd-timesyncd.service")
+                return ""
+            if argv[0] == "/usr/bin/timedatectl":
+                return "yes\n"
+            raise Rejected("unexpected binary")
+
+        self.ops.runner.run = run
+        result = await self.call("time.sync", confirm=True)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["synchronized"])
+
+    async def test_journal_clean_production_freed_readback(self):
+        outputs = iter(["Archived and active journals take up 72.3M in the file system.\n", "",
+                        "Archived and active journals take up 30.0M in the file system.\n"])
+        calls = []
+
+        async def run(argv, timeout=15):
+            calls.append(argv)
+            return next(outputs)
+
+        self.ops.runner.run = run
+        preview = await self.call("journal.preview", mode="time", value=7)
+        self.assertTrue(preview["ok"], preview)
+        cleaned = await self.call("journal.clean", token=preview["token"], confirm=True)
+        self.assertTrue(cleaned["ok"], cleaned)
+        self.assertEqual(calls[1], ["/usr/bin/journalctl", "--vacuum-time=7d"])
+        self.assertEqual(cleaned["freed_bytes"], int(72.3 * 1024**2) - int(30.0 * 1024**2))
+
+    async def test_supervisor_recover_production_readback(self):
+        self.ops._ha = AsyncMock(return_value={"ok": True})
+        self.ops._cli_data = AsyncMock(return_value={})
+        names = ["/hassio_supervisor"] + [f"/hassio_{plugin}" for plugin in Containers.PLUGINS]
+        self.ops.containers._items = AsyncMock(return_value=[
+            {"Name": name, "State": {"Running": True}} for name in names])
+        result = await self.call("supervisor.recover", confirm=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["steps"], ["restart", "repair"])
+        self.assertEqual(len(result["containers"]), 6)
+        self.ops._ha = AsyncMock(return_value={"status": "unknown", "reason": "not ready"})
+        failed = await self.call("supervisor.recover", confirm=True)
+        self.assertFalse(failed["ok"])
+
+    async def test_netcheck_without_targets_returns_explicit_empty(self):
+        self.ops.runner.run = AsyncMock(side_effect=Rejected("offline"))
+        self.ops._read_root_file = Mock(side_effect=Rejected("absent"))
+        self.ops._daemon_config = Mock(side_effect=Rejected("absent"))
+        result = await self.call("netcheck.run")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["targets"], [])
+        self.assertIn("未发现", result["reason"])
+
+    async def test_engine_image_remove_validates_identity_before_socket(self):
+        engine = Engine()
+        with self.assertRaises(Rejected):
+            await engine.image_remove("sha256:short")
 
 
 if __name__ == "__main__":

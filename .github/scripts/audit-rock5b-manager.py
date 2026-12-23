@@ -17,6 +17,7 @@ REQUIRED_MODULES = {
 REQUIRED_UNITS = {
     "haos-manager.service", "haos-manager.socket", "haos-manager-broker.service",
     "haos-manager-metrics.service", "haos-manager-restore.service",
+    "haos-manager-docker-conf.service", "etc-docker-daemon.json.mount",
 }
 PYTHON_VERSIONS = {
     "aiohttp": "3.14.5", "aiohappyeyeballs": "2.6.1", "aiosignal": "1.4.0",
@@ -220,6 +221,9 @@ MANAGER_RESIDUE = (
     "usr/share/haos-manager",
     "usr/sbin/haos-manager",
     "usr/lib/tmpfiles.d/haos-manager.conf",
+    "usr/lib/systemd/system/etc-docker-daemon.json.mount",
+    "usr/lib/systemd/system/haos-bind.target.wants/etc-docker-daemon.json.mount",
+    "usr/lib/systemd/system/haos-bind.target.wants/haos-manager-docker-conf.service",
     "usr/bin/rkmon-export",
     "mnt/data/haos-manager",
 )
@@ -289,7 +293,7 @@ def audit(target, users_table=None):
     if re.search(r"@import\b|url\s*\([^)]*(?:https?:)?//|url\s*\([^)]*data:", styles, re.I):
         raise ValueError("管理样式存在外部资源引用")
     units = checked_path(package, "systemd")
-    names = {source.name for source in units.glob("haos-manager*") if source.is_file()}
+    names = {source.name for source in units.iterdir() if source.is_file()}
     if not REQUIRED_UNITS <= names:
         raise ValueError("管理器服务必要清单不完整")
     for name in sorted(names):
@@ -302,6 +306,10 @@ def audit(target, users_table=None):
     socket_link = checked_path(target, "usr/lib/systemd/system/sockets.target.wants") / "haos-manager.socket"
     if not socket_link.is_symlink() or socket_link.readlink() != Path("../haos-manager.socket"):
         raise ValueError("管理器监听启用链接无效")
+    for name in ("haos-manager-docker-conf.service", "etc-docker-daemon.json.mount"):
+        path = checked_path(target, "usr/lib/systemd/system/haos-bind.target.wants") / name
+        if not path.is_symlink() or path.readlink() != Path(f"../{name}"):
+            raise ValueError("Docker 配置持久化挂载启用链接无效")
     # Buildroot deletes the fakeroot copy after packaging; its users table remains.
     if users_table is not None:
         audit_manager_users_table(users_table)

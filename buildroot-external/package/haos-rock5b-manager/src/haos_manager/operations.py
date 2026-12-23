@@ -19,6 +19,7 @@ import re
 import secrets
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -59,6 +60,9 @@ class Operations:
         ("time", "info"): ["/usr/bin/ha", "time", "info", "--no-progress", "--raw-json"],
         ("jobs", "info"): ["/usr/bin/ha", "jobs", "info", "--no-progress", "--raw-json"],
         ("supervisor", "repair"): ["/usr/bin/ha", "supervisor", "repair", "--no-progress", "--raw-json"],
+        ("auth", "list"): ["/usr/bin/ha", "auth", "list", "--no-progress", "--raw-json"],
+        ("store", "reload"): ["/usr/bin/ha", "store", "reload", "--no-progress", "--raw-json"],
+        ("core", "safe_restart"): ["/usr/bin/ha", "core", "restart", "--safe-mode", "--no-progress", "--raw-json"],
     }
     UNITS = {"supervisor": "haos-supervisor.service", "docker": "docker.service",
              "ssh": "dropbear.service", "ntp": "systemd-timesyncd.service"}
@@ -73,7 +77,9 @@ class Operations:
                  "container.rollback", "disk.clean", "inventory.refresh", "ota.check", "ota.install", "ota.url_install",
                  "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "slots.switch",
                  "network.apply", "network.confirm", "repair.check", "repair.apply",
-                 "manager.credentials", "manager.listener"} | FILE_MUTATIONS
+                 "manager.credentials", "manager.listener",
+                 "images.clean", "journal.clean", "mirrors.apply", "auth.reset", "core.safe_restart",
+                 "store.add", "store.remove", "recorder.apply", "time.sync", "supervisor.recover"} | FILE_MUTATIONS
     BACKUP_SLUG = r"[a-z0-9][a-z0-9_-]{0,79}"
     SERVICE_UNITS = {"docker", "ssh", "ntp"}
     URL_OTA_LIMIT = 2 * 1024 * 1024 * 1024
@@ -85,6 +91,12 @@ class Operations:
     MANAGER_VERSION = "0.1.0"
     SUPERVISOR_RESTART_WAIT = 20
     NETWORK_ROLLBACK_SECONDS = 120
+    DAEMON_JSON = "/etc/docker/daemon.json"
+    DAEMON_OVERLAY = "/mnt/overlay/etc/docker/daemon.json"
+    RECORDER_CONFIG = "/mnt/data/supervisor/homeassistant/configuration.yaml"
+    RECORDER_DB = "/mnt/data/supervisor/homeassistant/home-assistant_v2.db"
+    MIRROR_LIMIT = 8
+    PREVIEW_TTL = 300
 
     def __init__(self, state_dir: Path, fixture: bool = False):
         if type(fixture) is not bool:
@@ -108,6 +120,11 @@ class Operations:
         self._scenario = "normal"
         self._network_pending = None
         self._network_previews = {}
+        self._mirrors_previews = {}
+        self._journal_previews = {}
+        self._recorder_previews = {}
+        self._fixture_recorder = "default_config:\n"
+        self._fixture_journal = 72 * 1024**2
 
     async def _cli_data(self, argv, timeout=5):
         output = await self.runner.run(argv, timeout=timeout)
@@ -1644,6 +1661,627 @@ class Operations:
         return {"uptime": self._uptime(), "slot": slot, "network": network,
                 "config_import": self._config_import_status()}
 
+    @staticmethod
+    def _read_root_file(path, limit, follow=False):
+        flags = os.O_RDONLY if follow else os.O_RDONLY | os.O_NOFOLLOW
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_size > limit:
+                raise Rejected("unsafe or oversized configuration file")
+            return handle.read(limit + 1)
+
+    @staticmethod
+    def _write_root_file(path, payload):
+        directory = os.path.dirname(path)
+        fd, temporary = tempfile.mkstemp(prefix=".pending-", dir=directory)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temporary, 0o644)
+            os.replace(temporary, path)
+            dir_fd = os.open(directory, os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    @staticmethod
+    def _write_bound_file(path, payload):
+        # Bind mounts follow the inode: replace would detach the mounted file.
+        fd = os.open(path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+        with os.fdopen(fd, "wb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0:
+                raise Rejected("unsafe bound configuration file")
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    @staticmethod
+    def _mirror_url(value):
+        if not isinstance(value, str) or len(value) > 200:
+            raise Rejected("invalid mirror URL")
+        parts = urlsplit(value)
+        if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+                or parts.query or parts.fragment or parts.path not in {"", "/"}):
+            raise Rejected("镜像源必须是公网 https 仓库根地址")
+        host = parts.hostname.lower()
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+", host):
+                raise Rejected("invalid mirror hostname")
+        else:
+            if not address.is_global:
+                raise Rejected("mirror IP must be public")
+        return "https://" + host + (f":{parts.port}" if parts.port else "")
+
+    @staticmethod
+    def _normalized_mirrors(values):
+        if type(values) is not list or len(values) > 16:
+            raise Rejected("invalid registry-mirrors list")
+        result = []
+        for value in values:
+            if not isinstance(value, str) or len(value) > 200:
+                raise Rejected("invalid registry-mirrors entry")
+            result.append(value.rstrip("/"))
+        return result
+
+    def _daemon_config(self):
+        raw = self._read_root_file(self.DAEMON_JSON, 64 * 1024)
+        try:
+            config = json.loads(raw)
+        except ValueError as exc:
+            raise Rejected("daemon.json 不是有效 JSON") from exc
+        if type(config) is not dict:
+            raise Rejected("daemon.json 顶层必须是对象")
+        return raw, config
+
+    def _daemon_writable(self):
+        try:
+            current = os.stat(self.DAEMON_JSON)
+            overlay = os.stat(self.DAEMON_OVERLAY)
+        except OSError:
+            return False
+        return (current.st_dev, current.st_ino) == (overlay.st_dev, overlay.st_ino) and overlay.st_uid == 0
+
+    async def _mirrors_status(self):
+        if self.fixture:
+            mirrors = list(self.containers.engine.mirrors)
+            return {"ok": True, "configured": mirrors, "effective": mirrors, "effective_status": "ok",
+                    "writable": True, "reason": "fixture 镜像源"}
+        try:
+            _, config = await asyncio.to_thread(self._daemon_config)
+            configured = self._normalized_mirrors(config.get("registry-mirrors", []))
+        except (Rejected, OSError):
+            return readonly("daemon.json 不可读或格式无效")
+        writable = await asyncio.to_thread(self._daemon_writable)
+        try:
+            info = await self.containers.engine.info()
+            effective = self._normalized_mirrors((info.get("RegistryConfig") or {}).get("Mirrors") or [])
+            effective_status = "ok"
+        except (Rejected, OSError, TimeoutError):
+            effective, effective_status = [], "unavailable"
+        return {"ok": True, "configured": configured, "effective": effective, "effective_status": effective_status,
+                "writable": writable,
+                "reason": "写入 overlay 持久化文件并 SIGHUP 热加载" if writable
+                else "当前镜像未启用 daemon.json 持久化挂载，换源不可用"}
+
+    async def _mirrors_preview(self, params):
+        fields(params, {"mirrors"}, {"mirrors"})
+        values = params["mirrors"]
+        if type(values) is not list or not 1 <= len(values) <= self.MIRROR_LIMIT:
+            raise Rejected("mirrors requires 1..8 https URLs")
+        mirrors = []
+        for value in values:
+            canonical = self._mirror_url(value)
+            if canonical not in mirrors:
+                mirrors.append(canonical)
+        if self.fixture:
+            current = list(self.containers.engine.mirrors)
+            revision = "fixture"
+        else:
+            raw, config = await asyncio.to_thread(self._daemon_config)
+            if not await asyncio.to_thread(self._daemon_writable):
+                return readonly("当前镜像未启用 daemon.json 持久化挂载，换源不可用")
+            current = self._normalized_mirrors(config.get("registry-mirrors", []))
+            revision = hashlib.sha256(raw).hexdigest()
+        token = secrets.token_urlsafe(24)
+        self._mirrors_previews[token] = {"mirrors": mirrors, "revision": revision,
+                                       "expires": time.monotonic() + self.PREVIEW_TTL}
+        return {"ok": True, "token": token, "ttl": self.PREVIEW_TTL, "current": current, "target": mirrors,
+                "added": [m for m in mirrors if m not in current],
+                "removed": [m for m in current if m not in mirrors]}
+
+    async def _mirrors_apply(self, params):
+        fields(params, {"token", "confirm"}, {"token", "confirm"})
+        if params["confirm"] is not True:
+            raise Rejected("mirrors apply requires explicit confirmation")
+        token = text(params["token"], r"[A-Za-z0-9_-]{1,100}", 100)
+        plan = self._mirrors_previews.pop(token, None)
+        if not plan or plan["expires"] <= time.monotonic():
+            raise Rejected("preview expired, consumed or invalid")
+        if self.fixture:
+            self.containers.engine.mirrors = list(plan["mirrors"])
+            return {"ok": True, "configured": plan["mirrors"], "effective": plan["mirrors"], "fixture": True}
+        raw, config = await asyncio.to_thread(self._daemon_config)
+        if hashlib.sha256(raw).hexdigest() != plan["revision"]:
+            raise Rejected("daemon.json changed after preview")
+        if not await asyncio.to_thread(self._daemon_writable):
+            return readonly("当前镜像未启用 daemon.json 持久化挂载，换源不可用")
+        updated = {**config, "registry-mirrors": plan["mirrors"]}
+        payload = (json.dumps(updated, indent=4, ensure_ascii=False) + "\n").encode()
+        await asyncio.to_thread(self._write_bound_file, self.DAEMON_OVERLAY, payload)
+
+        async def reload_and_read():
+            await self.runner.run(["/usr/bin/systemctl", "kill", "--signal=HUP", "docker.service"], timeout=10)
+            deadline = asyncio.get_running_loop().time() + 10
+            while True:
+                try:
+                    info = await self.containers.engine.info()
+                    effective = self._normalized_mirrors((info.get("RegistryConfig") or {}).get("Mirrors") or [])
+                    if effective == plan["mirrors"]:
+                        return effective
+                except (Rejected, OSError, TimeoutError):
+                    pass
+                if asyncio.get_running_loop().time() >= deadline:
+                    return None
+                await asyncio.sleep(1)
+
+        try:
+            effective = await reload_and_read()
+        except (Rejected, OSError, TimeoutError):
+            effective = None
+        if effective is not None:
+            return {"ok": True, "configured": plan["mirrors"], "effective": effective,
+                    "reason": "overlay 持久化写入，SIGHUP 热加载并回读生效值"}
+        try:
+            await asyncio.to_thread(self._write_bound_file, self.DAEMON_OVERLAY, raw)
+            await self.runner.run(["/usr/bin/systemctl", "kill", "--signal=HUP", "docker.service"], timeout=10)
+            return {"ok": False, "rolled_back": True,
+                    "reason": "新镜像源未在等待窗口内生效；已恢复旧文件并重新加载"}
+        except (Rejected, OSError, TimeoutError):
+            return {"ok": False, "rolled_back": False,
+                    "reason": "新镜像源未生效且旧文件恢复失败；请检查 daemon.json 与 docker 服务"}
+
+    async def _auth_list(self):
+        if self.fixture:
+            users = [{"username": "kylin", "name": "Kylin", "is_owner": True, "is_active": True, "local_only": True}]
+        else:
+            data = await self._cli_data(self.HA_ACTIONS[("auth", "list")], timeout=10)
+            rows = data.get("users")
+            if type(rows) is not list or len(rows) > 64:
+                raise Rejected("HA 用户列表不可用")
+            users = []
+            for row in rows:
+                username = text(row["username"], r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", 64)
+                name = row.get("name")
+                users.append({"username": username, "name": name if isinstance(name, str) and name else username,
+                              "is_owner": row.get("is_owner") is True, "is_active": row.get("is_active") is True,
+                              "local_only": row.get("local_only") is True})
+        return {"ok": True, "users": users}
+
+    async def _auth_reset(self, params):
+        fields(params, {"username", "password", "confirm"}, {"username", "password", "confirm"})
+        if params["confirm"] is not True:
+            raise Rejected("auth reset requires explicit confirmation")
+        username = text(params["username"], r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", 64)
+        password = params["password"]
+        if not isinstance(password, str) or not 8 <= len(password) <= 128 or any(ord(c) < 32 for c in password):
+            raise Rejected("密码需为 8..128 位且不含控制字符")
+        listing = await self._auth_list()
+        if username not in {user["username"] for user in listing["users"]}:
+            raise Rejected("HA 用户不存在")
+        if self.fixture:
+            return {"ok": True, "username": username, "fixture": True, "readback": "fixture 用户仍存在且启用"}
+        argv = ["/usr/bin/ha", "auth", "reset", "--username", username, "--password", password,
+                "--no-progress", "--raw-json"]
+        try:
+            await self._cli_data(argv, timeout=20)
+        except Rejected:
+            raise Rejected("HA CLI 拒绝重置密码；请核对密码策略后重试") from None
+        # Password never enters the result, audit or task record (params are not persisted).
+        after = await self._auth_list()
+        match = next((user for user in after["users"] if user["username"] == username), None)
+        if match is None or not match["is_active"]:
+            return self._unknown("重置命令已返回，但用户状态回读失败", username=username)
+        return {"ok": True, "username": username, "readback": "用户仍存在且启用"}
+
+    async def _core_safe_restart(self, params):
+        fields(params, {"confirm"}, {"confirm"})
+        if params["confirm"] is not True:
+            raise Rejected("safe-mode restart requires explicit confirmation")
+        if self.fixture:
+            return {"ok": True, "fixture": True, "safe_mode": True, "status": "running"}
+        async with self._ha_lock:
+            before = await self._cli_data(self.HA_ACTIONS[("core", "info")])
+            old_state = await self._managed_state("core", before)
+            await self._cli_data(self.HA_ACTIONS[("core", "safe_restart")], timeout=60)
+            deadline = asyncio.get_running_loop().time() + 30
+            while True:
+                try:
+                    actual = await self._cli_data(self.HA_ACTIONS[("core", "info")])
+                    state = await self._managed_state("core", actual)
+                    if (state.get("Running") is True and not state.get("Restarting")
+                            and state.get("StartedAt") and old_state.get("StartedAt")
+                            and state["StartedAt"] != old_state["StartedAt"]):
+                        self.containers.sample_cache = None
+                        return {"ok": True, "safe_mode": True, "status": state.get("Status", "unknown"),
+                                "reason": "Core 已以安全模式重启并回读运行状态；自定义集成与加载项被禁用"}
+                except (Rejected, TimeoutError, OSError, KeyError, TypeError):
+                    pass
+                if asyncio.get_running_loop().time() >= deadline:
+                    break
+                await asyncio.sleep(1)
+            return self._unknown("安全模式重启已请求，但运行状态未在等待窗口内确认")
+
+    async def _store_list(self):
+        if self.fixture:
+            repos = [{"name": "Official apps", "slug": "core"}, {"name": "Local apps", "slug": "local"},
+                     {"name": "Home Assistant Community Apps", "slug": "a0d7b954"}]
+        else:
+            data = await self._cli_data(self.HA_ACTIONS[("supervisor", "info")], timeout=10)
+            rows = data.get("addons_repositories")
+            if type(rows) is not list or len(rows) > 64:
+                raise Rejected("加载项仓库列表不可用")
+            repos = [{"name": text(row["name"], r"[^\n]{1,120}", 120),
+                      "slug": text(row["slug"], r"[a-z0-9][a-z0-9_-]{0,31}", 32)} for row in rows]
+        for repo in repos:
+            repo["protected"] = repo["slug"] in {"core", "local"}
+        return {"ok": True, "repositories": repos}
+
+    @staticmethod
+    def _repo_url(value):
+        if not isinstance(value, str) or len(value) > 200:
+            raise Rejected("invalid repository URL")
+        parts = urlsplit(value)
+        if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+                or parts.query or parts.fragment or not parts.path.strip("/")):
+            raise Rejected("仓库地址必须是公网 https 地址")
+        host = parts.hostname.lower()
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+", host):
+                raise Rejected("invalid repository hostname")
+        else:
+            if not address.is_global:
+                raise Rejected("repository IP must be public")
+        return value
+
+    async def _store_add(self, params):
+        fields(params, {"url", "confirm"}, {"url", "confirm"})
+        if params["confirm"] is not True:
+            raise Rejected("store add requires explicit confirmation")
+        url = self._repo_url(params["url"])
+        if self.fixture:
+            return {"ok": True, "fixture": True, "added": ["fixture0"], "url": url}
+        before = {repo["slug"] for repo in (await self._store_list())["repositories"]}
+        await self._cli_data(["/usr/bin/ha", "store", "add", url, "--no-progress", "--raw-json"], timeout=60)
+        try:
+            await self._cli_data(self.HA_ACTIONS[("store", "reload")], timeout=60)
+        except (Rejected, TimeoutError, OSError):
+            pass  # add 已触发刷新；reload 失败不阻断回读
+        after = {repo["slug"] for repo in (await self._store_list())["repositories"]}
+        added = sorted(after - before)
+        if not added:
+            raise Rejected("仓库未新增（可能已存在或 CLI 未接受）")
+        return {"ok": True, "added": added, "reason": "仓库列表回读确认新增"}
+
+    async def _store_remove(self, params):
+        fields(params, {"slug", "confirm"}, {"slug", "confirm"})
+        if params["confirm"] is not True:
+            raise Rejected("store remove requires explicit confirmation")
+        slug = text(params["slug"], r"[a-z0-9][a-z0-9_-]{0,31}", 32)
+        if slug in {"core", "local"}:
+            raise Rejected("官方与本地仓库受保护，不能删除")
+        if self.fixture:
+            return {"ok": True, "fixture": True, "removed": slug}
+        before = {repo["slug"] for repo in (await self._store_list())["repositories"]}
+        if slug not in before:
+            raise Rejected("仓库不存在")
+        try:
+            await self._cli_data(["/usr/bin/ha", "store", "delete", slug, "--no-progress", "--raw-json"], timeout=30)
+        except Rejected:
+            raise Rejected("CLI 拒绝删除：仓库可能仍被已安装加载项使用") from None
+        after = {repo["slug"] for repo in (await self._store_list())["repositories"]}
+        if slug in after:
+            return self._unknown("删除命令已返回，但仓库仍在列表中", slug=slug)
+        return {"ok": True, "removed": slug, "reason": "仓库列表回读确认移除"}
+
+    def _recorder_read(self):
+        if self.fixture:
+            content = self._fixture_recorder
+        else:
+            content = self._read_root_file(self.RECORDER_CONFIG, 1024 * 1024).decode("utf-8")
+        lines = content.splitlines()
+        days, source, start = 10, "default", None
+        for index, line in enumerate(lines):
+            if re.fullmatch(r"recorder:[ \t]*", line):
+                start = index
+                continue
+            if re.match(r"recorder:[ \t]*\S", line):
+                raise Rejected("recorder 为内联或 !include 配置，不支持自动修改")
+            if start is not None and line and line[0] not in " \t#":
+                break
+            if start is not None:
+                match = re.fullmatch(r"[ \t]+purge_keep_days:[ \t]*([0-9]+)[ \t]*", line)
+                if match:
+                    days, source = int(match.group(1)), "configured"
+        return content, days, source, start
+
+    @staticmethod
+    def _recorder_render(content, days, start):
+        lines = content.splitlines()
+        trailing = "\n" if content.endswith("\n") else ""
+        if start is None:
+            separator = "" if content.endswith("\n") or not content else "\n"
+            return content + separator + f"\nrecorder:\n  purge_keep_days: {days}\n"
+        for index in range(start + 1, len(lines)):
+            line = lines[index]
+            if line and line[0] not in " \t#":
+                break
+            if re.fullmatch(r"[ \t]+purge_keep_days:[ \t]*[0-9]+[ \t]*", line):
+                indent = re.match(r"[ \t]+", line).group(0)
+                lines[index] = f"{indent}purge_keep_days: {days}"
+                return "\n".join(lines) + trailing
+        lines.insert(start + 1, f"  purge_keep_days: {days}")
+        return "\n".join(lines) + trailing
+
+    def _recorder_db_bytes(self):
+        if self.fixture:
+            return 393216
+        try:
+            info = os.stat(self.RECORDER_DB)
+            return info.st_size if stat.S_ISREG(info.st_mode) else 0
+        except OSError:
+            return 0
+
+    async def _recorder_status(self):
+        content, days, source, _ = await asyncio.to_thread(self._recorder_read)
+        return {"ok": True, "purge_keep_days": days, "source": source,
+                "db_bytes": self._recorder_db_bytes(),
+                "config_path": self.RECORDER_CONFIG, "db_path": self.RECORDER_DB,
+                "reason": "配置值" if source == "configured" else "未显式配置，使用 HA 默认 10 天"}
+
+    async def _recorder_preview(self, params):
+        fields(params, {"days"}, {"days"})
+        days = integer(params["days"], 1, 365)
+        content, current, _, start = await asyncio.to_thread(self._recorder_read)
+        token = secrets.token_urlsafe(24)
+        self._recorder_previews[token] = {"days": days, "revision": hashlib.sha256(content.encode()).hexdigest(),
+                                        "expires": time.monotonic() + self.PREVIEW_TTL}
+        return {"ok": True, "token": token, "ttl": self.PREVIEW_TTL, "current": current, "target": days,
+                "db_bytes": self._recorder_db_bytes(),
+                "reason": "写入 configuration.yaml 后重启 Core 生效；旧文件保留用于失败回滚"}
+
+    async def _recorder_apply(self, params):
+        fields(params, {"token", "confirm"}, {"token", "confirm"})
+        if params["confirm"] is not True:
+            raise Rejected("recorder apply requires explicit confirmation")
+        token = text(params["token"], r"[A-Za-z0-9_-]{1,100}", 100)
+        plan = self._recorder_previews.pop(token, None)
+        if not plan or plan["expires"] <= time.monotonic():
+            raise Rejected("preview expired, consumed or invalid")
+        content, _, _, start = await asyncio.to_thread(self._recorder_read)
+        if hashlib.sha256(content.encode()).hexdigest() != plan["revision"]:
+            raise Rejected("configuration.yaml changed after preview")
+        updated = self._recorder_render(content, plan["days"], start)
+        if self.fixture:
+            self._fixture_recorder = updated
+            return {"ok": True, "fixture": True, "purge_keep_days": plan["days"], "db_bytes": 393216}
+        before_db = self._recorder_db_bytes()
+        await asyncio.to_thread(self._write_root_file, self.RECORDER_CONFIG, updated.encode())
+        try:
+            _, readback, source, _ = await asyncio.to_thread(self._recorder_read)
+            if readback != plan["days"] or source != "configured":
+                raise Rejected("写入后回读不一致")
+            await self._cli_data(self.HA_ACTIONS[("core", "restart")], timeout=60)
+            deadline = asyncio.get_running_loop().time() + 30
+            while True:
+                try:
+                    actual = await self._cli_data(self.HA_ACTIONS[("core", "info")])
+                    state = await self._managed_state("core", actual)
+                    if state.get("Running") is True and not state.get("Restarting"):
+                        self.containers.sample_cache = None
+                        return {"ok": True, "purge_keep_days": plan["days"],
+                                "db_bytes_before": before_db, "db_bytes_after": self._recorder_db_bytes(),
+                                "reason": "配置写入并回读，Core 已重启；历史清理按新保留天数在运行中执行"}
+                except (Rejected, TimeoutError, OSError, KeyError, TypeError):
+                    pass
+                if asyncio.get_running_loop().time() >= deadline:
+                    break
+                await asyncio.sleep(1)
+            raise Rejected("Core 重启后运行状态未在等待窗口内确认")
+        except (Rejected, TimeoutError, OSError):
+            try:
+                await asyncio.to_thread(self._write_root_file, self.RECORDER_CONFIG, content.encode())
+                await self._cli_data(self.HA_ACTIONS[("core", "restart")], timeout=60)
+                return {"ok": False, "rolled_back": True,
+                        "reason": "recorder 变更失败；已恢复旧配置并重启 Core"}
+            except (Rejected, TimeoutError, OSError):
+                return {"ok": False, "rolled_back": False,
+                        "reason": "recorder 变更失败且旧配置恢复失败；请检查 configuration.yaml 与 Core"}
+
+    async def _time_sync(self, params):
+        fields(params, {"confirm"}, {"confirm"})
+        if params["confirm"] is not True:
+            raise Rejected("time sync requires explicit confirmation")
+        if self.fixture:
+            return {"ok": True, "fixture": True, "synchronized": True}
+        await self.runner.run(["/usr/bin/systemctl", "restart", "systemd-timesyncd.service"], timeout=15)
+        deadline = asyncio.get_running_loop().time() + 15
+        while True:
+            try:
+                value = await self.runner.run(["/usr/bin/timedatectl", "show",
+                                               "--property=NTPSynchronized", "--value"], timeout=5)
+                if value.strip() == "yes":
+                    return {"ok": True, "synchronized": True, "reason": "timesyncd 已重启并回读 NTPSynchronized=yes"}
+            except (Rejected, TimeoutError, OSError):
+                pass
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(1)
+        return {"ok": False, "synchronized": False,
+                "reason": "timesyncd 已重启，但 15 秒内未确认同步；请检查 NTP 服务器与网络"}
+
+    async def _netcheck(self):
+        if self.fixture:
+            return {"ok": True, "targets": [
+                {"target": "192.168.199.1", "kind": "gateway", "address": "192.168.199.1",
+                 "resolved": True, "tcp_ok": True, "latency_ms": 1, "error": ""},
+                {"target": "docker.1ms.run", "kind": "mirror", "address": "203.0.113.10",
+                 "resolved": True, "tcp_ok": True, "latency_ms": 12, "error": ""}]}
+        targets = []
+        try:
+            output = await self.runner.run(["/sbin/ip", "-json", "route", "show", "default"], timeout=5)
+            for route in json.loads(output)[:2]:
+                gateway = route.get("gateway")
+                if isinstance(gateway, str):
+                    targets.append((gateway, "gateway", 53))
+        except (Rejected, TimeoutError, OSError, ValueError):
+            pass
+        try:
+            resolv = await asyncio.to_thread(self._read_root_file, "/etc/resolv.conf", 16384, True)
+            for line in resolv.decode("utf-8", "replace").splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == "nameserver":
+                    targets.append((parts[1], "dns", 53))
+        except (Rejected, OSError):
+            pass
+        try:
+            _, config = await asyncio.to_thread(self._daemon_config)
+            for value in self._normalized_mirrors(config.get("registry-mirrors", [])):
+                host = urlsplit(value).hostname
+                if host:
+                    targets.append((host, "mirror", 443))
+        except (Rejected, OSError):
+            pass
+        unique = list(dict.fromkeys(targets))[:12]
+        if not unique:
+            return {"ok": True, "targets": [], "reason": "未发现网关、DNS 或镜像源检查目标"}
+
+        async def probe(target, kind, port):
+            loop = asyncio.get_running_loop()
+            address, resolved, error = target, False, ""
+            try:
+                async with asyncio.timeout(3):
+                    infos = await loop.getaddrinfo(target, port, type=socket.SOCK_STREAM)
+                address = infos[0][4][0]
+                resolved = True
+            except (OSError, TimeoutError, IndexError):
+                error = "DNS 解析失败"
+            tcp_ok, latency = False, -1
+            if resolved:
+                # TCP probe only against the fixed gateway/DNS/mirror targets above.
+                start = loop.time()
+                writer = None
+                try:
+                    async with asyncio.timeout(3):
+                        _, writer = await asyncio.open_connection(target, port)
+                    latency = int((loop.time() - start) * 1000)
+                    tcp_ok = True
+                except (OSError, TimeoutError):
+                    error = "TCP 连接失败"
+                finally:
+                    if writer is not None:
+                        writer.close()
+                        try:
+                            await asyncio.wait_for(writer.wait_closed(), 0.5)
+                        except (OSError, TimeoutError):
+                            pass
+            return {"target": target, "kind": kind, "address": address, "resolved": resolved,
+                    "tcp_ok": tcp_ok, "latency_ms": latency, "error": error}
+
+        rows = await _gather(*(probe(*target) for target in unique))
+        return {"ok": True, "targets": rows}
+
+    async def _supervisor_recover(self, params):
+        fields(params, {"confirm"}, {"confirm"})
+        if params["confirm"] is not True:
+            raise Rejected("supervisor recover requires explicit confirmation")
+        expected = {"/hassio_supervisor", *(f"/hassio_{plugin}" for plugin in Containers.PLUGINS)}
+        if self.fixture:
+            return {"ok": True, "fixture": True, "steps": ["restart", "repair"],
+                    "containers": [{"name": name.lstrip("/"), "running": True} for name in sorted(expected)]}
+        restarted = await self._ha({"target": "supervisor", "action": "restart"})
+        if restarted.get("ok") is not True:
+            return {"ok": False, "steps": ["restart"],
+                    "reason": "Supervisor 重启未确认就绪：" + str(restarted.get("reason", "未知"))}
+        try:
+            await self._cli_data(self.HA_ACTIONS[("supervisor", "repair")], timeout=60)
+        except (Rejected, TimeoutError, OSError):
+            return {"ok": False, "steps": ["restart", "repair"], "reason": "Supervisor repair 执行失败"}
+        deadline = asyncio.get_running_loop().time() + 30
+        while True:
+            try:
+                items = await self.containers._items()
+                states = {item["Name"]: item["State"].get("Running") is True
+                          for item in items if item.get("Name") in expected}
+                if len(states) == len(expected) and all(states.values()):
+                    self.containers.sample_cache = None
+                    return {"ok": True, "steps": ["restart", "repair"],
+                            "containers": [{"name": name.lstrip("/"), "running": True} for name in sorted(states)],
+                            "reason": "Supervisor 与全部系统容器运行状态已回读"}
+            except (Rejected, TimeoutError, OSError, KeyError, TypeError):
+                pass
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(2)
+        return self._unknown("repair 已执行，但系统容器运行状态未在等待窗口内全部确认", steps=["restart", "repair"])
+
+    async def _journal_usage(self):
+        if self.fixture:
+            return self._fixture_journal
+        output = await self.runner.run(["/usr/bin/journalctl", "--disk-usage"], timeout=10)
+        match = re.search(r"take up ([0-9.]+)([KMGT]?)", output)
+        if not match:
+            raise Rejected("journal 用量输出无法解析")
+        scale = {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3, "T": 1024**4}[match.group(2)]
+        return int(float(match.group(1)) * scale)
+
+    async def _journal_status(self):
+        return {"ok": True, "usage_bytes": await self._journal_usage()}
+
+    async def _journal_preview(self, params):
+        fields(params, {"mode", "value"}, {"mode", "value"})
+        mode = text(params["mode"], r"size|time", 8)
+        if mode == "size":
+            value = integer(params["value"], 32, 4096)
+            argv, target = [f"--vacuum-size={value}M"], f"压缩到 {value} MiB 以内"
+        else:
+            value = integer(params["value"], 1, 90)
+            argv, target = [f"--vacuum-time={value}d"], f"仅保留最近 {value} 天"
+        usage = await self._journal_usage()
+        token = secrets.token_urlsafe(24)
+        self._journal_previews[token] = {"argv": argv, "before": usage,
+                                       "expires": time.monotonic() + self.PREVIEW_TTL}
+        return {"ok": True, "token": token, "ttl": self.PREVIEW_TTL, "usage_bytes": usage, "target": target,
+                "reason": "journalctl vacuum 仅清理已归档日志；执行后回读实际用量"}
+
+    async def _journal_clean(self, params):
+        fields(params, {"token", "confirm"}, {"token", "confirm"})
+        if params["confirm"] is not True:
+            raise Rejected("journal clean requires explicit confirmation")
+        token = text(params["token"], r"[A-Za-z0-9_-]{1,100}", 100)
+        plan = self._journal_previews.pop(token, None)
+        if not plan or plan["expires"] <= time.monotonic():
+            raise Rejected("preview expired, consumed or invalid")
+        if self.fixture:
+            self._fixture_journal = max(0, plan["before"] // 2)
+            return {"ok": True, "fixture": True, "freed_bytes": plan["before"] - self._fixture_journal,
+                    "usage_bytes": self._fixture_journal}
+        await self.runner.run(["/usr/bin/journalctl", *plan["argv"]], timeout=60)
+        after = await self._journal_usage()
+        return {"ok": True, "freed_bytes": max(0, plan["before"] - after), "usage_bytes": after,
+                "reason": "vacuum 已执行并回读实际用量"}
+
     async def dispatch(self, operation: str, params: dict) -> dict:
         """Bounded structured errors; all mutations require a root production broker.
 
@@ -1671,6 +2309,14 @@ class Operations:
         container.adopt: {id, confirm:true}; container.action: {id, action}
         container.preview: {id, image:approved digest}; rebuild/rollback: {token}
         disk.preview: {ids:[full IDs]}; disk.clean: {token}
+        images.list: {}; images.preview: {ids:[sha256:...]}; images.clean: {token}
+        journal.status: {}; journal.preview: {mode:size|time, value}; journal.clean: {token, confirm:true}
+        mirrors.status: {}; mirrors.preview: {mirrors:[https URLs]}; mirrors.apply: {token, confirm:true}
+        auth.list: {}; auth.reset: {username, password, confirm:true}
+        core.safe_restart: {confirm:true}
+        store.list: {}; store.add: {url, confirm:true}; store.remove: {slug, confirm:true}
+        recorder.status: {}; recorder.preview: {days:1..365}; recorder.apply: {token, confirm:true}
+        time.sync: {confirm:true}; netcheck.run: {}; supervisor.recover: {confirm:true}
         files.*: named-root file management; see files.Files.handle for per-operation fields
         """
         try:
@@ -1713,7 +2359,7 @@ class Operations:
                     raise Rejected("unsupported fixture scenario")
                 self._scenario = params["name"]
                 return {"ok": True, "fixture": True, "scenario": self._scenario}
-            if self.fixture and self._scenario == "docker-offline" and operation.startswith(("container.", "disk.")):
+            if self.fixture and self._scenario == "docker-offline" and operation.startswith(("container.", "disk.", "images.")):
                 return readonly("fixture Docker unavailable; no host fallback")
             if operation in {"snapshot", "state.snapshot"}:
                 fields(params, set())
@@ -1828,6 +2474,57 @@ class Operations:
             if operation == "disk.preview":
                 fields(params, {"ids"}, {"ids"})
                 return await self.containers.disk_preview(params["ids"])
+            if operation == "images.list":
+                fields(params, set())
+                return await self.containers.images_list()
+            if operation == "images.preview":
+                fields(params, {"ids"}, {"ids"})
+                return await self.containers.images_preview(params["ids"])
+            if operation == "images.clean":
+                fields(params, {"token"}, {"token"})
+                return await self.containers.images_clean(params["token"])
+            if operation == "journal.status":
+                fields(params, set())
+                return await self._journal_status()
+            if operation == "journal.preview":
+                return await self._journal_preview(params)
+            if operation == "journal.clean":
+                return await self._journal_clean(params)
+            if operation == "mirrors.status":
+                fields(params, set())
+                return await self._mirrors_status()
+            if operation == "mirrors.preview":
+                return await self._mirrors_preview(params)
+            if operation == "mirrors.apply":
+                return await self._mirrors_apply(params)
+            if operation == "auth.list":
+                fields(params, set())
+                return await self._auth_list()
+            if operation == "auth.reset":
+                return await self._auth_reset(params)
+            if operation == "core.safe_restart":
+                return await self._core_safe_restart(params)
+            if operation == "store.list":
+                fields(params, set())
+                return await self._store_list()
+            if operation == "store.add":
+                return await self._store_add(params)
+            if operation == "store.remove":
+                return await self._store_remove(params)
+            if operation == "recorder.status":
+                fields(params, set())
+                return await self._recorder_status()
+            if operation == "recorder.preview":
+                return await self._recorder_preview(params)
+            if operation == "recorder.apply":
+                return await self._recorder_apply(params)
+            if operation == "time.sync":
+                return await self._time_sync(params)
+            if operation == "netcheck.run":
+                fields(params, set())
+                return await self._netcheck()
+            if operation == "supervisor.recover":
+                return await self._supervisor_recover(params)
             return readonly("unsupported operation")
         except Rejected as exc:
             return {"ok": False, "reason": str(exc), "disabled": True}
