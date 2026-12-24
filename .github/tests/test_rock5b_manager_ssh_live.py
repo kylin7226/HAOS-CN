@@ -215,6 +215,7 @@ class LiveSSHTests(unittest.TestCase):
         self.assertEqual(self.authorized_keys.stat().st_mode & 0o777, 0o600)
         self.assertFalse(self.active)
         self.assertFalse(self.ssh.snapshot()["configured"]["enabled"])
+        self.assertIs(self.store.read("ssh-state.json")["explicit"], True)
 
     def _admin(self):
         self.store.write("admin.json", password_record("admin", "StrongPassw0rd!"))
@@ -261,6 +262,47 @@ class LiveSSHTests(unittest.TestCase):
         self.assertEqual(reconciled["status"], "diverged")
         self.assertTrue(self.active)
         self.assertTrue(self.ssh.snapshot()["readonly"] is False)
+
+    def test_production_marker_lives_on_the_data_partition_because_rootfs_is_read_only(self):
+        from haos_manager import ssh_live
+        # 实机根文件系统为只读 EROFS 且 /etc 没有可写覆盖层，标记放在 /etc 永远写不进去。
+        self.assertEqual(str(ssh_live.DISABLED_MARKER), "/mnt/data/haos-manager/ssh-disabled")
+
+    def test_boot_reconcile_does_not_disable_ssh_from_a_merely_observed_state(self):
+        # 全新安装：开机对账先于 dropbear 运行，首次观测推导出的 enabled=false 不是用户的停用决定。
+        marker = self.store.directory.parent / "etc/ssh-disabled"
+        self.seed_host_key(active=False)
+        reconciled = self.ssh.reconcile_boot()
+        self.assertEqual(reconciled["status"], "unmanaged", reconciled)
+        self.assertFalse(marker.exists())
+        state = self.store.read("ssh-state.json")
+        self.assertIs(state["explicit"], False)
+        self.assertFalse(state["committed"]["enabled"])
+        self.assertEqual(self.ssh.reconcile_boot()["status"], "unmanaged")
+        self.assertFalse(marker.exists())
+        # 旧版状态文件没有 origin 字段：revision 0 仍是推导值；经过过事务才视为用户明确提交。
+        del state["explicit"]
+        self.store.write("ssh-state.json", state)
+        self.assertEqual(self.ssh.reconcile_boot()["status"], "unmanaged")
+        self.assertFalse(marker.exists())
+        state["revision"] = 3
+        self.store.write("ssh-state.json", state)
+        self.assertEqual(self.ssh.reconcile_boot()["status"], "consistent")
+        self.assertTrue(marker.is_file())
+
+    def test_boot_reconcile_reports_marker_failure_instead_of_claiming_consistency(self):
+        self.seed_host_key()
+        self._admin()
+        result = self.apply({"enabled": False})
+        self.ssh.confirm_disable(result["transaction"]["id"], result["confirmation_code"], "StrongPassw0rd!")
+        blocker = self.store.directory.parent / "blocker"
+        blocker.write_text("not a directory", encoding="utf-8")
+        self.ssh.disabled_marker = blocker / "ssh-disabled"
+        self.active = False
+        reconciled = self.ssh.reconcile_boot()
+        self.assertFalse(reconciled["ok"])
+        self.assertEqual(reconciled["status"], "marker_failed")
+        self.assertIn("修正失败", reconciled["reason"])
 
     def test_purge_keys_requires_disabled_ssh_and_admin_password(self):
         self.seed_host_key()

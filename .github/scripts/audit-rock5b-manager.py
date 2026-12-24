@@ -302,8 +302,14 @@ def audit(target, users_table=None):
     matching_file(package, target, "systemd/dropbear.service.d/10-haos-manager.conf",
                  "usr/lib/systemd/system/dropbear.service.d/10-haos-manager.conf")
     dropin = checked_path(target, "usr/lib/systemd/system/dropbear.service.d/10-haos-manager.conf").read_text()
-    if "ConditionFileNotEmpty=!/etc/haos-manager/ssh-disabled" not in dropin:
-        raise ValueError("dropbear 开机策略 drop-in 缺少停用标记条件")
+    for line in ("ConditionFileNotEmpty=!/mnt/data/haos-manager/ssh-disabled", "RequiresMountsFor=/mnt/data",
+                 "After=mnt-data.mount"):
+        if line not in dropin:
+            raise ValueError("dropbear 开机策略 drop-in 缺少停用标记条件或数据分区挂载顺序")
+    ssh_live = checked_path(target, "usr/lib/haos-manager/haos_manager/ssh_live.py").read_text()
+    marker = re.search(r'^DISABLED_MARKER = Path\("([^"]+)"\)', ssh_live, re.M)
+    if not marker or marker.group(1) != "/mnt/data/haos-manager/ssh-disabled":
+        raise ValueError("SSH 停用标记必须位于持久数据分区")
     for name in ("broker", "metrics", "restore"):
         parent = checked_path(target, "usr/lib/systemd/system/multi-user.target.wants")
         path = parent / f"haos-manager-{name}.service"

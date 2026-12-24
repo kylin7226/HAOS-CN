@@ -137,7 +137,10 @@ class Broker:
     async def handle(self, reader, writer):
         if peer_uid(writer.get_extra_info("socket")) != self.client_uid or self.clients >= 12:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
             return
         self.clients += 1
         operation = ""
@@ -228,7 +231,10 @@ class Broker:
         finally:
             self.clients -= 1
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
 
     async def _ssh_guard(self):
         while True:

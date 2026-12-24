@@ -624,6 +624,30 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                 await broker.start(str(path))
             self.assertEqual(path.read_text(), "not a socket")
 
+    async def test_broker_handle_swallows_broken_pipe_when_peer_vanishes(self):
+        import socket
+        from unittest.mock import AsyncMock, Mock
+        from haos_manager.broker import Broker
+        class Operations:
+            async def dispatch(self, operation, params):
+                return {"ok": True}
+        with tempfile.TemporaryDirectory() as directory:
+            broker = Broker(Path(directory), os.geteuid(), Operations(), fixture=True)
+            peer, mine = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            writer = Mock(get_extra_info=lambda name: peer,
+                          wait_closed=AsyncMock(side_effect=BrokenPipeError(32, "Broken pipe")))
+            writer.write = Mock()
+            writer.drain = AsyncMock()
+            reader = asyncio.StreamReader()
+            reader.feed_eof()
+            # 终端对端已消失：协议帧不完整 + 关闭时断管，处理器必须安静收尾而不是抛出未处理异常。
+            await broker.handle(reader, writer)
+            self.assertEqual(broker.clients, 0)
+            writer.close.assert_called_once_with()
+            writer.wait_closed.assert_awaited_once_with()
+            mine.close()
+            peer.close()
+
 
     async def test_recent_audit_is_bounded_redacted_and_exposed_in_snapshot(self):
         from haos_manager.broker import Broker

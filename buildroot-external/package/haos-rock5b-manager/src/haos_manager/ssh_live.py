@@ -25,7 +25,8 @@ from .ssh_keys import parse_public_key
 
 DEFAULT_PORT = 22222
 AUTHORIZED_KEYS = Path("/root/.ssh/authorized_keys")
-DISABLED_MARKER = Path("/etc/haos-manager/ssh-disabled")
+# The root filesystem is read-only EROFS without a writable /etc overlay; only the data partition persists.
+DISABLED_MARKER = Path("/mnt/data/haos-manager/ssh-disabled")
 BOOT_CONFIG = Path("/mnt/boot/CONFIG")
 USB_LINK = Path("/dev/disk/by-label/CONFIG")
 USB_MOUNT = Path("/mnt/config")
@@ -141,7 +142,14 @@ class LiveSSH:
         ports = value.get("ports")
         if ports != ([DEFAULT_PORT] if value["effective"]["enabled"] else []):
             raise Rejected("invalid SSH port state")
+        if "explicit" in value and type(value["explicit"]) is not bool:
+            raise Rejected("invalid SSH state origin")
         return value
+
+    @staticmethod
+    def _explicit(state):
+        # 旧版状态文件没有 origin 字段：经过过事务（revision>0）即视为用户明确提交。
+        return state["explicit"] if "explicit" in state else state["revision"] > 0
 
     def _read_keys(self):
         try:
@@ -264,7 +272,8 @@ class LiveSSH:
                     for item in self._read_keys()]
             enabled = bool(keys) and self._service_active()
             config = {"enabled": enabled, "port": DEFAULT_PORT, "keys": keys}
-            value = {"version": 1, "revision": 0, "committed": config,
+            # 首次观测只记录现状（开机时 dropbear 可能尚未启动），不能当作用户明确停用。
+            value = {"version": 1, "revision": 0, "explicit": False, "committed": config,
                      "effective": copy.deepcopy(config),
                      "ports": [DEFAULT_PORT] if enabled else []}
             self.store.write("ssh-state.json", value)
@@ -599,6 +608,7 @@ class LiveSSH:
                     return self._pending_result(transaction, code)
                 self._install_host(state, candidate, final_ports, "write_final")
                 state["committed"] = copy.deepcopy(candidate)
+                state["explicit"] = True
                 state["revision"] += 1
                 self.store.write("ssh-state.json", state)
                 transaction["phase"] = "committed"
@@ -647,6 +657,7 @@ class LiveSSH:
                 return {"ok": True, "fixture": False, "status": "unchanged", "removed": [],
                         "reason": "authorized_keys 已为空，无需清空"}
             state["revision"] += 1
+            state["explicit"] = True
             state["committed"]["keys"] = []
             state["effective"]["keys"] = []
             try:
@@ -675,6 +686,9 @@ class LiveSSH:
                 active = self._service_active()
             except (Rejected, OSError):
                 return {"ok": False, "status": "unavailable", "reason": "SSH状态或服务读取失败，开机不对账"}
+            if not self._explicit(state):
+                return {"ok": True, "status": "unmanaged",
+                        "reason": "SSH状态为首次观测推导，未经管理器事务提交；开机不写停用标记，由官方 authorized_keys 条件决定"}
             if state["committed"]["enabled"] or not active:
                 stale = self._marker_present() if state["committed"]["enabled"] else not self._marker_present()
                 if stale:
