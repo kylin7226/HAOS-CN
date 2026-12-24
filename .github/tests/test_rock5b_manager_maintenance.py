@@ -199,6 +199,28 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["version"], "2026.11.3")
         self.assertIn("不一致", result["reason"])
         self.assertIn("不会自动降级", result["reason"])
+        # The Supervisor rejects an unpublished version synchronously: report that rejection instead of
+        # waiting for a version change that cannot happen.
+        async def rejected(argv, timeout=5):
+            if "core" in argv and "update" in argv:
+                return json.dumps({"result": "error", "message": "Downloading Home Assistant version 2026.12.9 failed synthetic-secret",
+                                   "error_key": "homeassistant_update_image_error"})
+            if "core" in argv and "info" in argv:
+                return json.dumps({"result": "ok", "data": {"version": "2026.11.3", "healthy": True}})
+            raise Rejected("unexpected CLI call " + " ".join(argv))
+
+        self.ops.runner.run = AsyncMock(side_effect=rejected)
+        self.ops._cli_data = AsyncMock(side_effect=self._backup_cli(
+            [], lambda argv, timeout=5: Operations._cli_data(self.ops, argv, timeout=timeout)))
+        with patch("haos_manager.operations.os.geteuid", return_value=0), \
+                patch.object(Operations, "CORE_UPGRADE_WAIT", 0):
+            result = await self.call("core.upgrade", version="2026.12.9", confirm=True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "rejected")
+        self.assertEqual(result["target"], "2026.12.9")
+        self.assertEqual(result["backup_state"], "complete")
+        self.assertIn("拒绝了升级请求", result["reason"])
+        self.assertNotIn("synthetic-secret", json.dumps(result))
 
     def core_upgrade_cli(self, reach_target=True):
         """`ha core info` reports the target only after `ha core update` ran."""

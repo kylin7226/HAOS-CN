@@ -691,27 +691,123 @@ finally:
             return {"ok": True, "fixture": True, "status": "restored" if action == "restore" else "removed", "slug": slug}
         if os.geteuid() != 0:
             return readonly("backup mutation requires the root broker")
+        if action == "restore":
+            return await self._backup_restore(slug)
         try:
             data = await self._cli_data(self._ha_argv("backups", action, slug), timeout=60)
         except (Rejected, TimeoutError, OSError):
             return self._unknown("backup mutation outcome unknown; inspect backups and Core state before retrying")
         if data.get("request_queued") is True or data.get("job_id") is not None:
             return self._unknown("backup mutation queued asynchronously; completion is not success")
-        if action == "remove":
+        try:
+            listing = await self._cli_data(self._ha_argv("backups"), timeout=15)
+            items = listing.get("backups", []) if isinstance(listing, dict) else []
+            if isinstance(items, list) and all(isinstance(item, dict) and item.get("slug") != slug for item in items):
+                return {"ok": True, "status": "removed", "slug": slug}
+        except (Rejected, TimeoutError, OSError, KeyError, TypeError):
+            pass
+        return self._unknown("backup remove returned but absence from backup list not proven")
+
+    RESTORE_WAIT = 240
+    RESTORE_CORE_WAIT = 90
+    RESTORE_ITEM = re.compile(r"[a-z0-9][a-z0-9_/-]{0,63}")
+    RESTORE_JOB = re.compile(r"[0-9a-f]{32}")
+
+    async def _wait_job(self, identity, seconds):
+        # Finished jobs stay listed for a while, so only done=True for this uuid proves completion.
+        deadline = asyncio.get_running_loop().time() + seconds
+        while True:
             try:
-                listing = await self._cli_data(self._ha_argv("backups"), timeout=15)
-                items = listing.get("backups", []) if isinstance(listing, dict) else []
-                if isinstance(items, list) and all(isinstance(item, dict) and item.get("slug") != slug for item in items):
-                    return {"ok": True, "status": "removed", "slug": slug}
+                rows = (await self._cli_data(self.HA_ACTIONS[("jobs", "info")], timeout=6)).get("jobs")
+            except (Rejected, TimeoutError, OSError, KeyError, TypeError):
+                rows = None
+            for row in rows if isinstance(rows, list) else []:
+                if isinstance(row, dict) and row.get("uuid") == identity and row.get("done") is True:
+                    return row
+            if asyncio.get_running_loop().time() >= deadline:
+                return None
+            await asyncio.sleep(3)
+
+    async def _core_running(self, deadline):
+        while True:
+            try:
+                actual = await self._cli_data(self.HA_ACTIONS[("core", "info")], timeout=10)
+                state = await self._managed_state("core", actual)
+                if (state.get("Running") is True and not state.get("Paused") and not state.get("Restarting")
+                        and (state.get("Health") or {}).get("Status") not in {"unhealthy", "starting"}
+                        and actual.get("healthy") is True):
+                    return True, self._safe_str(actual.get("version"), 32)
             except (Rejected, TimeoutError, OSError, KeyError, TypeError):
                 pass
-            return self._unknown("backup remove returned but absence from backup list not proven")
-        return {"ok": True, "status": "restored", "slug": slug, "data": self._safe_ha(data),
-                "reason": "public CLI accepted restore; verify Core/addon state before assuming completion"}
+            if asyncio.get_running_loop().time() >= deadline:
+                return False, None
+            await asyncio.sleep(3)
+
+    async def _backup_restore(self, slug):
+        """`ha backups restore` only queues a Supervisor job; the job result and Core readback decide the outcome."""
+        started = asyncio.get_running_loop().time()
+        try:
+            detail = await self._cli_data(self._ha_argv("backups", "info", slug), timeout=15)
+        except (Rejected, TimeoutError, OSError):
+            return self._unknown("backup details unreadable; restore not started", slug=slug)
+        kind = detail.get("type")
+        if kind not in ("full", "partial"):
+            return self._unknown("backup type unreadable; restore not started", slug=slug)
+        folders, addons = [], []
+        if kind == "partial":
+            # A bare restore of a partial backup fails with BackupInvalidError. The Core configuration
+            # is a pseudo-folder named homeassistant; other folders and add-ons are listed in the details.
+            if detail.get("homeassistant"):
+                folders.append("homeassistant")
+            for rows, key, bucket in ((detail.get("folders"), "name", folders), (detail.get("addons"), "slug", addons)):
+                for row in rows if isinstance(rows, list) else []:
+                    name = row.get(key) if isinstance(row, dict) else row
+                    if not isinstance(name, str) or not self.RESTORE_ITEM.fullmatch(name):
+                        return self._unknown("backup contents unreadable; restore not started", slug=slug)
+                    bucket.append(name)
+            if not folders and not addons:
+                return {"ok": False, "status": "rejected", "slug": slug, "type": kind,
+                        "reason": "该部分备份不含可恢复的目录或加载项"}
+        scope = {"slug": slug, "type": kind, "folders": folders, "addons": addons}
+        argv = ["/usr/bin/ha", "backups", "restore", slug]
+        for name in folders:
+            argv += ["--folders", name]
+        for name in addons:
+            argv += ["--app", name]
+        argv += ["--no-progress", "--raw-json"]
+        try:
+            data = await self._cli_data(argv, timeout=60)
+        except Rejected:
+            return {"ok": False, "status": "rejected", **scope,
+                    "reason": "HA CLI 拒绝了恢复请求（备份不存在、受密码保护或 Supervisor 不可用）；未提交任何任务"}
+        except (TimeoutError, OSError):
+            return self._unknown("restore request outcome unknown; a Supervisor job may still be running", slug=slug)
+        job = data.get("job_id")
+        if not isinstance(job, str) or not self.RESTORE_JOB.fullmatch(job):
+            return self._unknown("restore returned without a Supervisor job id; inspect Core state before retrying", slug=slug)
+        row = await self._wait_job(job, self.RESTORE_WAIT)
+        if row is None:
+            return {"ok": False, "status": "timeout", **scope, "job_id": job,
+                    "elapsed_seconds": round(asyncio.get_running_loop().time() - started, 1),
+                    "reason": f"恢复任务已提交，但 {self.RESTORE_WAIT} 秒内 Supervisor 仍报告未完成；"
+                              "请稍后查看任务列表与 Core 状态，不要重复提交"}
+        errors = [{"type": self._safe_str(error.get("type"), 64),
+                   "message": self._safe_str(redact(str(error.get("message", ""))), 256)}
+                  for error in (row.get("errors") if isinstance(row.get("errors"), list) else []) if isinstance(error, dict)]
+        if errors:
+            return {"ok": False, "status": "failed", **scope, "job_id": job, "errors": errors,
+                    "elapsed_seconds": round(asyncio.get_running_loop().time() - started, 1),
+                    "reason": "Supervisor 恢复任务失败：" + "；".join(f"{item['type']}: {item['message']}" for item in errors[:3])}
+        running, version = await self._core_running(started + self.RESTORE_WAIT + self.RESTORE_CORE_WAIT)
+        self.containers.sample_cache = None
+        return {"ok": True, "status": "restored", **scope, "job_id": job, "core_running": running, "core_version": version,
+                "elapsed_seconds": round(asyncio.get_running_loop().time() - started, 1),
+                "reason": ("Supervisor 恢复任务已完成且无错误，Core 运行与健康状态回读一致"
+                           if running else "Supervisor 恢复任务已完成且无错误，但 Core 尚未回到运行且健康的状态；请稍后重新读取 Core 状态")}
 
     # Per-operation task budget; a pre-operation backup shares the window with the operation.
     TASK_BUDGETS = {"ota.install": 420, "ota.url_install": 480, "ha.action": 420, "container.rebuild": 420,
-                    "core.upgrade": 420}
+                    "core.upgrade": 420, "backups.restore": 360}
     PRE_BACKUP_BUDGET = 90
 
     async def _pre_backup(self, label, params):
@@ -2856,7 +2952,16 @@ finally:
         argv = self.HA_ACTIONS[("core", "update")] + ["--version", version]
         try:
             await self._cli_data(argv, timeout=60)
-        except (Rejected, TimeoutError, OSError):
+        except Rejected:
+            # A synchronous CLI error (for example an unpublished version) means no update started;
+            # waiting for a version change would only misreport it as a timeout. CLI error text is
+            # deliberately not echoed: it may carry secrets.
+            self.containers.sample_cache = None
+            return {"ok": False, "status": "rejected", "version_before": current, "target": version,
+                    **self._backup_fields(backup),
+                    "reason": "Supervisor 拒绝了升级请求，未进入升级流程；请核对目标版本是否已发布（镜像是否存在）"
+                              "后再试，自动备份已保留"}
+        except (TimeoutError, OSError):
             # The Supervisor keeps running its update job after the CLI call ends;
             # only the version readback below decides the outcome.
             pass

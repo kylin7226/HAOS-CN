@@ -1506,8 +1506,89 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(listed_missing["slug"], "prod-lost")
         queued = await self.ops.dispatch("backups.create", {"name": "prod2", "confirm": True})
         self.assertEqual(queued["status"], "unknown")
+        self.ops._cli_data = AsyncMock(side_effect=TimeoutError())
         restored = await self.ops.dispatch("backups.restore", {"slug": "prod-full", "confirm": True})
         self.assertEqual(restored["status"], "unknown")
+        self.assertEqual(restored["slug"], "prod-full")
+
+    async def test_backups_restore_follows_supervisor_job_and_core_readback(self):
+        self.production()
+        argvs = []
+        detail = {"slug": "prod-part", "type": "partial", "homeassistant": "2026.12.3",
+                  "folders": [{"name": "share"}, {"name": "ssl"}], "addons": [{"slug": "core_ssh"}]}
+        jobs = {"jobs": [{"uuid": "a" * 32, "done": False, "errors": []}]}
+        core = {"version": "2026.12.3", "healthy": True}
+
+        async def cli(argv, timeout=5):
+            argvs.append(list(argv))
+            head = argv[:3]
+            if head == ["/usr/bin/ha", "backups", "info"]:
+                return dict(detail)
+            if head == ["/usr/bin/ha", "backups", "restore"]:
+                return {"job_id": "a" * 32}
+            if head == ["/usr/bin/ha", "jobs", "info"]:
+                return dict(jobs)
+            if head == ["/usr/bin/ha", "core", "info"]:
+                return dict(core)
+            raise Rejected("unexpected argv")
+
+        self.ops._cli_data = cli
+        self.ops._managed_state = AsyncMock(return_value={"Running": True, "Restarting": False,
+                                                          "Health": {"Status": "healthy"}})
+
+        async def finish_job(_seconds):
+            jobs["jobs"] = [{"uuid": "a" * 32, "done": True, "errors": []}]
+
+        with patch("haos_manager.operations.os.geteuid", return_value=0), \
+                patch("asyncio.sleep", AsyncMock(side_effect=finish_job)):
+            restored = await self.ops.dispatch("backups.restore", {"slug": "prod-part", "confirm": True})
+        self.assertTrue(restored["ok"], restored)
+        self.assertEqual(restored["status"], "restored")
+        self.assertEqual(restored["folders"], ["homeassistant", "share", "ssl"])
+        self.assertEqual(restored["addons"], ["core_ssh"])
+        self.assertTrue(restored["core_running"])
+        self.assertEqual(restored["core_version"], "2026.12.3")
+        self.assertEqual(argvs[0], ["/usr/bin/ha", "backups", "info", "prod-part", "--no-progress", "--raw-json"])
+        self.assertEqual(argvs[1], ["/usr/bin/ha", "backups", "restore", "prod-part",
+                                    "--folders", "homeassistant", "--folders", "share", "--folders", "ssl",
+                                    "--app", "core_ssh", "--no-progress", "--raw-json"])
+
+        # A finished job with errors is a definite failure, not an unknown outcome.
+        jobs["jobs"] = [{"uuid": "a" * 32, "done": True,
+                        "errors": [{"type": "BackupInvalidError", "message": "prod-part is only a partial backup!"}]}]
+        argvs.clear()
+        with patch("haos_manager.operations.os.geteuid", return_value=0):
+            failed = await self.ops.dispatch("backups.restore", {"slug": "prod-part", "confirm": True})
+        self.assertFalse(failed["ok"], failed)
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["errors"][0]["type"], "BackupInvalidError")
+        self.assertIn("BackupInvalidError", failed["reason"])
+        self.assertNotIn("core", " ".join(str(argv) for argv in argvs[2:]))  # no Core wait after a failed job
+
+        # The job never finishes within the window: report timeout and never claim success.
+        jobs["jobs"] = [{"uuid": "a" * 32, "done": False, "errors": []}]
+        with patch("haos_manager.operations.os.geteuid", return_value=0), \
+                patch.object(Operations, "RESTORE_WAIT", 0):
+            timed_out = await self.ops.dispatch("backups.restore", {"slug": "prod-part", "confirm": True})
+        self.assertFalse(timed_out["ok"], timed_out)
+        self.assertEqual(timed_out["status"], "timeout")
+
+        # Full backups restore everything without folder or add-on flags.
+        detail.update({"type": "full", "homeassistant": "2026.12.3", "folders": [], "addons": []})
+        jobs["jobs"] = [{"uuid": "a" * 32, "done": True, "errors": []}]
+        argvs.clear()
+        with patch("haos_manager.operations.os.geteuid", return_value=0):
+            restored = await self.ops.dispatch("backups.restore", {"slug": "prod-part", "confirm": True})
+        self.assertEqual(restored["status"], "restored")
+        self.assertEqual(argvs[1], ["/usr/bin/ha", "backups", "restore", "prod-part", "--no-progress", "--raw-json"])
+
+        # A synchronous CLI rejection queued nothing.
+        self.ops._cli_data = AsyncMock(side_effect=[dict(detail), Rejected("HA CLI rejected operation")])
+        with patch("haos_manager.operations.os.geteuid", return_value=0):
+            rejected = await self.ops.dispatch("backups.restore", {"slug": "prod-part", "confirm": True})
+        self.assertFalse(rejected["ok"], rejected)
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertIn("未提交任何任务", rejected["reason"])
 
     async def test_service_power_diagnostics_and_addon_contracts(self):
         self.assertTrue((await self.ops.dispatch("service.action", {
