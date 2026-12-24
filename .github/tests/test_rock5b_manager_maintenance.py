@@ -1,5 +1,6 @@
 """Maintenance capabilities added to the root manager (#15-#22): isolated fixtures only."""
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import stat
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -253,6 +255,62 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         url = {"url": "https://github.com/x/y.raucb", "sha256": "a" * 64, "version": "18.5.dev1", "confirm": True}
         self.assertFalse((await self.call("ota.url_install", **url))["ok"])
         self.assertTrue((await self.call("ota.url_install", skip_backup=True, **url))["ok"])
+
+    # ---- #25 URL OTA from a GitHub release link (redirect + fake-IP DNS) ----
+    async def test_url_ota_follows_validated_redirects_and_installs_in_production(self):
+        class Proc:
+            def __init__(self, report=b""):
+                self.returncode, self.pid = 0, 0
+                self.stdout = types.SimpleNamespace(read=AsyncMock(return_value=report))
+                self.wait = AsyncMock(return_value=0)
+
+        def spawn(hops, get_report=b"200"):
+            async def run(*argv, **kwargs):
+                self.spawns.append(list(argv))
+                if "--head" in argv:
+                    status, location = hops.pop(0)
+                    header = "HTTP/2 %d\r\n" % status + (("location: " + location + "\r\n") if location else "")
+                    return Proc(header.encode())
+                if argv[1] == "install":
+                    return Proc()
+                Path(argv[argv.index("--output") + 1]).write_bytes(b"bundle")
+                return Proc(get_report)
+            return run
+
+        async def url_ota(hops, report=b"200"):
+            with patch("haos_manager.operations.os.geteuid", return_value=0), \
+                 patch.object(Operations, "_resolve_public", AsyncMock()) as resolve, \
+                 patch("asyncio.create_subprocess_exec", side_effect=spawn(hops, report)):
+                result = await self.call("ota.url_install", url=self.start, sha256=self.sha,
+                                         version="18.5.dev20261225", confirm=True, skip_backup=True)
+            return result, resolve
+
+        self.spawns = []
+        self.production()
+        self.ops.state_dir.mkdir()
+        self.start = "https://github.com/o/r/releases/download/t/a.raucb"
+        self.sha = hashlib.sha256(b"bundle").hexdigest()
+        cdn = "https://release-assets.githubusercontent.com/asset?sig=1"
+        result, resolve = await url_ota([(302, cdn), (200, None)])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["status"], "installed_pending_reboot")
+        self.assertEqual([argv[0] for argv in self.spawns],
+                         ["/usr/bin/curl", "/usr/bin/curl", "/usr/bin/curl", "/usr/bin/rauc"])
+        self.assertEqual([argv[-1] for argv in self.spawns[:2]], [self.start, cdn])
+        get = self.spawns[2]
+        self.assertEqual(get[-1], cdn)
+        self.assertEqual(get[get.index("--max-redirs") + 1], "0")
+        self.assertIn("%{http_code}", get)
+        self.assertEqual([call.args[0] for call in resolve.await_args_list],
+                         ["github.com", "release-assets.githubusercontent.com"])
+        self.spawns = []
+        result, _ = await url_ota([(302, "https://10.0.0.1/a.raucb")])
+        self.assertFalse(result.get("ok"), result)
+        self.assertEqual([argv[0] for argv in self.spawns], ["/usr/bin/curl"])  # nothing downloaded
+        self.spawns = []
+        result, _ = await url_ota([(302, cdn), (200, None)], b"302")
+        self.assertEqual(result["status"], "unknown", result)  # target redirected again at download time
+        self.assertFalse(result.get("ok"), result)
 
     async def test_pre_backup_covers_ha_core_update_and_container_rebuild_in_fixture(self):
         result = await self.call("ha.action", target="core", action="update")

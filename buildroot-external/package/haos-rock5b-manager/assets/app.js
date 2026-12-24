@@ -1776,14 +1776,14 @@
       if (!/^https:\/\//i.test(url) || url.length > 2048) { urlOut.replaceChildren(note('仅接受 HTTPS 地址，最长 2048 字符。', 'danger')); return; }
       if (!/^[0-9a-f]{64}$/.test(sha256)) { urlOut.replaceChildren(note('SHA256 必须是 64 位十六进制摘要。', 'danger')); return; }
       if (!/^(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){1,3}(?:\.dev[0-9]{1,30})?$/.test(version)) { urlOut.replaceChildren(note('版本格式无效（例如 18.5.0.4 或 18.5.dev20261222）。', 'danger')); return; }
-      if (!await confirmAction('URL OTA 安装 · 高风险确认', '管理器将以 root 权限从该 HTTPS 地址下载 .raucb，拒绝私有/回环地址与重定向，校验 SHA256 后直接调用 RAUC 安装。该路径绕过标准 stable OTA 索引与 pending 记录；共享 boot/SPL 与数据不在 A/B 保护范围内，dev 包仅供测试。安装后不会自动重启，请自行确认 RAUC 状态与槽位。', { url, sha256, version })) return;
+      if (!await confirmAction('URL OTA 安装 · 高风险确认', '管理器将以 root 权限从该 HTTPS 地址下载 .raucb，拒绝私有/回环地址（重定向的每一跳同样校验），校验 SHA256 后直接调用 RAUC 安装。该路径绕过标准 stable OTA 索引与 pending 记录；共享 boot/SPL 与数据不在 A/B 保护范围内，dev 包仅供测试。安装后不会自动重启，请自行确认 RAUC 状态与槽位。', { url, sha256, version })) return;
       urlBusy = true; syncUrl();
       try { await runAt(urlOut, 'ota.url_install', { url, sha256, version, confirm: true }, 'URL OTA 安装'); }
       finally { urlBusy = false; syncUrl(); }
     }, 'danger-button');
     const syncUrl = () => { urlSubmit.disabled = urlBusy || !S.csrf || !S.authenticated; };
     urlForm.append(append(node('div', 'form-grid'), field('OTA 包 HTTPS 地址', urlInput, 'full'), field('SHA256', shaInput), field('目标版本（可含 dev 后缀）', verInput)), append(node('div', 'form-actions'), urlSubmit), urlOut);
-    urlPanel.append(node('h3', '', '指定地址 OTA（开发包 / 手动包）'), note('该入口仅用于你明确提供 URL 与 SHA256 的 .raucb；私有/回环地址、重定向、超限文件和摘要不符会被拒绝。安装不会自动重启。', 'warning'), urlForm);
+    urlPanel.append(node('h3', '', '指定地址 OTA（开发包 / 手动包）'), note('该入口仅用于你明确提供 URL 与 SHA256 的 .raucb；GitHub Release 下载链接会跳转到 CDN，每一跳都按同一规则校验；私有/回环地址、超限文件和摘要不符会被拒绝。安装不会自动重启。', 'warning'), urlForm);
     p.append(urlPanel); sync(); syncUrl(); return p;
   }
 

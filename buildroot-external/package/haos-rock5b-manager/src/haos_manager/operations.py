@@ -23,7 +23,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from .auth import atomic_json, password_record, private_json, verify_password
 from .cli import listener_config, restore_listener
@@ -85,6 +85,11 @@ class Operations:
     SERVICE_UNITS = {"docker", "ssh", "ntp"}
     URL_OTA_LIMIT = 2 * 1024 * 1024 * 1024
     URL_OTA_TIMEOUT = 240
+    URL_OTA_REDIRECTS = 5
+    URL_OTA_HEAD_LIMIT = 65536
+    # Transparent proxies on the LAN answer every public name with a fake address from the
+    # RFC 2544 benchmarking range; that address routes to the proxy, never to an internal host.
+    FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
     CORE_VERSION = r"[0-9]{4}\.(?:0|[1-9][0-9]?)\.(?:0|[1-9][0-9]{0,2})(?:b[0-9]{1,3})?"
     CORE_TARGET_VERSION = r"[0-9]{4}\.(?:0|[1-9][0-9]?)\.(?:0|[1-9][0-9]{0,2})"
     # Core pull + start window measured from the update request; Tasks allow 300s per operation.
@@ -896,8 +901,8 @@ finally:
             raise Rejected("OTA URL address is not public")
         return value, host, literal
 
-    @staticmethod
-    async def _resolve_public(host, literal):
+    @classmethod
+    async def _resolve_public(cls, host, literal):
         if literal is not None:
             return
         loop = asyncio.get_running_loop()
@@ -912,8 +917,61 @@ finally:
                 address = ipaddress.ip_address(str(info[4][0]).split("%")[0])
             except ValueError as exc:
                 raise Rejected("OTA URL resolved to invalid address") from exc
-            if not address.is_global:
+            if not address.is_global and address not in cls.FAKE_IP_NETWORK:
                 raise Rejected("OTA URL resolves to a non-public address")
+
+    @staticmethod
+    def _head_response(headers):
+        status, location = None, None
+        for line in headers.decode("iso-8859-1", "replace").splitlines():
+            if line[:5].upper() == "HTTP/":
+                parts = line.split()
+                status = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+            name, _, value = line.partition(":")
+            if name.strip().lower() == "location":
+                location = value.strip()
+        return status, location
+
+    async def _curl_head(self, url):
+        """Status and Location of one HTTPS hop; redirects are never followed here."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "/usr/bin/curl", "--silent", "--head", "--proto", "=https", "--tlsv1.2",
+                "--max-redirs", "0", "--connect-timeout", "15", "--max-time", "30", url,
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env={"PATH": "/usr/bin:/usr/sbin:/bin:/sbin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+                start_new_session=True)
+        except OSError as exc:
+            raise Rejected("OTA download client unavailable") from exc
+        try:
+            async with asyncio.timeout(45):
+                headers = await proc.stdout.read(self.URL_OTA_HEAD_LIMIT)
+                await proc.stdout.read()
+                code = await proc.wait()
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            await asyncio.shield(proc.wait())
+            raise
+        if code:
+            raise Rejected("OTA download target unreachable")
+        return self._head_response(headers)
+
+    async def _ota_final_url(self, url):
+        """Release asset links are 302 to a CDN; every hop is validated like the first URL."""
+        for _ in range(self.URL_OTA_REDIRECTS + 1):
+            status, location = await self._curl_head(url)
+            if status == 200:
+                return url
+            if status not in (301, 302, 303, 307, 308) or not location:
+                raise Rejected("OTA download target answered without a usable response")
+            url, host, literal = self._public_https_url(urljoin(url, location))
+            await self._resolve_public(host, literal)
+        raise Rejected("OTA download redirected too many times")
 
     @staticmethod
     def _file_sha256(path):
@@ -969,21 +1027,23 @@ finally:
                     "reason": "fixture only; shared boot/SPL and data are not covered by A/B rollback",
                     **self._backup_fields(backup)}
         await self._resolve_public(host, literal)
+        target = await self._ota_final_url(url)
         fd, temporary = tempfile.mkstemp(prefix=".ota-url-", dir=self.state_dir)
         os.close(fd)
         try:
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    "/usr/bin/curl", "--fail", "--silent", "--show-error", "--proto", "=https",
+                    "/usr/bin/curl", "--fail", "--silent", "--proto", "=https",
                     "--tlsv1.2", "--max-redirs", "0", "--connect-timeout", "15",
                     "--max-time", str(self.URL_OTA_TIMEOUT), "--max-filesize", str(self.URL_OTA_LIMIT),
-                    "--output", temporary, url,
-                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                    "--write-out", "%{http_code}", "--output", temporary, target,
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
                     env={"PATH": "/usr/bin:/usr/sbin:/bin:/sbin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
                     start_new_session=True)
                 try:
                     async with asyncio.timeout(self.URL_OTA_TIMEOUT + 10):
+                        report = await proc.stdout.read()
                         code = await proc.wait()
                 except BaseException:
                     if proc.returncode is None:
@@ -994,7 +1054,9 @@ finally:
                     await asyncio.shield(proc.wait())
                     raise
                 if code:
-                    raise Rejected("OTA download failed; redirects, TLS errors and HTTP failures are rejected")
+                    raise Rejected("OTA download failed; TLS errors and HTTP failures are rejected")
+                if report.strip() != b"200":
+                    raise Rejected("OTA download target redirected again; retry the install")
                 size = os.path.getsize(temporary)
                 if size <= 0 or size > self.URL_OTA_LIMIT:
                     raise Rejected("OTA download size outside limit")

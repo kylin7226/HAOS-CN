@@ -1408,6 +1408,65 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(denied.get("disabled"), denied)
         self.assertIsNone(Operations._public_https_url("https://github.com./x.raucb")[2])
 
+    async def test_url_ota_dns_fake_ip_answers_are_allowed_but_private_answers_are_not(self):
+        async def answers(*items):
+            with patch.object(asyncio.BaseEventLoop, "getaddrinfo", AsyncMock(
+                    side_effect=[[(None, None, None, "", (item, 443))] for item in items])):
+                for item in items:
+                    await Operations._resolve_public("github.com", None)
+        # LAN transparent proxies answer public names from the RFC 2544 benchmarking range.
+        await answers("198.18.0.26", "198.19.6.57", "140.82.121.4", "2606:50c0:8000::154")
+        for private in ("192.168.1.1", "10.0.0.1", "127.0.0.1", "169.254.169.254", "::1", "fe80::1", "fc00::1"):
+            with self.subTest(private=private), self.assertRaises(Rejected):
+                with patch.object(asyncio.BaseEventLoop, "getaddrinfo", AsyncMock(
+                        return_value=[(None, None, None, "", (private, 443))])):
+                    await Operations._resolve_public("github.com", None)
+        with self.assertRaises(Rejected):  # a literal fake-IP URL is still not a public address
+            Operations._public_https_url("https://198.18.0.26/a.raucb")
+        # A public answer next to a private one is still a private answer.
+        with self.assertRaises(Rejected):
+            with patch.object(asyncio.BaseEventLoop, "getaddrinfo", AsyncMock(return_value=[
+                    (None, None, None, "", ("140.82.121.4", 443)), (None, None, None, "", ("10.0.0.1", 443))])):
+                await Operations._resolve_public("github.com", None)
+
+    async def test_url_ota_redirect_hops_are_validated_like_the_first_url(self):
+        self.assertEqual(Operations._head_response(
+            b"HTTP/2 302 \r\ncontent-type: text/html\r\nlocation: https://release-assets.githubusercontent.com/a?sig=1\r\n"),
+            (302, "https://release-assets.githubusercontent.com/a?sig=1"))
+        self.assertEqual(Operations._head_response(
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n"), (200, None))
+        self.assertEqual(Operations._head_response(b"garbage"), (None, None))
+        start = "https://github.com/o/r/releases/download/t/a.raucb"
+        cdn = "https://release-assets.githubusercontent.com/asset?sig=1"
+        hops = AsyncMock(side_effect=[(302, cdn), (200, None)])
+        with patch.object(Operations, "_resolve_public", AsyncMock()) as resolve, \
+             patch.object(Operations, "_curl_head", hops):
+            self.assertEqual(await self.ops._ota_final_url(start), cdn)
+        self.assertEqual([call.args[0] for call in hops.await_args_list], [start, cdn])
+        resolve.assert_awaited_once()
+        self.assertEqual(resolve.await_args.args[0], "release-assets.githubusercontent.com")
+        # Relative locations resolve against the current hop.
+        with patch.object(Operations, "_resolve_public", AsyncMock()), \
+             patch.object(Operations, "_curl_head", AsyncMock(side_effect=[(302, "/cdn/a.raucb"), (200, None)])):
+            self.assertEqual(await self.ops._ota_final_url("https://github.com/o/r/releases/download/t/a.raucb"),
+                             "https://github.com/cdn/a.raucb")
+        for location in ("http://192.168.1.1/a.raucb", "https://10.0.0.1/a.raucb", "https://[::1]/a.raucb",
+                         "https://user:pw@github.com/a.raucb", "https://service.local/a.raucb", "https://github.com:444/a.raucb"):
+            with self.subTest(location=location), self.assertRaises(Rejected):
+                with patch.object(Operations, "_curl_head", AsyncMock(return_value=(302, location))):
+                    await self.ops._ota_final_url(start)
+        with self.assertRaises(Rejected):  # redirect loop / too many hops
+            with patch.object(Operations, "_resolve_public", AsyncMock()), \
+                 patch.object(Operations, "_curl_head", AsyncMock(return_value=(302, cdn))):
+                await self.ops._ota_final_url(start)
+        for answer in ((404, None), (None, "https://x.invalid/"), (500, None), (302, None)):
+            with self.subTest(answer=answer), self.assertRaises(Rejected):
+                with patch.object(Operations, "_curl_head", AsyncMock(return_value=answer)):
+                    await self.ops._ota_final_url(start)
+        with self.assertRaises(Rejected):  # curl itself failed
+            with patch.object(Operations, "_curl_head", AsyncMock(side_effect=Rejected("unreachable"))):
+                await self.ops._ota_final_url(start)
+
     async def test_backups_fixture_and_production_unknown_contract(self):
         listed = await self.ops.dispatch("backups.list", {})
         self.assertTrue(listed["ok"], listed)
