@@ -3310,7 +3310,7 @@
     const nameInput = input('text', '', 64); nameInput.placeholder = '备份名称（字母/数字/空格/._-）'; nameInput.autocomplete = 'off';
     const typeSelect = select([['full', '完整备份'], ['partial', '部分备份（加载项 / 目录）']]);
     const addonsInput = input('text', '', 512); addonsInput.placeholder = '部分备份：加载项 slug，逗号分隔（可留空）'; addonsInput.autocomplete = 'off';
-    const foldersInput = input('text', '', 256); foldersInput.placeholder = '部分备份：目录 config,ssl,addons,media,share（逗号分隔）'; foldersInput.autocomplete = 'off';
+    const foldersInput = input('text', '', 256); foldersInput.placeholder = '部分备份：目录 homeassistant,share,media,ssl,addons/local（逗号分隔）'; foldersInput.autocomplete = 'off';
     const createSubmit = button('创建备份', async () => {
       if (busy || !can()) return;
       const name = nameInput.value.trim();
@@ -3321,7 +3321,7 @@
         const folders = foldersInput.value.split(',').map((v) => v.trim()).filter(Boolean);
         if (!addons.length && !folders.length) { out.replaceChildren(note('部分备份至少填写一个加载项 slug 或目录。', 'danger')); return; }
         if (addons.some((v) => !/^[a-z0-9][a-z0-9_-]{0,79}$/.test(v))) { out.replaceChildren(note('加载项 slug 格式无效。', 'danger')); return; }
-        if (folders.some((v) => !['config', 'ssl', 'addons', 'media', 'share'].includes(v))) { out.replaceChildren(note('目录只能是 config/ssl/addons/media/share。', 'danger')); return; }
+        if (folders.some((v) => !['homeassistant', 'share', 'media', 'ssl', 'addons/local'].includes(v))) { out.replaceChildren(note('目录只能是 homeassistant/share/media/ssl/addons/local。', 'danger')); return; }
         if (addons.length) params.addons = addons;
         if (folders.length) params.folders = folders;
       }

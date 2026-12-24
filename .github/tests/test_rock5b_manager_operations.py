@@ -1472,7 +1472,7 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(listed["ok"], listed)
         self.assertEqual(len(listed["backups"]), 2)
         created = await self.ops.dispatch("backups.create", {
-            "name": "test backup", "confirm": True, "addons": ["core_ssh"], "folders": ["config"]})
+            "name": "test backup", "confirm": True, "addons": ["core_ssh"], "folders": ["homeassistant"]})
         self.assertTrue(created["ok"], created)
         self.assertEqual(created["type"], "partial")
         for operation in ("backups.restore", "backups.remove"):
@@ -1483,16 +1483,27 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
         denied = await self.ops.dispatch("backups.create", {
             "name": "bad", "confirm": True, "folders": ["etc"]})
         self.assertFalse(denied.get("ok"), denied)
+        # Supervisor 不接受 "config"；它报告的目录名是 homeassistant/share/media/ssl/addons/local。
+        denied = await self.ops.dispatch("backups.create", {
+            "name": "bad", "confirm": True, "folders": ["config"]})
+        self.assertFalse(denied.get("ok"), denied)
         denied = await self.ops.dispatch("backups.restore", {"slug": "../bad", "confirm": True})
         self.assertFalse(denied.get("ok"), denied)
 
         self.production()
         self.ops._supports = AsyncMock(return_value=True)
+        # 已安装 CLI 同步等待任务后同时返回 job_id 与 slug；只有备份列表里出现该 slug 才算创建完成。
         self.ops._cli_data = AsyncMock(side_effect=[
-            {"slug": "prod-full"}, {"request_queued": True}, {"request_queued": True}])
+            {"slug": "prod-full", "job_id": "job-1"}, {"backups": [{"slug": "prod-full"}]},
+            {"slug": "prod-lost", "job_id": "job-2"}, {"backups": [{"slug": "prod-full"}]},
+            {"request_queued": True}, {"request_queued": True}])
         created = await self.ops.dispatch("backups.create", {"name": "prod", "confirm": True})
         self.assertTrue(created["ok"], created)
         self.assertEqual(created["slug"], "prod-full")
+        self.assertEqual(created["data"]["job_id"], "job-1")
+        listed_missing = await self.ops.dispatch("backups.create", {"name": "prod-lost", "confirm": True})
+        self.assertEqual(listed_missing["status"], "unknown")
+        self.assertEqual(listed_missing["slug"], "prod-lost")
         queued = await self.ops.dispatch("backups.create", {"name": "prod2", "confirm": True})
         self.assertEqual(queued["status"], "unknown")
         restored = await self.ops.dispatch("backups.restore", {"slug": "prod-full", "confirm": True})

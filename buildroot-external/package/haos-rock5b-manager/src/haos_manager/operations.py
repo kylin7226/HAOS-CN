@@ -109,6 +109,8 @@ class Operations:
     RECORDER_DB = "/mnt/data/supervisor/homeassistant/home-assistant_v2.db"
     MIRROR_LIMIT = 8
     PREVIEW_TTL = 300
+    # Supervisor folder identifiers as reported by `ha backups new --folders`; "config" is not one of them.
+    BACKUP_FOLDERS = frozenset({"homeassistant", "share", "media", "ssl", "addons/local"})
     PRE_BACKUP_FOLDERS = "homeassistant"
     PRE_BACKUP_WAIT = 120
     HEALTH_HISTORY = "health-history.json"
@@ -643,7 +645,7 @@ finally:
             for slug in addons:
                 text(slug, r"[a-z0-9][a-z0-9_-]{0,79}", 80)
             for folder in folders:
-                if folder not in {"config", "ssl", "addons", "media", "share"}:
+                if folder not in self.BACKUP_FOLDERS:
                     raise Rejected("unsupported backup folder")
             if self.fixture:
                 return {"ok": True, "fixture": True, "status": "created", "slug": "fixture-new",
@@ -665,13 +667,22 @@ finally:
                 data = await self._cli_data(argv, timeout=60)
             except (Rejected, TimeoutError, OSError):
                 return self._unknown("backup creation outcome unknown; inspect backup list before retrying")
+            slug = data.get("slug")
+            if isinstance(slug, str) and re.fullmatch(self.BACKUP_SLUG, slug):
+                # The installed CLI waits for the Supervisor job and then reports job_id and slug;
+                # only a matching entry in the backup list proves the archive is complete.
+                try:
+                    listing = await self._cli_data(self._ha_argv("backups"), timeout=15)
+                except (Rejected, TimeoutError, OSError, ValueError, KeyError, TypeError):
+                    return self._unknown("backup reported created but the backup list is unreadable; inspect backups before retrying", slug=slug)
+                items = listing.get("backups", []) if isinstance(listing, dict) else []
+                if isinstance(items, list) and any(isinstance(item, dict) and item.get("slug") == slug for item in items):
+                    return {"ok": True, "status": "created", "slug": slug, "data": self._safe_ha(data),
+                            "type": "partial" if addons or folders else "full"}
+                return self._unknown("backup slug is missing from the backup list; inspect backups before retrying", slug=slug)
             if data.get("request_queued") is True or data.get("job_id") is not None:
                 return self._unknown("backup creation queued asynchronously; completion is not success")
-            slug = data.get("slug")
-            if not isinstance(slug, str) or not re.fullmatch(self.BACKUP_SLUG, slug):
-                return self._unknown("backup creation returned without a verifiable backup slug")
-            return {"ok": True, "status": "created", "slug": slug, "data": self._safe_ha(data),
-                    "type": "partial" if addons or folders else "full"}
+            return self._unknown("backup creation returned without a verifiable backup slug")
         fields(params, {"slug", "confirm"}, {"slug", "confirm"})
         slug = text(params["slug"], self.BACKUP_SLUG, 80)
         if params["confirm"] is not True:
