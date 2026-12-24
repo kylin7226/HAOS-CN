@@ -1129,7 +1129,31 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError(argv)
         self.ops.runner.run = AsyncMock(side_effect=active_run)
         services = {item["id"]: item for item in await self.ops._services()}
-        self.assertEqual(services["supervisor"]["actions"], ["info", "restart", "update"])
+        self.assertEqual(services["supervisor"]["actions"], ["info", "restart", "update", "repair"])
+
+    async def test_supervisor_repair_declared_only_when_active_and_proven_by_followup_health(self):
+        self.production()
+        info = {"version": "2026.12.4", "version_latest": "2026.12.4", "channel": "stable", "healthy": True}
+        self.ops._managed_state = AsyncMock(return_value={"Running": True, "StartedAt": "same", "Health": {"Status": "healthy"}})
+        self.ops.runner.run = AsyncMock(side_effect=[json.dumps({"result": "ok", "data": info}),
+                                                     '{"result":"ok","data":{}}',
+                                                     json.dumps({"result": "ok", "data": info})])
+        result = await self.ops.dispatch("ha.action", {"target": "supervisor", "action": "repair"})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.ops.runner.run.await_args_list[1].args[0], Operations.HA_ACTIONS[("supervisor", "repair")])
+        self.assertEqual(result["reason"], "public CLI and actual Engine followup verified")
+        for fault in ("unhealthy", "queued", "cli-rejected"):
+            with self.subTest(fault=fault):
+                self.ops._managed_state = AsyncMock(return_value={"Running": True, "StartedAt": "same"})
+                cli_reply = {"unhealthy": '{"result":"ok","data":{}}',
+                             "queued": json.dumps({"result": "ok", "data": {"request_queued": True}}),
+                             "cli-rejected": json.dumps({"result": "error", "message": "cli secret detail"})}[fault]
+                self.ops.runner.run = AsyncMock(side_effect=[json.dumps({"result": "ok", "data": info}), cli_reply,
+                                                             json.dumps({"result": "ok", "data": {**info, "healthy": False}})])
+                result = await self.ops.dispatch("ha.action", {"target": "supervisor", "action": "repair"})
+                self.assertNotEqual(result.get("ok"), True, result)
+                self.assertNotIn("cli secret detail", json.dumps(result))
+                self.assertNotEqual(result.get("status"), "running")
 
     async def test_supervisor_restart_waits_for_readiness_after_reset_failed(self):
         self.production()

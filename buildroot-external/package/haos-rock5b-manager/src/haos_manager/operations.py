@@ -325,7 +325,7 @@ finally:
                      "capabilities": [] if core_unavailable else ["version"]},
                     *[{"id": key, "status": "unavailable" if (key == "docker" and self._scenario == "docker-offline") or (key == "supervisor" and self._scenario == "supervisor-offline") else "running" if key != "ssh" else self.ssh.snapshot()["status"],
                        "reason": "fixture only",
-                       "actions": ((["restart"] if self._scenario in {"cli-offline", "supervisor-offline"} else ["info", "restart", "update"]) if key == "supervisor"
+                       "actions": ((["restart"] if self._scenario in {"cli-offline", "supervisor-offline"} else ["info", "restart", "update", "repair"]) if key == "supervisor"
                                    else ([] if (key == "docker" and self._scenario == "docker-offline") else ["start", "stop", "restart"]))}
                       for key in self.UNITS]]
         async def core_service():
@@ -349,7 +349,7 @@ finally:
                 if status not in {"active", "inactive", "activating", "deactivating", "failed", "reloading"}:
                     status = "unknown"
                 if name == "supervisor":
-                    actions = ["info", "restart", "update"] if status == "active" else ["restart"]
+                    actions = ["info", "restart", "update", "repair"] if status == "active" else ["restart"]
                 elif status in {"unavailable", "unknown"}:
                     actions = []
                 else:
@@ -602,6 +602,8 @@ finally:
                               and state["StartedAt"] != old_state["StartedAt"])
                 elif action == "start":
                     proven = running and healthy
+                elif action == "repair":
+                    proven = running and healthy and actual.get("healthy") is True
                 elif action == "stop":
                     proven = state.get("Running") is False and not state.get("Restarting")
                 elif action == "install":

@@ -1059,7 +1059,7 @@
       }, 'primary', !canSupervisorRestart),
       button('修复 Supervisor 仓库 / 容器', async () => {
         await runAt(output, 'ha.action', { target: 'supervisor', action: 'repair' }, '修复 Supervisor 仓库 / 容器',
-          '调用官方 ha supervisor repair；可能重建 Supervisor 容器或修复本地仓库。不会绕过 Supervisor token，结果未知时先核对日志。');
+          '调用官方 ha supervisor repair：清理未被使用的容器、镜像、构建缓存与卷，并修复插件、应用、Core 与 Supervisor 的本地镜像。不会绕过 Supervisor token；完成后回读 Supervisor 的运行与健康状态，结果未知时先核对日志。');
       }, '', !canSupervisorRepair),
       button('检查 Core 配置', async () => {
         await runAt(output, 'ha.action', { target: 'core', action: 'check' }, '检查 Core 配置');
