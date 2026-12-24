@@ -182,12 +182,16 @@ class SSHTransactionTests(unittest.TestCase):
     def test_old_session_wrong_boot_generation_port_or_auth_cannot_confirm(self):
         result = self.begin(port=22223)
         started = self.ssh._transaction()["phase_started"]
-        for overrides in ({"started_mono": started}, {"started_mono": float("nan")},
+        for overrides in ({"started_mono": started - 2}, {"started_mono": float("nan")},
                           {"started_mono": float("inf")}, {"boot_id": "other-boot"},
                           {"generation": "other-generation"}, {"authenticated": False},
                           {"port": 22222}, {"fingerprint": "unrecognized"}, {"transport": "tcp"}):
             with self.subTest(overrides=overrides), self.assertRaises(Rejected):
                 self.confirm(result, **overrides)
+        # journal 整秒截断：认证落在挑战同一秒内（mono 略早于 phase_started）必须可确认。
+        same_second = self.ssh.confirm(result["transaction"]["id"], result["confirmation_code"],
+                                      self.proof(started_mono=started - 0.5))
+        self.assertTrue(same_second["ok"], same_second)
         with self.assertRaises(Rejected):
             self.ssh.confirm(result["transaction"]["id"], "f" * 32, self.proof())
 

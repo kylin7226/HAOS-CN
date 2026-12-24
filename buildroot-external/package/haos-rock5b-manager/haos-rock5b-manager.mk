@@ -25,6 +25,8 @@ define HAOS_ROCK5B_MANAGER_INSTALL_TARGET_CMDS
 	mkdir -p $(TARGET_DIR)/usr/lib/systemd/system/multi-user.target.wants \
 		$(TARGET_DIR)/usr/lib/systemd/system/sockets.target.wants \
 		$(TARGET_DIR)/usr/lib/systemd/system/haos-bind.target.wants
+	$(INSTALL) -D -m 0644 $(@D)/systemd/dropbear.service.d/10-haos-manager.conf \
+		$(TARGET_DIR)/usr/lib/systemd/system/dropbear.service.d/10-haos-manager.conf
 	for unit in $(@D)/systemd/*; do \
 		$(INSTALL) -D -m 0644 $$unit $(TARGET_DIR)/usr/lib/systemd/system/; \
 	done

@@ -180,6 +180,33 @@ class Engine:
         # force=false: Docker itself refuses images referenced by any container.
         return await self._request("DELETE", f"/images/{identity}?force=false")
 
+    async def build_prune(self):
+        # Build cache only; BuildKit never prunes records that an active build uses.
+        return await self._request("POST", "/build/prune?all=true")
+
+
+def _bytes(value, default=0):
+    if value is None:
+        return default
+    if type(value) is not int or value < 0 or value > 2**62:
+        raise Rejected("engine byte accounting malformed")
+    return value
+
+
+def _usage(usage) -> dict:
+    """`docker system df` readback; only build-cache records not in active use count."""
+    if type(usage) is not dict:
+        raise Rejected("engine usage readback malformed")
+    cache = usage.get("BuildCache")
+    if cache is None:
+        cache = []
+    if type(cache) is not list or len(cache) > 512:
+        raise Rejected("engine build cache inventory malformed")
+    idle = [entry for entry in cache if isinstance(entry, dict) and entry.get("InUse") is not True]
+    build = sum(_bytes(entry.get("Size")) for entry in idle)
+    return {"layers_bytes": _bytes(usage.get("LayersSize")), "build_cache_bytes": build,
+            "build_cache_entries": len(idle)}
+
 
 class FixtureEngine:
     """Deterministic isolated engine; faults/hooks are exclusively test controls."""
@@ -196,6 +223,10 @@ class FixtureEngine:
         self.mirrors = ["https://mirror.example.invalid/"]
         self.removed_images = set()
         self.dangling_image = "sha256:" + "3" * 64
+        self.build_cache = [{"ID": "fixture-cache-1", "Type": "regular", "Description": "fixture layer",
+                             "InUse": False, "Shared": False, "Size": 4096},
+                            {"ID": "fixture-cache-2", "Type": "regular", "Description": "fixture layer",
+                             "InUse": True, "Shared": False, "Size": 2048}]
 
     @staticmethod
     def _container(identity, name, image):
@@ -242,7 +273,15 @@ class FixtureEngine:
         used = [item["Image"] for item in self.containers.values()]
         return {"LayersSize": sum(row["Size"] for row in rows),
                 "Images": [{"Id": row["Id"], "Size": row["Size"], "SharedSize": row["SharedSize"],
-                            "Containers": used.count(row["Id"])} for row in rows]}
+                            "Containers": used.count(row["Id"])} for row in rows],
+                "BuildCache": copy.deepcopy(self.build_cache)}
+
+    async def build_prune(self):
+        self._call("build_prune")
+        idle = [entry for entry in self.build_cache if not entry["InUse"]]
+        self.build_cache = [entry for entry in self.build_cache if entry["InUse"]]
+        return {"CachesDeleted": [entry["ID"] for entry in idle],
+                "SpaceReclaimed": sum(entry["Size"] for entry in idle)}
 
     async def info(self):
         self._call("info")
@@ -916,17 +955,24 @@ class Containers:
                 if any(identity in {t["old_id"], t.get("new_id")} and t["status"] != "restored"
                        for t in self._transactions().values()):
                     raise Rejected("container protected by rollback transaction")
-                items.append({"id": identity, "fingerprint": self.fingerprint(item)})
-                total += max(0, int(item.get("SizeRw", 0)))
+                size = max(0, int(item.get("SizeRw", 0)))
+                items.append({"id": identity, "fingerprint": self.fingerprint(item), "bytes": size})
+                total += size
             token = self._token("cleanup")
             self.plans[token] = {"kind": "cleanup", "items": items, "expires": self.clock() + self.TTL}
             return {"ok": True, "token": token, "ttl": self.TTL, "ids": identities,
+                    "items": [{"type": "stopped_container", "id": entry["id"], "reclaimable_bytes": entry["bytes"]}
+                              for entry in items],
                     "estimated_bytes": total, "scope": "stopped adopted containers only; no volumes/images/prune/log deletion"}
 
     async def disk_clean(self, token: str):
         async with self.lock:
             plan = self._consume(token, "cleanup")
             removed = []
+            try:
+                before = self._data_free()
+            except OSError:
+                before = None
             try:
                 for entry in plan["items"]:
                     if self.clock() >= plan["expires"]:
@@ -947,7 +993,111 @@ class Containers:
                     self.store.write("adoptions.json", records)
             except (Rejected, OSError):
                 return {"ok": False, "removed": removed, "reason": "cleanup stopped: target changed, expired or engine refused deletion"}
-            return {"ok": True, "removed": removed}
+            result = {"ok": True, "removed": removed}
+            # Container writable layers are outside image accounting (`docker system df`
+            # only sums image layers and build cache), so read the data mount back.
+            if before is not None:
+                try:
+                    after = self._data_free()
+                except OSError:
+                    after = None
+                result["free_bytes"] = after
+                if after is not None:
+                    result["freed_bytes"] = max(0, after - before)
+            return result
+
+    def _data_free(self):
+        for row in self.disks():
+            if row.get("id") == "data" and type(row.get("free_bytes")) is int:
+                return row["free_bytes"]
+        raise OSError("data mount usage unavailable")
+
+    async def disk_scan(self):
+        """Discovery preview: build cache, dangling images and images no container references.
+
+        Protection rules are the ones of the image inventory (container in use, HA
+        system image, locally approved digest, rollback transaction). Nothing is deleted.
+        """
+        async with self.lock:
+            usage = _usage(await self.engine.df())
+            rows = await self._image_rows()
+            items, total, protected = [], 0, []
+            if usage["build_cache_entries"]:
+                items.append({"type": "build_cache", "id": "buildkit", "count": usage["build_cache_entries"],
+                              "reclaimable_bytes": usage["build_cache_bytes"]})
+                total += usage["build_cache_bytes"]
+            for row in rows:
+                if row["protected"]:
+                    if len(protected) < 64:
+                        protected.append({"id": row["id"], "tags": row["tags"][:4],
+                                          "size_bytes": row["size_bytes"], "reason": row["reason"]})
+                    continue
+                item = {"type": "dangling_image" if not row["tags"] else "unused_image", "id": row["id"],
+                        "tags": row["tags"][:4], "size_bytes": row["size_bytes"], "shared_bytes": row["shared_bytes"],
+                        "reclaimable_bytes": max(0, row["size_bytes"] - row["shared_bytes"])}
+                items.append(item)
+                total += item["reclaimable_bytes"]
+            token = self._token("disk_scan")
+            self.plans[token] = {"kind": "disk_scan", "expires": self.clock() + self.TTL,
+                                 "cache": any(item["type"] == "build_cache" for item in items),
+                                 "items": [self._scan_fingerprint(item) for item in items]}
+            return {"ok": True, "token": token, "ttl": self.TTL, "items": items, "estimated_bytes": total,
+                    "usage": {"layers_bytes": usage["layers_bytes"],
+                              "build_cache_bytes": usage["build_cache_bytes"]},
+                    "protected": protected,
+                    "scope": "构建缓存、悬空镜像、未被任何容器引用且未受保护的镜像；不含容器、卷与日志；删除不可回滚"}
+
+    @staticmethod
+    def _scan_fingerprint(item):
+        return {"type": item["type"], "id": item["id"],
+                "fingerprint": hashlib.sha256(json.dumps(
+                    [item["type"], item.get("tags"), item["reclaimable_bytes"]],
+                    sort_keys=True).encode()).hexdigest()}
+
+    async def disk_prune(self, token: str):
+        """Run the previewed cleanup and read actual usage back with `docker system df`."""
+        async with self.lock:
+            plan = self._consume(token, "disk_scan")
+            before = _usage(await self.engine.df())
+            removed, reclaimed, failure = [], 0, None
+            try:
+                rows = {row["id"]: row for row in await self._image_rows()}
+                for entry in plan["items"]:
+                    if entry["type"] == "build_cache":
+                        continue
+                    if self.clock() >= plan["expires"]:
+                        raise Rejected("cleanup preview expired")
+                    row = rows.get(entry["id"])
+                    if row is None:
+                        continue  # Disappeared since preview; nothing to delete.
+                    item = {"type": entry["type"], "id": row["id"], "tags": row["tags"][:4],
+                            "reclaimable_bytes": max(0, row["size_bytes"] - row["shared_bytes"])}
+                    if row["protected"] or self._scan_fingerprint(item)["fingerprint"] != entry["fingerprint"]:
+                        raise Rejected("cleanup target changed or acquired protection")
+                    await self.engine.image_remove(entry["id"])  # force=false: engine refuses images in use.
+                    removed.append({"type": entry["type"], "id": entry["id"]})
+                if plan["cache"] and self.clock() < plan["expires"]:
+                    result = await self.engine.build_prune()
+                    if type(result) is not dict:
+                        raise Rejected("build cache prune response malformed")
+                    reclaimed = _bytes(result.get("SpaceReclaimed"))
+                    removed.append({"type": "build_cache", "id": "buildkit", "reclaimable_bytes": reclaimed})
+            except (Rejected, OSError) as exc:
+                failure = str(exc) if isinstance(exc, Rejected) else "engine unavailable during cleanup"
+            try:
+                after = _usage(await self.engine.df())
+            except (Rejected, OSError) as exc:
+                return {"ok": False, "status": "unknown", "removed": removed,
+                        "reason": "清理已执行 %d 项，但 docker system df 回读失败，实际释放量未知" % len(removed)}
+            self.sample_cache = None
+            result = {"ok": not failure, "removed": removed, "freed_bytes": max(0, before["layers_bytes"] + before["build_cache_bytes"]
+                                                                               - after["layers_bytes"] - after["build_cache_bytes"]),
+                      "usage_before": {"layers_bytes": before["layers_bytes"], "build_cache_bytes": before["build_cache_bytes"]},
+                      "usage_after": {"layers_bytes": after["layers_bytes"], "build_cache_bytes": after["build_cache_bytes"]},
+                      "cache_reclaimed_bytes": reclaimed}
+            if failure:
+                result["reason"] = "cleanup stopped: " + failure
+            return result
 
     IMAGE_ID = r"sha256:[a-f0-9]{64}"
 
@@ -1030,7 +1180,12 @@ class Containers:
                 total += max(0, row["size_bytes"] - row["shared_bytes"])
             token = self._token("image_cleanup")
             self.plans[token] = {"kind": "image_cleanup", "items": items, "expires": self.clock() + self.TTL}
-            return {"ok": True, "token": token, "ttl": self.TTL, "ids": identities, "estimated_bytes": total,
+            return {"ok": True, "token": token, "ttl": self.TTL, "ids": identities,
+                    "items": [{"type": "dangling_image" if not rows[entry["id"]]["tags"] else "unused_image",
+                               "id": entry["id"],
+                               "reclaimable_bytes": max(0, rows[entry["id"]]["size_bytes"] - rows[entry["id"]]["shared_bytes"])}
+                              for entry in items],
+                    "estimated_bytes": total,
                     "scope": "仅未使用且未受保护的镜像；共享层按保守口径估算；删除不可回滚，可重新拉取"}
 
     async def images_clean(self, token: str):

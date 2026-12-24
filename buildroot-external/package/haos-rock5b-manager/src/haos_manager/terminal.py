@@ -14,11 +14,13 @@ from .protocol import read_message, send_message
 
 class Terminal:
     active = 0
+    REAP_SECONDS = 5
 
     def __init__(self, argv):
         self.argv = argv
         self.pid = None
         self.fd = None
+        self.flowing = asyncio.Event()
 
     async def run(self, reader, writer):
         if Terminal.active >= 2:
@@ -32,9 +34,10 @@ class Terminal:
                 except OSError:
                     os._exit(127)
             os.set_blocking(self.fd, False)
+            self.flowing.set()
             await send_message(writer, {"type": "ready"})
             output = asyncio.create_task(self.output(writer))
-            inputs = asyncio.create_task(self.inputs(reader))
+            inputs = asyncio.create_task(self.inputs(reader, writer))
             try:
                 done, pending = await asyncio.wait((output, inputs), return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
@@ -51,6 +54,8 @@ class Terminal:
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         loop = asyncio.get_running_loop()
         while True:
+            # 暂停期间不读 PTY，让输出停留在内核缓冲；浏览器恢复后从暂停处继续。
+            await self.flowing.wait()
             ready = loop.create_future()
             loop.add_reader(self.fd, lambda: None if ready.done() else ready.set_result(None))
             try:
@@ -71,7 +76,7 @@ class Terminal:
             await send_message(writer, {"type": "output", "data": tail})
         await send_message(writer, {"type": "closed", "reason": "进程已退出；脱离会话的作业不保证终止"})
 
-    async def inputs(self, reader):
+    async def inputs(self, reader, writer):
         window, amount = time.monotonic(), 0
         while True:
             message = await read_message(reader, timeout=900)
@@ -110,6 +115,14 @@ class Terminal:
                     raise ValueError("终端信号不受支持")
                 group = os.tcgetpgrp(self.fd)
                 os.killpg(group, number)
+            elif kind == "ping":
+                await send_message(writer, {"type": "pong"})
+            elif kind in ("pause", "resume"):
+                # 浏览器接收缓慢时由网页服务暂停/恢复读取，避免慢客户端触发断开。
+                if kind == "pause":
+                    self.flowing.clear()
+                else:
+                    self.flowing.set()
             else:
                 raise ValueError("终端协议无效")
 
@@ -131,5 +144,10 @@ class Terminal:
                 os.killpg(self.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            await asyncio.to_thread(os.waitpid, self.pid, 0)
+            # SIGKILL 后仍不可中断的进程不再阻塞会话计数；僵尸由 broker 退出时回收。
+            deadline = time.monotonic() + self.REAP_SECONDS
+            while time.monotonic() < deadline:
+                if os.waitpid(self.pid, os.WNOHANG)[0]:
+                    break
+                await asyncio.sleep(0.1)
             self.pid = None

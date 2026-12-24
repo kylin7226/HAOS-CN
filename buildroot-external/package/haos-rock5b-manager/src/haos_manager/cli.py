@@ -165,7 +165,18 @@ def ssh_confirm(transaction_id, code):
     result = live.confirm_from_ssh(transaction_id, code, connection)
     print(json.dumps(result, ensure_ascii=False))
     if result.get("ok") is not True:
-        raise ValueError(result.get("reason", "SSH 确认未成功"))
+        sys.exit(1)
+
+
+def reconcile_ssh():
+    from .host import Rejected, Store
+    from .ssh_live import LiveSSH
+    try:
+        result = LiveSSH(Store(ROOT / "private")).reconcile_boot()
+    except (Rejected, OSError, ValueError) as exc:
+        print(f"SSH开机对账未执行：{exc}", file=sys.stderr)
+        return
+    print(f"SSH开机对账：{result.get('status')}；{result.get('reason', '')}")
 
 
 def main():
@@ -197,9 +208,17 @@ def main():
     elif args.command == "passwd":
         change_password()
     elif args.command == "ssh-confirm":
-        ssh_confirm(args.transaction, args.code)
+        from .host import Rejected
+        try:
+            ssh_confirm(args.transaction, args.code)
+        except (ValueError, Rejected, OSError) as exc:
+            print(json.dumps({"ok": False, "status": "rejected", "reason": str(exc),
+                              "hint": "确认失败常见原因：使用了旧连接（请重新建立 SSH 连接）、确认码已轮换、事务已超时回滚。"},
+                             ensure_ascii=False))
+            sys.exit(1)
     elif args.command == "restore":
         ensure_initialized()
+        reconcile_ssh()
     elif args.command == "broker":
         from .broker import Broker
         from .operations import Operations

@@ -179,6 +179,22 @@ class Store:
             if os.path.exists(temporary):
                 os.unlink(temporary)
 
+    def remove(self, name: str):
+        text(name, r"[a-z][a-z0-9_-]*\.json", 80)
+        if self.fixture:
+            self.memory.pop(name, None)
+            return
+        self._check()
+        try:
+            os.unlink(self.directory / name)
+        except FileNotFoundError:
+            pass
+        directory_fd = os.open(self.directory, os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+
 
 class Host:
     FIELDS = {

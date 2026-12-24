@@ -25,6 +25,7 @@ from .ssh_keys import parse_public_key
 
 DEFAULT_PORT = 22222
 AUTHORIZED_KEYS = Path("/root/.ssh/authorized_keys")
+DISABLED_MARKER = Path("/etc/haos-manager/ssh-disabled")
 BOOT_CONFIG = Path("/mnt/boot/CONFIG")
 USB_LINK = Path("/dev/disk/by-label/CONFIG")
 USB_MOUNT = Path("/mnt/config")
@@ -78,12 +79,14 @@ class LiveSSH:
     def __init__(self, store: Store, clock=time.monotonic,
                  authorized_keys: Path = AUTHORIZED_KEYS, boot_config: Path = BOOT_CONFIG,
                  usb_link: Path = USB_LINK, usb_mount: Path = USB_MOUNT,
-                 boot_id_path: Path = Path("/proc/sys/kernel/random/boot_id")):
+                 boot_id_path: Path = Path("/proc/sys/kernel/random/boot_id"),
+                 disabled_marker: Path = DISABLED_MARKER):
         if store.fixture:
             raise Rejected("LiveSSH requires a private production store")
         self.store = store
         self.clock = clock
         self.authorized_keys = Path(authorized_keys)
+        self.disabled_marker = Path(disabled_marker)
         self.boot_config = Path(boot_config)
         self.usb_link = Path(usb_link)
         self.usb_mount = Path(usb_mount)
@@ -166,6 +169,42 @@ class LiveSSH:
             return _run([SYSTEMCTL, "is-active", DROPBEAR_UNIT]).strip() == "active"
         except Rejected:
             return False
+
+    def _marker_present(self):
+        try:
+            info = self.disabled_marker.stat()
+            return stat.S_ISREG(info.st_mode) and info.st_size > 0
+        except OSError:
+            return False
+
+    def _sync_marker(self, enabled):
+        # 官方 dropbear.service 以 authorized_keys 非空为开机条件；停用必须落到持久标记，否则重启即复活。
+        target = self.disabled_marker
+        if target.is_symlink():
+            raise Rejected("SSH 停用标记不能是符号链接")
+        if enabled:
+            try:
+                os.unlink(target)
+            except FileNotFoundError:
+                pass
+            if self._marker_present():
+                raise Rejected("SSH 停用标记未能移除")
+            return
+        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".ssh-disabled-", dir=target.parent)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(b"disabled\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temporary, 0o644)
+            os.chown(temporary, 0, 0)
+            os.replace(temporary, target)
+            if not self._marker_present():
+                raise Rejected("SSH 停用标记写入后回读失败")
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
 
     def _sources(self):
         result = []
@@ -322,11 +361,14 @@ class LiveSSH:
             for key in public_keys:
                 key["protected"] = key["verified"] and len(verified) == 1
             return {"ok": True, "fixture": False, "supported": not conflict, "readonly": conflict,
-                    "reason": "CONFIG来源冲突，拒绝写入" if conflict else "真实 Dropbear 事务；公钥认证，端口固定 22222",
+                    "reason": "CONFIG来源冲突，拒绝写入" if conflict else "真实 Dropbear 事务；公钥认证，端口固定 22222；停用写入持久标记，重启后保持",
                     "status": "active" if active else "inactive", "enabled": active,
                     "port": DEFAULT_PORT, "listening_ports": ports, "revision": state["revision"],
                     "configured": {"enabled": committed["enabled"], "port": committed["port"]},
                     "public_keys": public_keys, "sources": sources,
+                    "boot_policy": {"marker": str(self.disabled_marker), "marker_present": self._marker_present(),
+                                    "policy": "官方 dropbear.service 开机以 authorized_keys 非空为条件；镜像内置 drop-in 在停用标记存在时跳过启动"},
+                    "purge_available": (not active) and (not live) and (not conflict) and bool(keys or committed["keys"]),
                     "pending": self._view(transaction) if live else None,
                     "last_transaction": self._view(transaction) if transaction and not live else None}
 
@@ -421,11 +463,16 @@ class LiveSSH:
         return code
 
     def _pending_result(self, transaction, code):
-        reason = ("真实 Dropbear 试运行，尚未提交；须重新输入管理员密码确认停用"
-                  if transaction["phase"] == "disable" else
-                  "真实 Dropbear 试运行，尚未提交；须从新 SSH 连接运行 haos-manager ssh-confirm 确认")
+        if transaction["phase"] == "disable":
+            reason = "真实 Dropbear 试运行，尚未提交；须重新输入管理员密码确认停用，提交后写入持久停用标记（重启后仍停用）"
+        elif transaction["phase"] == "trial":
+            reason = "真实 Dropbear 试运行，尚未提交（第 1/2 步）；须从新 SSH 连接运行 haos-manager ssh-confirm 确认。若返回 awaiting_confirmation 与新确认码，表示进入收口阶段，须再建一条新 SSH 连接确认第 2/2 步"
+        else:
+            reason = "真实 Dropbear 收口阶段，尚未提交（第 2/2 步）；须用与上一次不同的新 SSH 连接运行 haos-manager ssh-confirm 完成提交"
         return {"ok": True, "status": "awaiting_confirmation", "fixture": False,
                 "transaction": self._view(transaction), "confirmation_code": code,
+                "step": {"disable": 1, "trial": 1, "final": 2}[transaction["phase"]],
+                "steps": 1 if transaction["phase"] == "disable" else 2,
                 "reason": reason}
 
     def _write_keys(self, lines):
@@ -454,6 +501,7 @@ class LiveSSH:
         if stage == "write_trial":
             self._check_sources()
         self._write_keys([key["line"] for key in candidate["keys"]])
+        self._sync_marker(candidate["enabled"])
         if candidate["enabled"]:
             _run([SYSTEMCTL, "start", DROPBEAR_UNIT])
         else:
@@ -525,7 +573,8 @@ class LiveSSH:
             transport = "https" if transaction["phase"] == "disable" else "ssh"
             if not isinstance(proof, ConnectionProof) or proof.authenticated is not True or proof.transport != transport:
                 raise Rejected("缺少独立认证连接证明")
-            if proof.boot_id != transaction["boot_id"] or proof.generation != transaction["generation"] or not isinstance(proof.started_mono, (int, float)) or not math.isfinite(proof.started_mono) or not transaction["phase_started"] < proof.started_mono <= self.clock():
+            # journal 时间戳只到整秒：认证与挑战同秒时换算的 mono 会略早于 phase_started，允许 1 秒容差。
+            if proof.boot_id != transaction["boot_id"] or proof.generation != transaction["generation"] or not isinstance(proof.started_mono, (int, float)) or not math.isfinite(proof.started_mono) or not transaction["phase_started"] - 1 < proof.started_mono <= self.clock():
                 raise Rejected("旧会话或无效连接不能确认SSH配置")
             text(proof.session_id, r"[a-f0-9]{32}", 32)
             if proof.session_id == transaction["first_session"]:
@@ -573,6 +622,78 @@ class LiveSSH:
             proof = ConnectionProof("https", transaction["boot_id"], transaction["generation"],
                                     secrets.token_hex(16), self.clock(), None, None, True)
             return self._confirm_locked(transaction_id, code, proof)
+
+    def purge_keys(self, password):
+        """停用态下凭管理员密码清空全部公钥：零密钥出厂态的唯一安全出口。"""
+        if not isinstance(password, str) or not 0 < len(password) <= 256:
+            raise Rejected("清空公钥须重新输入管理员密码")
+        record = private_json(self.store.directory / "admin.json")
+        if not verify_password(record, record.get("username", ""), password):
+            raise Rejected("管理员密码无效")
+        with self.lock():
+            self._expire_locked()
+            transaction = self._transaction()
+            if transaction and transaction["phase"] in LIVE_PHASES | {"recovery_required"}:
+                raise Rejected("已有SSH事务，先确认或恢复，不得清空公钥")
+            self._check_sources()
+            if self._service_active():
+                raise Rejected("SSH 仍在运行，须先停用并确认后再清空公钥")
+            state = self._state()
+            if state["committed"]["enabled"] or state["effective"]["enabled"]:
+                raise Rejected("SSH 配置仍为启用状态，须先停用")
+            previous = [key["line"] for key in state["effective"]["keys"]]
+            removed = sorted({key["fingerprint"] for key in self._read_keys()} | {key["fingerprint"] for key in state["committed"]["keys"]})
+            if not removed:
+                return {"ok": True, "fixture": False, "status": "unchanged", "removed": [],
+                        "reason": "authorized_keys 已为空，无需清空"}
+            state["revision"] += 1
+            state["committed"]["keys"] = []
+            state["effective"]["keys"] = []
+            try:
+                self._install_host(state, state["committed"], [], "write_purge")
+            except (OSError, Rejected):
+                try:
+                    self._write_keys(previous)
+                except (OSError, Rejected):
+                    pass
+                return {"ok": False, "fixture": False, "restored": False,
+                        "reason": "清空公钥写入或回读失败，已尝试恢复原公钥"}
+            self.store.remove("ssh-transaction.json")
+            return {"ok": True, "fixture": False, "status": "purged", "removed": removed,
+                    "public_keys": [], "enabled": False, "revision": state["revision"],
+                    "reason": "已清空全部公钥并写入持久停用标记；重启后保持停用。重新启用须先添加公钥并从新 SSH 连接确认"}
+
+    def reconcile_boot(self):
+        """开机对账：已提交停用但官方条件仍拉起了 dropbear 时，按已提交状态停止并补写停用标记。"""
+        with self.lock():
+            self._expire_locked()
+            transaction = self._transaction()
+            if transaction and transaction["phase"] in LIVE_PHASES | {"recovery_required"}:
+                return {"ok": True, "status": "pending", "reason": "SSH事务仍在进行，开机不对账"}
+            try:
+                state = self._state()
+                active = self._service_active()
+            except (Rejected, OSError):
+                return {"ok": False, "status": "unavailable", "reason": "SSH状态或服务读取失败，开机不对账"}
+            if state["committed"]["enabled"] or not active:
+                stale = self._marker_present() if state["committed"]["enabled"] else not self._marker_present()
+                if stale:
+                    try:
+                        self._sync_marker(state["committed"]["enabled"])
+                    except (OSError, Rejected):
+                        return {"ok": False, "status": "marker_failed", "reason": "SSH停用标记与已提交状态不一致且修正失败"}
+                return {"ok": True, "status": "consistent", "reason": "SSH服务与已提交状态一致"}
+            live = {key["fingerprint"] for key in self._read_keys()}
+            committed = {key["fingerprint"] for key in state["committed"]["keys"]}
+            if live != committed:
+                return {"ok": False, "status": "diverged", "reason": "宿主公钥与已提交状态不一致，拒绝自动停止；请人工核对"}
+            try:
+                state["revision"] += 1
+                state["effective"] = copy.deepcopy(state["committed"])
+                self._install_host(state, state["committed"], [], "write_reconcile")
+            except (OSError, Rejected):
+                return {"ok": False, "status": "failed", "reason": "开机停止 dropbear 或写入停用标记失败"}
+            return {"ok": True, "status": "stopped", "reason": "已按已提交的停用状态停止 dropbear 并写入持久停用标记"}
 
     def confirm_from_ssh(self, transaction_id, code, ssh_connection):
         if not isinstance(ssh_connection, str) or len(ssh_connection) > 256:

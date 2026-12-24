@@ -1024,15 +1024,16 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
     async def test_core_version_exact_option_runtime_help_and_actual_version_followup(self):
         self.ha_mutation()
         self.ops._supports = AsyncMock(return_value=True)
-        result = await self.ops.dispatch("ha.action", {"target": "core", "action": "update", "version": "2026.12.0"})
+        result = await self.ops.dispatch("ha.action", {"target": "core", "action": "update", "version": "2026.12.0", "skip_backup": True})
         self.assertTrue(result["ok"], result)
         self.ops._supports.assert_awaited_once_with("core", "update", "version")
         self.assertEqual(self.ops.runner.run.await_args_list[1].args[0],
                          ["/usr/bin/ha", "core", "update", "--no-progress", "--raw-json", "--version", "2026.12.0"])
         self.assertEqual(self.engine.calls, [])
+        self.assertEqual(result.get("backup_state"), "skipped")
         self.ha_mutation()
         self.ops._supports.return_value = False
-        result = await self.ops.dispatch("ha.action", {"target": "core", "action": "update", "version": "2026.12.0"})
+        result = await self.ops.dispatch("ha.action", {"target": "core", "action": "update", "version": "2026.12.0", "skip_backup": True})
         self.assertTrue(result["readonly"])
         self.ops.runner.run.assert_not_awaited()
 
@@ -1092,7 +1093,9 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
                                                                  '{"result":"ok","data":{"request_queued":true}}'])
                 else:
                     self.ops.runner.run = AsyncMock(side_effect=[json.dumps({"result": "ok", "data": before}), TimeoutError()])
-                result = await self.ops.dispatch("ha.action", {"target": "core", "action": action})
+                # The automatic pre-update backup has its own tests; these faults target the followup.
+                result = await self.ops.dispatch("ha.action", {"target": "core", "action": action,
+                                                               **({"skip_backup": True} if action == "update" else {})})
                 self.assertEqual(result["status"], "unknown", result)
                 self.assertNotEqual(result.get("ok"), True)
                 self.assertTrue(result["reason"])
@@ -1253,7 +1256,7 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
     async def test_ota_install_explicit_confirmation_pending_readback_sharedlock_no_reboot(self):
         self.production()
         self.ops.ota_runner.run.return_value = json.dumps(self.ota_status(pending="18.5.0.2"))
-        result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
+        result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True, "skip_backup": True})
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["status"], "installed_pending_reboot")
         self.assertEqual(result["shared_lock"], "/run/supervisor/rock5b-update.lock")
@@ -1272,7 +1275,7 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
         for params in cases:
             self.assertFalse((await self.ops.dispatch("ota.install", params))["ok"])
         with patch("haos_manager.operations.os.geteuid", return_value=1000):
-            result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
+            result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True, "skip_backup": True})
             self.assertTrue(result["readonly"])
         self.ops._ota_install.assert_not_awaited()
         self.ops.ota_runner.run.assert_not_awaited()
@@ -1281,15 +1284,15 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
         self.production()
         for pending in (None, "18.5.0.3"):
             self.ops.ota_runner.run.return_value = json.dumps(self.ota_status(pending=pending))
-            result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
+            result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True, "skip_backup": True})
             self.assertEqual(result["status"], "unknown", result)
             self.assertNotEqual(result.get("ok"), True)
         self.ops._ota_install.side_effect = TimeoutError()
-        result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
+        result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True, "skip_backup": True})
         self.assertEqual(result["status"], "unknown")
         self.ops._ota_install.side_effect = None
         self.ops.ota_runner.run.side_effect = Rejected("unavailable")
-        result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
+        result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True, "skip_backup": True})
         self.assertEqual(result["status"], "unknown")
 
     async def test_ota_fixed_install_stdin_and_secret_free_environment(self):
@@ -1368,7 +1371,7 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result["ok"])
         for failure in (Rejected("helper failure"), OSError("spawn failed"), ValueError("bad response")):
             self.ops._ota_install.side_effect = failure
-            result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True})
+            result = await self.ops.dispatch("ota.install", {"version": "18.5.0.2", "confirm": True, "skip_backup": True})
             self.assertEqual(result["status"], "unknown", result)
             self.assertNotEqual(result.get("ok"), True)
 
@@ -1974,6 +1977,76 @@ assert.equal(toggle.attrs['aria-expanded'], 'false');
                        "'core.safe_restart'", "'supervisor.recover'"):
             self.assertIn(marker, app)
         self.assertNotIn("切换门禁", app)
+
+    def test_maintenance_operations_registered_in_frontend_contracts(self):
+        from haos_manager.broker import OPERATIONS as BROKER_OPERATIONS, SYNC_OPERATIONS as BROKER_SYNC
+        app = (ROOT / "buildroot-external/package/haos-rock5b-manager/assets/app.js").read_text(encoding="utf-8")
+
+        def frontend_set(name):
+            match = re.search(rf"const {name} = new Set\(\[(.*?)\]\)", app, re.S)
+            self.assertIsNotNone(match, name)
+            return set(re.findall(r"'([a-z][a-z._]*)'", match.group(1)))
+
+        operations, asynchronous = frontend_set("OPERATIONS"), frontend_set("ASYNC_OPERATIONS")
+        mutations = {"disk.prune", "recorder.maintain", "core.upgrade", "supervisor.channel"}
+        reads = {"disk.scan", "supervisor.channels", "health.history", "repair.history", "jobs.status"}
+        self.assertTrue((mutations | reads) <= BROKER_OPERATIONS)
+        self.assertTrue((mutations | reads) <= operations)
+        self.assertTrue(mutations <= Operations.MUTATIONS)
+        self.assertTrue(mutations <= asynchronous)
+        self.assertFalse(reads & asynchronous)
+        self.assertTrue(reads <= BROKER_SYNC)
+        self.assertFalse(mutations & BROKER_SYNC)
+        for marker in ("function dockerPrunePanel()", "imagesCleanupPanel(), journalPanel(), dockerPrunePanel()",
+                       "function coreUpgradePanel()", "function supervisorChannelPanel()",
+                       "recorderPanel(), coreUpgradePanel(), supervisorChannelPanel()",
+                       "function jobsPanel()", "function healthHistoryPanel()", "function repairHistoryPanel()",
+                       "slotsPanel(), hostPowerPanel(), jobsPanel(), healthHistoryPanel(), repairHistoryPanel()",
+                       "维护期间历史写入可能短暂阻塞；该操作不可回滚；结果以 PRAGMA quick_check 为准",
+                       "当前没有 Supervisor 后台任务", "readback_ok", "mismatches",
+                       "ipv6_method", "ipv6_address", "ipv6_prefix_length", "ipv6_gateway", "ipv6_dns",
+                       "backup_state", "操作前自动备份", "freed_bytes", "usage_after"):
+            self.assertIn(marker, app)
+        # The UI never offers the test-only backup bypass and never claims a timeout outcome.
+        self.assertNotIn("skip_backup", app)
+        self.assertIn("'disk.scan', 'supervisor.channels'", app)
+        self.assertIn("'disk.prune', 'recorder.maintain', 'core.upgrade', 'supervisor.channel'", app)
+
+    def test_backup_line_and_ipv6_params_follow_backend_contract(self):
+        self.run_node(r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const secret = /password|passwd|secret|token|ticket|private.?key|authorization|cookie|environ|confirmation.?code|^code$|^env$|^csrf$/i;
+const node = (tag, cls = '', value) => ({ tag, cls, text: value === undefined ? '' : String(value) });
+const context = {
+  obj: (v) => v && typeof v === 'object' && !Array.isArray(v) ? v : {}, list: (v) => Array.isArray(v) ? v : [],
+  node, append: (parent, ...children) => { parent.children = children; return parent; }, note: (message, kind) => ({ tag: 'note', text: message, kind }),
+  statusBadge: () => ({ tag: 'span' }), outcome: () => 'completed', text: (v, f = 'N/A') => (v === null || v === undefined || v === '') ? f : String(v),
+  safeJSON: (v, limit = 32768) => { const seen = new WeakSet(); return JSON.stringify(v, function (key, val) {
+    if (secret.test(key)) return '[已遮蔽]'; if (val && typeof val === 'object') { if (seen.has(val)) return '[重复对象]'; seen.add(val); } return val; }, 2) || '{}'; }
+};
+vm.createContext(context);
+vm.runInContext(source.slice(source.indexOf('  const BACKUP_STATES'), source.indexOf('  function outcome(')), context);
+const line = (result) => { const found = context.resultBlock(result).children.find((item) => item && item.tag === 'note'); return found ? found.text : null; };
+const first = line({ ok: true, backup_slug: 'pre-slug', backup_name: 'pre-core.upgrade-20261225-120000', backup_state: 'complete' });
+assert.match(first, /操作前自动备份：pre-core\.upgrade-20261225-120000（已创建）/);
+assert.match(first, /pre-slug/);
+assert.match(line({ ok: false, backup_name: 'x', backup_state: 'failed' }), /（失败）.*未执行变更/);
+assert.equal(line({ status: 'unknown', action: 'reindex' }), null, 'a result without backup fields renders no backup line');
+assert.match(line({ backup_name: 'n', backup_state: 'weird' }), /操作前自动备份：n（weird）/);
+const blocked = context.resultBlock({ ok: false, backup_slug: null, backup_name: 'n', backup_state: 'failed', reason: 'r' });
+assert.equal(blocked.children.some((item) => item && item.tag === 'note' && /（失败）/.test(item.text)), true);
+assert.ok(!blocked.children.some((item) => item && /skip_backup|skipped/.test(String(item.text))));
+""")
+        app = (ROOT / "buildroot-external/package/haos-rock5b-manager/assets/app.js").read_text(encoding="utf-8")
+        params = app[app.index("    const ipv6Params = () => {"):app.index("    const ipv6Label =")]
+        for marker in ("ipv6_method: ipv6Method.value", "data.ipv6_address = addr", "data.ipv6_prefix_length = Number(ipv6Prefix.value)",
+                       "Number(ipv6Prefix.value) < 1 || Number(ipv6Prefix.value) > 128", "servers.length > 2"):
+            self.assertIn(marker, params)
+        self.assertIn("if (!ipv6Method.value) return {};", params)
+        self.assertIn("if (ipv6Method.value === 'manual') {", params)
 
 
 class HardwareDisplayTests(unittest.TestCase):

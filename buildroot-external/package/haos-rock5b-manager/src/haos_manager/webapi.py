@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import time
 from urllib.parse import urlsplit
@@ -14,6 +15,9 @@ from .protocol import connect, read_message, rpc, send_message
 
 COOKIE = "haos_manager_session"
 FILE_BODY_LIMIT = 512 * 1024
+TERMINAL_PARK_SECONDS = 60
+TERMINAL_RESUME_WAIT_SECONDS = 10
+TERMINAL_KEEPALIVE_SECONDS = 30
 
 
 class AuthenticationRequired(ValueError):
@@ -26,6 +30,7 @@ class WebAPI:
         self.broker_path = broker_path
         self.sessions = Sessions()
         self.terminal_grants = {}
+        self.terminal_parked = {}
         self.sockets = {}
         self.file_uploads = {}
         self.assets = Path("/usr/share/haos-manager")
@@ -95,8 +100,44 @@ class WebAPI:
         for ticket, grant in list(self.terminal_grants.items()):
             if grant["session"] == token:
                 del self.terminal_grants[ticket]
+        for ticket, parked in list(self.terminal_parked.items()):
+            if parked["session"] == token:
+                await self._drop_parked(ticket)
         for ws in list(self.sockets.get(token, ())):
             await ws.close(code=1008, message=b"session revoked")
+
+    async def _drop_parked(self, ticket):
+        parked = self.terminal_parked.pop(ticket, None)
+        if not parked:
+            return
+        parked["state"] = "closed"
+        if parked["expiry"]:
+            parked["expiry"].cancel()
+        if parked["writer"]:
+            parked["writer"].close()
+            try:
+                await parked["writer"].wait_closed()
+            except OSError:
+                pass
+
+    async def _park_terminal(self, ticket):
+        entry = self.terminal_parked.get(ticket)
+        if not entry:
+            return False
+
+        async def expire():
+            await asyncio.sleep(TERMINAL_PARK_SECONDS)
+            await self._drop_parked(ticket)
+
+        try:
+            await send_message(entry["writer"], {"type": "pause"})
+        except (OSError, ValueError, TimeoutError):
+            await self._drop_parked(ticket)
+            return False
+        # 先发 pause 再登记 parked，保证接回方发送 resume 一定排在 pause 之后。
+        entry["state"] = "parked"
+        entry["expiry"] = asyncio.create_task(expire())
+        return True
 
     async def revoke_all(self):
         for token in list(self.sessions.entries):
@@ -270,11 +311,13 @@ class WebAPI:
         if request.headers.get("Origin") != self.request_origin(request) or request.query_string:
             raise ValueError("终端必须精确同源，授权不能放入 URL")
         token, _ = self.session(request)
-        if sum(len(items) for items in self.sockets.values()) >= 2:
+        # 已持有 resume 票据的会话可多占一个名额：接回时原 WebSocket 可能尚未注销。
+        if sum(len(items) for items in self.sockets.values()) >= 2 + any(item["session"] == token for item in self.terminal_parked.values()):
             raise ValueError("终端会话数量已达上限")
         ws = web.WebSocketResponse(max_msg_size=16384, heartbeat=15, compress=False)
         self.sockets.setdefault(token, set()).add(ws)
         writer = None
+        resume_ticket, parked = None, False
         try:
             await ws.prepare(request)
             first = await asyncio.wait_for(ws.receive(), 5)
@@ -284,10 +327,32 @@ class WebAPI:
             if not isinstance(data, dict) or not isinstance(data.get("ticket"), str):
                 raise ValueError("终端授权格式无效")
             ticket = data.get("ticket")
-            self.sessions.consume(ticket, token)
-            grant = self.terminal_grants.pop(ticket)
-            reader, writer = await connect(self.broker_path)
-            await send_message(writer, {"operation": "terminal.open", "params": {"ticket": grant["broker"]}})
+            entry = self.terminal_parked.get(ticket)
+            resuming = entry is not None and entry["session"] == token and self.sessions.get(token, touch=False)
+            # 接回复用原 PTY 连接并顶替原 WebSocket，不占新的会话名额。
+            if not resuming and sum(len(items) for items in self.sockets.values()) - 1 >= 2:
+                raise ValueError("终端会话数量已达上限")
+            resumed = None
+            if resuming:
+                # 浏览器可能在原连接的断开处理完成前就发起接回：最多等待 10 秒让其登记为 parked。
+                deadline = time.monotonic() + TERMINAL_RESUME_WAIT_SECONDS
+                while entry["state"] == "attached" and time.monotonic() < deadline:
+                    await asyncio.sleep(0.1)
+                if entry["state"] == "parked" and self.terminal_parked.pop(ticket, None) is entry:
+                    resumed = entry
+            if resumed is not None:
+                resumed["expiry"].cancel()
+                reader, writer = resumed["reader"], resumed["writer"]
+                await send_message(writer, {"type": "resume"})
+            else:
+                self.sessions.consume(ticket, token)
+                grant = self.terminal_grants.pop(ticket)
+                reader, writer = await connect(self.broker_path)
+                await send_message(writer, {"operation": "terminal.open", "params": {"ticket": grant["broker"]}})
+            resume_ticket = secrets.token_urlsafe(32)
+            self.terminal_parked[resume_ticket] = {
+                "session": token, "reader": reader, "writer": writer, "expiry": None, "state": "attached"}
+            await ws.send_json({"type": "attached", "resume": resume_ticket})
 
             async def upstream():
                 window, frames, amount = time.monotonic(), 0, 0
@@ -309,35 +374,78 @@ class WebAPI:
                         raise ValueError("终端帧无效")
                     await send_message(writer, data)
 
+            async def deliver(data):
+                pending = asyncio.create_task(ws.send_json(data))
+                try:
+                    done, _ = await asyncio.wait({pending}, timeout=5)
+                    if not done:
+                        # 浏览器接收缓慢：暂停 PTY 读取让输出停留在内核缓冲，而不是直接断开。
+                        await send_message(writer, {"type": "pause"})
+                        done, _ = await asyncio.wait({pending}, timeout=120)
+                        await send_message(writer, {"type": "resume"})
+                    if not done:
+                        raise ValueError("终端客户端长时间无响应")
+                    await pending
+                finally:
+                    if not pending.done():
+                        pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
+
             async def downstream():
                 while True:
                     data = await read_message(reader, timeout=900)
-                    await asyncio.wait_for(ws.send_json(data), 10)
+                    if data.get("type") == "pong":
+                        continue
+                    await deliver(data)
                     if data.get("type") == "closed" or "error" in data:
                         return
 
             async def expiry():
+                # 会话有效期间每 30 秒向 broker 发应用层心跳，PTY 空闲不再触发 15 分钟读超时。
+                last = time.monotonic()
                 while self.sessions.get(token, touch=False):
                     await asyncio.sleep(2)
+                    now = time.monotonic()
+                    if now - last >= TERMINAL_KEEPALIVE_SECONDS:
+                        last = now
+                        try:
+                            await send_message(writer, {"type": "ping"})
+                        except (OSError, ValueError, TimeoutError):
+                            return
 
-            tasks = [asyncio.create_task(item()) for item in (upstream, downstream, expiry)]
-            try:
-                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in done:
-                    task.result()
-            finally:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+            upstream_task = asyncio.create_task(upstream())
+            downstream_task = asyncio.create_task(downstream())
+            expiry_task = asyncio.create_task(expiry())
+            tasks = [upstream_task, downstream_task, expiry_task]
+            parked = False
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            failure = None
+            for task in done:
+                if not task.cancelled() and task.exception() is not None and failure is None:
+                    failure = task.exception()
+            browser_gone = upstream_task in done and downstream_task not in done
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if failure is not None:
+                raise failure
+            if browser_gone:
+                # 浏览器先断开而 PTY 仍在：保留会话 60 秒，同一登录会话可用 resume 票据接回。
+                parked = await self._park_terminal(resume_ticket)
         except (ValueError, KeyError, OSError, TimeoutError, TypeError):
             await ws.close(code=1008, message=b"terminal authorization or transport failure")
         finally:
             self.sockets[token].discard(ws)
             if not self.sockets[token]:
                 del self.sockets[token]
-            if writer:
-                writer.close()
-                await writer.wait_closed()
+            if resume_ticket and not parked:
+                # 未进入 parked 的票据随连接作废；已登记给接回方的 writer 由接回方负责关闭。
+                entry = self.terminal_parked.pop(resume_ticket, None)
+                if entry:
+                    entry["state"] = "closed"
+                if writer:
+                    writer.close()
+                    await writer.wait_closed()
             await ws.close()
         return ws
 

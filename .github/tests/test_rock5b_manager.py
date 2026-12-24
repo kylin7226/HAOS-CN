@@ -356,6 +356,187 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BrokerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pty_pause_resume_ping_and_reap(self):
+        from haos_manager.terminal import Terminal
+        from haos_manager.protocol import send_message
+        if not Path("/bin/sh").exists() or not Path("/bin/cat").exists():
+            self.skipTest("缺少 fixture shell")
+
+        async def handler(reader, writer):
+            try:
+                await Terminal(["/bin/sh", "-c", "stty -echo; cat"]).run(reader, writer)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "terminal.sock")
+            server = await asyncio.start_unix_server(handler, path)
+            reader, writer = await asyncio.open_unix_connection(path)
+            self.assertEqual((await read_message(reader))["type"], "ready")
+            await send_message(writer, {"type": "pause"})
+            await send_message(writer, {"type": "ping"})
+            self.assertEqual((await read_message(reader))["type"], "pong")
+            await send_message(writer, {"type": "input", "data": "abc\n"})
+            await send_message(writer, {"type": "resume"})
+            output = ""
+            while "abc" not in output:
+                message = await read_message(reader)
+                output += message.get("data", "")
+            self.assertEqual(output.count("abc"), 1)
+            await send_message(writer, {"type": "input", "data": "\u0004"})
+            while (await read_message(reader))["type"] != "closed":
+                pass
+            writer.close()
+            await writer.wait_closed()
+            server.close()
+            await server.wait_closed()
+            for _ in range(40):
+                if Terminal.active == 0:
+                    break
+                await asyncio.sleep(0.05)
+            self.assertEqual(Terminal.active, 0)
+
+    async def test_terminal_park_resume_and_expiry(self):
+        import haos_manager.webapi as webapi_module
+        from types import SimpleNamespace
+        from haos_manager.protocol import send_message
+        from haos_manager.webapi import WebAPI, COOKIE
+        controls = {"pause": 0, "resume": 0}
+
+        async def broker(reader, writer):
+            try:
+                await send_message(writer, {"type": "ready"})
+                while True:
+                    message = await read_message(reader)
+                    kind = message.get("type")
+                    if kind == "input":
+                        await send_message(writer, {"type": "output", "data": message["data"]})
+                    elif kind == "ping":
+                        await send_message(writer, {"type": "pong"})
+                    elif kind in controls:
+                        controls[kind] += 1
+            except (ValueError, OSError):
+                pass
+            finally:
+                writer.close()
+
+        class Socket:
+            def __init__(self, frames):
+                self.frames, self.sent, self.closed = frames, [], False
+
+            async def prepare(self, request):
+                pass
+
+            async def receive(self):
+                return self.frame(await self.frames.get())
+
+            async def send_json(self, data):
+                self.sent.append(data)
+
+            async def close(self, **kwargs):
+                self.closed = True
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                item = await self.frames.get()
+                if item is None:
+                    raise StopAsyncIteration
+                return self.frame(item)
+
+            @staticmethod
+            def frame(item):
+                return SimpleNamespace(type=1, data=json.dumps(item))
+
+        async def wait_until(condition):
+            for _ in range(100):
+                if condition():
+                    return True
+                await asyncio.sleep(0.02)
+            return condition()
+
+        async def start(ticket, req=None):
+            req = req or request
+            frames = asyncio.Queue()
+            await frames.put({"ticket": ticket})
+            socket = Socket(frames)
+            module = SimpleNamespace(web=SimpleNamespace(WebSocketResponse=lambda **kwargs: socket), WSMsgType=SimpleNamespace(TEXT=1))
+            with patch.dict(sys.modules, {"aiohttp": module}):
+                task = asyncio.create_task(api.terminal(req))
+                await asyncio.sleep(0.02)
+            return task, socket, frames
+
+        async def attach(ticket, req=None):
+            task, socket, frames = await start(ticket, req)
+            self.assertTrue(await wait_until(lambda: socket.sent or task.done()))
+            return task, socket, frames
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "broker.sock")
+            server = await asyncio.start_unix_server(broker, path)
+            api = WebAPI({"version": 2, "listen": "all", "port": 58765})
+            token, _ = api.sessions.create()
+            ticket = api.sessions.grant(token, "host")
+            api.terminal_grants[ticket] = {"session": token, "broker": "broker-ticket", "expires": time.monotonic() + 30}
+            request = SimpleNamespace(host="127.0.0.1:58765", headers={"Origin": "http://127.0.0.1:58765"}, query_string="", cookies={COOKIE: token})
+            with patch.object(webapi_module, "connect", lambda _path: asyncio.open_unix_connection(path)):
+                task, socket, frames = await attach(ticket)
+                self.assertEqual(socket.sent[0]["type"], "attached")
+                resume = socket.sent[0]["resume"]
+                self.assertEqual(api.terminal_parked[resume]["state"], "attached")
+                self.assertEqual(socket.sent[1]["type"], "ready")
+                # 另一会话占满第二个名额：持有 resume 票据的接回仍可进入，新授权则被拒。
+                other_token, _ = api.sessions.create()
+                other_request = SimpleNamespace(host="127.0.0.1:58765", headers={"Origin": "http://127.0.0.1:58765"}, query_string="", cookies={COOKIE: other_token})
+                other_ticket = api.sessions.grant(other_token, "host")
+                api.terminal_grants[other_ticket] = {"session": other_token, "broker": "broker-ticket-2", "expires": time.monotonic() + 30}
+                other_task, other_socket, other_frames = await attach(other_ticket, other_request)
+                self.assertEqual(other_socket.sent[0]["type"], "attached")
+                extra = api.sessions.grant(token, "host")
+                api.terminal_grants[extra] = {"session": token, "broker": "broker-ticket-3", "expires": time.monotonic() + 30}
+                extra_task, extra_socket, _ = await start(extra)
+                self.assertTrue(await wait_until(lambda: extra_task.done()))
+                self.assertTrue(extra_socket.closed)
+                self.assertEqual(sum(len(items) for items in api.sockets.values()), 2)
+                await frames.put({"type": "input", "data": "abc"})
+                self.assertTrue(await wait_until(lambda: any(item.get("data") == "abc" for item in socket.sent)))
+                # 接回请求先于原连接登记 parked 到达：原连接仍在时发起接回，应等待而不是拒绝。
+                early_task, early_socket, early_frames = await start(resume)
+                await asyncio.sleep(0.05)
+                self.assertFalse(early_task.done())
+                self.assertEqual(api.terminal_parked[resume]["state"], "attached")
+                await frames.put(None)
+                await asyncio.wait_for(task, 5)
+                self.assertTrue(socket.closed)
+                self.assertTrue(await wait_until(lambda: controls["pause"] == 1))
+                self.assertTrue(await wait_until(lambda: early_socket.sent or early_task.done()))
+                self.assertFalse(early_socket.closed)
+                self.assertEqual(early_socket.sent[0]["type"], "attached")
+                self.assertNotIn(resume, api.terminal_parked)
+                self.assertTrue(await wait_until(lambda: controls["resume"] == 1))
+                socket, task = early_socket, early_task
+                second = socket.sent[0]["resume"]
+                self.assertEqual(api.terminal_parked[second]["state"], "attached")
+                with patch.object(webapi_module, "TERMINAL_PARK_SECONDS", 0.2):
+                    await early_frames.put({"type": "input", "data": "def"})
+                    self.assertTrue(await wait_until(lambda: any(item.get("data") == "def" for item in socket.sent)))
+                    await early_frames.put(None)
+                    await asyncio.wait_for(task, 5)
+                    self.assertTrue(await wait_until(lambda: second in api.terminal_parked))
+                    self.assertTrue(await wait_until(lambda: second not in api.terminal_parked))
+                    task, socket, frames = await attach(second)
+                    await asyncio.wait_for(task, 5)
+                    self.assertTrue(socket.closed)
+                    await api.revoke(other_token)
+                    await other_frames.put(None)
+                    await asyncio.wait_for(other_task, 5)
+                    self.assertEqual(api.terminal_parked, {})
+                    self.assertEqual(api.sockets, {})
+            server.close()
+            await server.wait_closed()
+
     async def test_auth_terminal_grant_and_audit_no_secrets(self):
         from haos_manager.broker import Broker
         from haos_manager.protocol import rpc
@@ -798,6 +979,8 @@ class ManagerArtifactAuditTests(unittest.TestCase):
                 ("sbin/haos-manager", "usr/sbin/haos-manager", 0o755),
                 ("tmpfiles.d/haos-manager.conf", "usr/lib/tmpfiles.d/haos-manager.conf", 0o644),
                 *[("systemd/" + name, "usr/lib/systemd/system/" + name, 0o644) for name in self.audit_module.REQUIRED_UNITS],
+                ("systemd/dropbear.service.d/10-haos-manager.conf",
+                 "usr/lib/systemd/system/dropbear.service.d/10-haos-manager.conf", 0o644),
             ]:
                 data = (PACKAGE / source_relative).read_bytes()
                 self.put(package, source_relative, data, mode)
@@ -1466,6 +1649,7 @@ class IntegrationTests(unittest.TestCase):
     def test_manager_package_installs_units_links_tmpfiles_and_cli(self):
         makefile = (PACKAGE / "haos-rock5b-manager.mk").read_text()
         for fragment in ("sbin/haos-manager", "tmpfiles.d/haos-manager.conf", "$(@D)/systemd/*",
+                         "systemd/dropbear.service.d/10-haos-manager.conf",
                          "multi-user.target.wants/haos-manager-broker.service",
                          "multi-user.target.wants/haos-manager-metrics.service",
                          "multi-user.target.wants/haos-manager-restore.service",

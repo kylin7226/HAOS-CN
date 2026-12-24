@@ -40,6 +40,9 @@ class MemoryStore:
     def write(self, name, value):
         self.memory[name] = copy.deepcopy(value)
 
+    def remove(self, name):
+        self.memory.pop(name, None)
+
 
 class LiveSSHTests(unittest.TestCase):
     def setUp(self):
@@ -64,7 +67,7 @@ class LiveSSHTests(unittest.TestCase):
         self.ssh = LiveSSH(self.store, clock=lambda: self.now,
                            authorized_keys=self.authorized_keys, boot_config=self.boot_config,
                            usb_link=self.usb_link, usb_mount=self.usb_mount,
-                           boot_id_path=self.boot_id_path)
+                           boot_id_path=self.boot_id_path, disabled_marker=base / "etc/ssh-disabled")
         real_fstat = os.fstat
 
         def root_fstat(fd):
@@ -212,6 +215,81 @@ class LiveSSHTests(unittest.TestCase):
         self.assertEqual(self.authorized_keys.stat().st_mode & 0o777, 0o600)
         self.assertFalse(self.active)
         self.assertFalse(self.ssh.snapshot()["configured"]["enabled"])
+
+    def _admin(self):
+        self.store.write("admin.json", password_record("admin", "StrongPassw0rd!"))
+        (self.store.directory / "admin.json").write_text(
+            json.dumps(self.store.read("admin.json")), encoding="utf-8")
+        (self.store.directory / "admin.json").chmod(0o600)
+
+    def test_disable_writes_persistent_marker_and_boot_reconcile_keeps_disabled(self):
+        marker = self.store.directory.parent / "etc/ssh-disabled"
+        self.seed_host_key()
+        self._admin()
+        result = self.apply({"enabled": False})
+        self.assertTrue(marker.is_file(), "停用试运行即写入持久标记")
+        self.assertTrue(self.ssh.snapshot()["boot_policy"]["marker_present"])
+        completed = self.ssh.confirm_disable(result["transaction"]["id"], result["confirmation_code"], "StrongPassw0rd!")
+        self.assertEqual(completed["status"], "committed")
+        self.assertTrue(marker.is_file())
+        # 模拟重启：官方 ConditionFileNotEmpty 以公钥非空重新拉起 dropbear。
+        self.active = True
+        self.now += 10
+        reconciled = self.ssh.reconcile_boot()
+        self.assertEqual(reconciled["status"], "stopped", reconciled)
+        self.assertFalse(self.active)
+        self.assertTrue(marker.is_file())
+        self.assertFalse(self.ssh.snapshot()["enabled"])
+        self.assertTrue(self.ssh.snapshot()["purge_available"])
+        # 重新启用：试运行即移除标记；回退则重新写入。
+        enabled = self.apply({"enabled": True})
+        self.assertTrue(self.active)
+        self.assertFalse(marker.exists())
+        self.assertTrue(self.ssh.rollback(enabled["transaction"]["id"], True)["restored"])
+        self.assertFalse(self.active)
+        self.assertTrue(marker.is_file())
+        self.assertEqual(self.ssh.reconcile_boot()["status"], "consistent")
+
+    def test_reconcile_boot_refuses_to_stop_when_host_keys_diverged(self):
+        self.seed_host_key()
+        self._admin()
+        result = self.apply({"enabled": False})
+        self.ssh.confirm_disable(result["transaction"]["id"], result["confirmation_code"], "StrongPassw0rd!")
+        self.authorized_keys.write_text(FIXTURE_SECOND_KEY.strip() + "\n", encoding="utf-8")
+        self.active = True
+        reconciled = self.ssh.reconcile_boot()
+        self.assertEqual(reconciled["status"], "diverged")
+        self.assertTrue(self.active)
+        self.assertTrue(self.ssh.snapshot()["readonly"] is False)
+
+    def test_purge_keys_requires_disabled_ssh_and_admin_password(self):
+        self.seed_host_key()
+        self._admin()
+        with self.assertRaises(Rejected):
+            self.ssh.purge_keys("StrongPassw0rd!")
+        result = self.apply({"enabled": False})
+        self.ssh.confirm_disable(result["transaction"]["id"], result["confirmation_code"], "StrongPassw0rd!")
+        with self.assertRaises(Rejected):
+            self.ssh.purge_keys("wrong")
+        self.assertEqual(self.authorized_keys.read_text(), FIXTURE_KEY.strip() + "\n")
+        revision = self.ssh.snapshot()["revision"]
+        purged = self.ssh.purge_keys("StrongPassw0rd!")
+        self.assertTrue(purged["ok"], purged)
+        self.assertEqual(purged["status"], "purged")
+        self.assertEqual(len(purged["removed"]), 1)
+        self.assertEqual(self.authorized_keys.read_bytes(), b"")
+        self.assertEqual(self.authorized_keys.stat().st_mode & 0o777, 0o600)
+        snap = self.ssh.snapshot()
+        self.assertEqual(snap["public_keys"], [])
+        self.assertFalse(snap["purge_available"])
+        self.assertFalse(snap["configured"]["enabled"])
+        self.assertGreater(snap["revision"], revision)
+        self.assertNotIn("ssh-transaction.json", self.store.memory)
+        self.assertEqual(self.ssh.purge_keys("StrongPassw0rd!")["status"], "unchanged")
+        with self.assertRaises(Rejected):
+            self.ssh.preview({"enabled": True})
+        preview = self.ssh.preview({"enabled": True, "add_keys": [FIXTURE_KEY]})
+        self.assertTrue(preview["ok"], preview)
 
     def test_rollback_restores_previous_keys_and_service(self):
         self.seed_host_key()

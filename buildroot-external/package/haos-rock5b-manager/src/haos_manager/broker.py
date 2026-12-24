@@ -14,7 +14,10 @@ from .protocol import MAX_MESSAGE, peer_uid, read_message, send_message
 from .terminal import Terminal
 from .tasks import Tasks
 
-OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.images", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "network.status", "network.preview", "network.apply", "network.confirm", "official.versions", "repair.status", "repair.check", "repair.apply", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ssh.confirm_disable", "ota.status", "ota.check", "ota.install", "ota.url_install", "backups.list", "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "slots.status", "slots.switch", "diagnostics.read", "manager.credentials", "manager.listener", "images.list", "images.preview", "images.clean", "journal.status", "journal.preview", "journal.clean", "mirrors.status", "mirrors.preview", "mirrors.apply", "auth.list", "auth.reset", "core.safe_restart", "store.list", "store.add", "store.remove", "recorder.status", "recorder.preview", "recorder.apply", "time.sync", "netcheck.run", "supervisor.recover"))
+OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.images", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "network.status", "network.preview", "network.apply", "network.confirm", "official.versions", "repair.status", "repair.check", "repair.apply", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ssh.confirm_disable", "ssh.purge_keys", "ota.status", "ota.check", "ota.install", "ota.url_install", "backups.list", "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "slots.status", "slots.switch", "diagnostics.read", "manager.credentials", "manager.listener", "images.list", "images.preview", "images.clean", "journal.status", "journal.preview", "journal.clean", "mirrors.status", "mirrors.preview", "mirrors.apply", "auth.list", "auth.reset", "core.safe_restart", "store.list", "store.add", "store.remove", "recorder.status", "recorder.preview", "recorder.apply", "time.sync", "netcheck.run", "supervisor.recover", "disk.scan", "disk.prune", "recorder.maintain", "core.upgrade", "supervisor.channels", "supervisor.channel", "health.history", "repair.history", "jobs.status"))
+
+# Synchronous read-only operations of the browser broker contract.
+SYNC_OPERATIONS = frozenset(("snapshot", "logs.read", "container.inspect", "container.images", "config.preview", "container.preview", "disk.preview", "disk.scan", "ota.status", "ssh.preview", "backups.list", "diagnostics.read", "slots.status", "network.status", "network.preview", "network.confirm", "images.list", "images.preview", "journal.status", "journal.preview", "mirrors.status", "mirrors.preview", "auth.list", "store.list", "recorder.status", "recorder.preview", "netcheck.run", "supervisor.channels", "health.history", "repair.history", "jobs.status"))
 
 
 class Broker:
@@ -30,6 +33,12 @@ class Broker:
         self.server = None
         self.clients = 0
         self.tasks = None
+        # The broker owns the audit log; operations only receive a bounded reader.
+        self.operations.audit_history = self.audit_history
+
+    HEALTH_INTERVAL = 300
+    HEALTH_START_DELAY = 30
+    HEALTH_SAMPLE_TIMEOUT = 45
 
     def credential(self):
         return private_json(self.state_dir / "admin.json")
@@ -95,6 +104,36 @@ class Broker:
                                 "target": "host", "reason": ""})
         return entries[-limit:]
 
+    def audit_history(self, operations, limit=50):
+        """Most recent audit entries of the given operations (bounded read of the current log)."""
+        wanted = set(operations)
+        path = self.state_dir / "audit.jsonl"
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            return []
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or info.st_size > 2 * 1024 * 1024):
+                return []
+            with os.fdopen(fd, "rb") as stream:
+                fd = -1
+                data = stream.read(2 * 1024 * 1024)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        entries = []
+        for line in data.decode("utf-8", "replace").splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and record.get("operation") in wanted:
+                entries.append({"time": record.get("time"), "operation": record["operation"],
+                                "status": "success" if record.get("success") is True else "failure"})
+        return entries[-limit:]
+
     async def handle(self, reader, writer):
         if peer_uid(writer.get_extra_info("socket")) != self.client_uid or self.clients >= 12:
             writer.close()
@@ -153,9 +192,9 @@ class Broker:
                 result = self.metrics.snapshot()
             elif operation == "tasks.read":
                 result = self.tasks.get(params.get("id")) if "id" in params else {"tasks": self.tasks.list()}
-            elif operation in {"ssh.snapshot", "ssh.preview", "ssh.apply", "ssh.rollback", "ssh.confirm_disable"}:
+            elif operation in {"ssh.snapshot", "ssh.preview", "ssh.apply", "ssh.rollback", "ssh.confirm_disable", "ssh.purge_keys"}:
                 result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
-                if operation in {"ssh.apply", "ssh.rollback", "ssh.confirm_disable"}:
+                if operation in {"ssh.apply", "ssh.rollback", "ssh.confirm_disable", "ssh.purge_keys"}:
                     self.audit(operation, result.get("ok") is True)
             elif operation == "slots.switch":
                 result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
@@ -168,7 +207,7 @@ class Broker:
                         operation == "files.upload" and params.get("phase") != "finish"):
                     self.audit(operation, result.get("ok") is True)
             elif operation in OPERATIONS:
-                if operation in {"snapshot", "logs.read", "container.inspect", "container.images", "config.preview", "container.preview", "disk.preview", "ota.status", "ssh.preview", "backups.list", "diagnostics.read", "slots.status", "network.status", "network.preview", "network.confirm", "images.list", "images.preview", "journal.status", "journal.preview", "mirrors.status", "mirrors.preview", "auth.list", "store.list", "recorder.status", "recorder.preview", "netcheck.run"}:
+                if operation in SYNC_OPERATIONS:
                     result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
                     if operation == "snapshot":
                         result = {**result, "tasks": self.tasks.list()}
@@ -199,6 +238,22 @@ class Broker:
                 pass
             await asyncio.sleep(5)
 
+    async def _health_loop(self):
+        """Periodic health samples for health.history; a failing sample is recorded, never raised."""
+        await asyncio.sleep(self.HEALTH_START_DELAY)
+        while True:
+            try:
+                async with asyncio.timeout(self.HEALTH_SAMPLE_TIMEOUT):
+                    sample = await self.operations.health_sample(self.metrics.snapshot())
+            except Exception as exc:  # Sampling must never stop the broker loop.
+                sample = {"time": time.time(), "status": "error", "issues": ["健康采样失败"],
+                          "reason": "健康采样失败：" + type(exc).__name__}
+            try:
+                await asyncio.to_thread(self.operations.record_health, sample)
+            except (ValueError, OSError):
+                pass
+            await asyncio.sleep(self.HEALTH_INTERVAL)
+
     async def start(self, path):
         if not self.fixture and os.geteuid() != 0:
             raise ValueError("维护 broker 必须由宿主 root 启动")
@@ -213,17 +268,19 @@ class Broker:
             if not stat.S_ISSOCK(stale.st_mode) or stale.st_uid != os.geteuid():
                 raise ValueError("维护 socket 路径被非 socket 或非所有者占用")
             os.unlink(path)
-        self.tasks = Tasks(self.state_dir, self.audit)
+        self.tasks = Tasks(self.state_dir, self.audit, getattr(self.operations, "TASK_BUDGETS", None))
         self.server = await asyncio.start_unix_server(self.handle, path, limit=MAX_MESSAGE + 1)
         os.chmod(path, 0o660)
         os.chown(path, os.geteuid(), pwd.getpwuid(self.client_uid).pw_gid)
         await self.metrics.start()
         await asyncio.to_thread(self.operations.ssh.expire)
         guard = asyncio.create_task(self._ssh_guard())
+        health = asyncio.create_task(self._health_loop())
         try:
             async with self.server:
                 await self.server.serve_forever()
         finally:
             guard.cancel()
-            await asyncio.gather(guard, return_exceptions=True)
+            health.cancel()
+            await asyncio.gather(guard, health, return_exceptions=True)
             await self.metrics.close()

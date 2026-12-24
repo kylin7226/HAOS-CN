@@ -224,6 +224,7 @@ MANAGER_RESIDUE = (
     "usr/lib/systemd/system/etc-docker-daemon.json.mount",
     "usr/lib/systemd/system/haos-bind.target.wants/etc-docker-daemon.json.mount",
     "usr/lib/systemd/system/haos-bind.target.wants/haos-manager-docker-conf.service",
+    "usr/lib/systemd/system/dropbear.service.d/10-haos-manager.conf",
     "usr/bin/rkmon-export",
     "mnt/data/haos-manager",
 )
@@ -298,6 +299,11 @@ def audit(target, users_table=None):
         raise ValueError("管理器服务必要清单不完整")
     for name in sorted(names):
         matching_file(package, target, f"systemd/{name}", f"usr/lib/systemd/system/{name}")
+    matching_file(package, target, "systemd/dropbear.service.d/10-haos-manager.conf",
+                 "usr/lib/systemd/system/dropbear.service.d/10-haos-manager.conf")
+    dropin = checked_path(target, "usr/lib/systemd/system/dropbear.service.d/10-haos-manager.conf").read_text()
+    if "ConditionFileNotEmpty=!/etc/haos-manager/ssh-disabled" not in dropin:
+        raise ValueError("dropbear 开机策略 drop-in 缺少停用标记条件")
     for name in ("broker", "metrics", "restore"):
         parent = checked_path(target, "usr/lib/systemd/system/multi-user.target.wants")
         path = parent / f"haos-manager-{name}.service"

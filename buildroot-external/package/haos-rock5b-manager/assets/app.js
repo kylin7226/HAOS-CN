@@ -16,7 +16,7 @@
     backups: ['备份与恢复', 'STORAGE / BACKUPS', '通过官方 HA CLI 创建、恢复与删除备份；恢复前请确认当前数据已保留。'],
     files: ['文件', 'HOST / FILES', '命名 root 内的浏览、编辑与受限传输；不跟随符号链接，不递归删除。'],
     logs: ['日志与诊断', 'DIAGNOSTICS / LOGS', '限量读取，故障按组件降级；原始日志可能包含敏感信息。'],
-    terminal: ['终端', 'MAINTENANCE / TERMINAL', '真实 PTY · 默认不连接 · 不自动重连或重放输入。'],
+    terminal: ['终端', 'MAINTENANCE / TERMINAL', '真实 PTY · 默认不连接 · 断线仅限时接回同一会话，不重放输入。'],
     settings: ['管理设置', 'MANAGER / SETTINGS', '独立会话、HTTP 监听、账号与审计；不显示凭据。']
   };
   const CONFIG = [
@@ -27,14 +27,7 @@
     ['network.gateway', '网关', '网络', '实际接口对应网关'],
     ['network.dns', 'DNS', '网络', '由后端核验地址格式'],
     ['services.manager.log_level', '管理器日志级别', '服务与环境', '仅已确认消费者读取的服务字段'],
-    ['services.manager.no_proxy', '管理器 NO_PROXY', '服务与环境', '不修改 OTA 信任设置，不进行 shell 展开'],
-    ['ssh.enabled', 'SSH 启用状态', 'SSH', 'true / false；保持公钥认证'],
-    ['ssh.port', 'SSH 端口', 'SSH', '1024–65535；不得与其他监听冲突'],
-    ['ssh.public_key', 'SSH 公钥', 'SSH', '公钥文本；保护最后救援密钥及 CONFIG 来源'],
-    ['manager.session_timeout', '会话空闲期限', '管理器', '以服务端允许范围与单位为准'],
-    ['manager.listen_address', '监听地址', '管理器', '全部网卡和 IP（0.0.0.0 / ::）'],
-    ['manager.listen_port', '监听端口', '管理器', 'HTTP 监听端口；默认 58765'],
-    ['manager.log_retention_days', '日志保留天数', '管理器', '仅管理器已关闭的归档日志']
+    ['services.manager.no_proxy', '管理器 NO_PROXY', '服务与环境', '不修改 OTA 信任设置，不进行 shell 展开']
   ];
   const OPERATIONS = new Set([
     'logs.read', 'config.preview', 'config.apply', 'ha.action',
@@ -48,10 +41,13 @@
     'images.list', 'images.preview', 'images.clean', 'journal.status', 'journal.preview', 'journal.clean',
     'mirrors.status', 'mirrors.preview', 'mirrors.apply', 'auth.list', 'auth.reset', 'core.safe_restart',
     'store.list', 'store.add', 'store.remove', 'recorder.status', 'recorder.preview', 'recorder.apply',
-    'time.sync', 'netcheck.run', 'supervisor.recover'
+    'time.sync', 'netcheck.run', 'supervisor.recover', 'ssh.purge_keys',
+    'disk.scan', 'supervisor.channels', 'health.history', 'repair.history', 'jobs.status',
+    'disk.prune', 'recorder.maintain', 'core.upgrade', 'supervisor.channel'
   ]);
-  const ASYNC_OPERATIONS = new Set(['config.apply', 'ha.action', 'container.adopt', 'container.action', 'container.rebuild', 'container.rollback', 'disk.clean', 'ota.check', 'ota.install', 'ota.url_install', 'backups.create', 'backups.restore', 'backups.remove', 'service.action', 'host.power', 'network.apply', 'official.versions', 'repair.status', 'repair.check', 'repair.apply', 'images.clean', 'journal.clean', 'mirrors.apply', 'auth.reset', 'core.safe_restart', 'store.add', 'store.remove', 'recorder.apply', 'time.sync', 'supervisor.recover']);
+  const ASYNC_OPERATIONS = new Set(['config.apply', 'ha.action', 'container.adopt', 'container.action', 'container.rebuild', 'container.rollback', 'disk.clean', 'ota.check', 'ota.install', 'ota.url_install', 'backups.create', 'backups.restore', 'backups.remove', 'service.action', 'host.power', 'network.apply', 'official.versions', 'repair.status', 'repair.check', 'repair.apply', 'images.clean', 'journal.clean', 'mirrors.apply', 'auth.reset', 'core.safe_restart', 'store.add', 'store.remove', 'recorder.apply', 'time.sync', 'supervisor.recover', 'ssh.purge_keys', 'disk.prune', 'recorder.maintain', 'core.upgrade', 'supervisor.channel']);
   const CORE_VERSION = /^[0-9]{4}\.(?:0|[1-9][0-9]?)\.(?:0|[1-9][0-9]{0,2})(?:b[0-9]{1,3})?$/;
+  const UPGRADE_VERSION = /^[0-9]{4}\.(?:0|[1-9][0-9]?)\.(?:0|[1-9][0-9]{0,2})$/;
   const OTA_VERSION = /^(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.[1-9][0-9]{0,5}$/;
   const LOG_SOURCES = [['host', '宿主 journal'], ['kernel', '内核'], ['core', 'Home Assistant Core'], ['supervisor', 'Supervisor'], ['docker', 'Docker 服务'], ['ssh', 'SSH'], ['journal', 'Journal'], ['manager', '管理器']];
   const validToken = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value);
@@ -66,14 +62,17 @@
     network: { result: null, at: null, busy: false, error: '' },
     repair: { result: null, at: null, busy: false, error: '' },
     official: { result: null, at: null, busy: false, error: '' },
+    jobs: { result: null, at: null, busy: false, error: '' },
+    health: { result: null, at: null, busy: false, error: '' },
+    repairHistory: { result: null, at: null, busy: false, error: '' },
+    channels: { result: null, at: null, busy: false, error: '' },
     // Non-secret mutation uncertainty survives navigation; only ssh.snapshot clears it.
     ssh: { needsRefresh: false },
     logs: { source: 'host', lines: 200, filter: '', paused: false, follow: true, busy: false, text: '', at: null, truncated: false },
     addons: { rows: [], at: null, busy: false },
     backups: { rows: [], at: null, busy: false },
-    diagnostics: { section: 'overview', data: null, at: null, busy: false },
     files: { roots: [], rootsLoaded: false, root: 'data', path: '', entries: [], total: 0, nextCursor: null, showHidden: false, busy: false, error: '', editor: null, renaming: null, upload: null, message: '', messageKind: '' },
-    terminal: { term: null, fit: null, ws: null, target: '', ready: false, connecting: false, observer: null, disposables: [], outputPending: 0, generation: 0, unavailable: '' }
+    terminal: { term: null, fit: null, ws: null, target: '', ready: false, connecting: false, observer: null, disposables: [], outputPending: 0, generation: 0, unavailable: '', resume: '', resumeAt: 0, resumeTimer: 0, resizeTimer: 0, resizeSent: '' }
   };
   let confirmResolve = null;
   let confirmFocus = null;
@@ -167,12 +166,13 @@
       success: '成功', succeeded: '成功', completed: '完成', failed: '失败', error: '错误', offline: '不可达',
       unavailable: '不可用', stopped: '已停止', exited: '已退出', inactive: '未运行', degraded: '降级',
       unknown: '未知 · 待核对', submitting: '已提交 · 等待响应', submitted: '已受理 · 等待执行', failure: '失败', pending: '已受理', accepted: '已受理', queued: '排队中', stale: '已过期',
-      readonly: '只读', 'read-only': '只读', unsupported: '未支持', uninitialized: '未初始化',
+      readonly: '只读 / 不可用', 'read-only': '只读 / 不可用', unsupported: '未支持', uninitialized: '未初始化',
       unconfirmed: '结果待确认', 'manual-intervention': '需人工处理', paused: '已暂停'
     };
     const good = ['active', 'online', 'available', 'healthy', 'ok', 'success', 'succeeded', 'completed'];
     const bad = ['failed', 'failure', 'error', 'offline', 'unavailable', 'unhealthy'];
-    const kind = good.includes(raw) ? 'good' : bad.includes(raw) ? 'bad' : ['running', 'pending', 'accepted', 'queued'].includes(raw) ? 'info' : 'warn';
+    const neutral = ['readonly', 'read-only'];
+    const kind = good.includes(raw) ? 'good' : bad.includes(raw) ? 'bad' : ['running', 'pending', 'accepted', 'queued'].includes(raw) ? 'info' : neutral.includes(raw) ? 'neutral' : 'warn';
     return node('span', `badge ${kind}`, `${prefix}${labels[raw] || text(value)}`);
   }
   function kv(items) {
@@ -222,9 +222,19 @@
       const b = button(label, () => onChange(label)); b.setAttribute('aria-pressed', String(label === selected)); bar.append(b);
     }); return bar;
   }
+  // Result of a host operation that may carry an automatic pre-operation backup (backup_* fields).
+  const BACKUP_STATES = { complete: '已创建', existing: '同名备份已存在', failed: '失败', skipped: '已跳过' };
+  function backupLine(result) {
+    const r = obj(result);
+    if (!('backup_state' in r) && !('backup_name' in r)) return null;
+    const state = text(r.backup_state, 'unknown');
+    return note(`操作前自动备份：${text(r.backup_name, '名称未提供')}（${text(BACKUP_STATES[state] || state)}）` +
+      (r.backup_slug ? ` · 备份标识 ${text(r.backup_slug)}` : ' · 备份标识未提供') +
+      (state === 'failed' ? '。自动备份失败时后端已阻止后续危险操作，未执行变更。' : ''), 'warning');
+  }
   function resultBlock(result, title = '服务端返回结果') {
     const block = node('div', 'result-block');
-    append(block, node('h3', '', title), statusBadge(outcome(result)), node('pre', 'result-code', safeJSON(result)));
+    append(block, node('h3', '', title), statusBadge(outcome(result)), backupLine(result), node('pre', 'result-code', safeJSON(result)));
     return block;
   }
   function outcome(result) {
@@ -232,7 +242,11 @@
     if (r.task && typeof r.task === 'object') return taskOutcome(r.task);
     if (r.task_status === 'failure') return 'failed';
     if (r.task_status === 'unknown') return 'unknown';
-    if (r.error || r.success === false || r.ok === false || r.disabled === true || r.readonly === true || (typeof r.exit_code === 'number' && r.exit_code !== 0)) return 'failed';
+    // A refused execution (error / non-zero exit) is a failure. A host answer that only
+    // declares the capability read-only / disabled (host readonly()) is not an execution failure.
+    if (r.error || (typeof r.exit_code === 'number' && r.exit_code !== 0)) return 'failed';
+    if (r.readonly === true) return 'readonly';
+    if (r.success === false || r.ok === false || r.disabled === true) return 'failed';
     const status = String(r.status || '').toLowerCase();
     if (status === 'unknown') return 'unknown';
     if (status === 'submitted') return 'submitted';
@@ -306,7 +320,7 @@
         return await completion;
       }
       task.status = outcome(data.result); captureRollback(task, data.result);
-      announce(`${title}：${task.status === 'completed' ? '服务端明确返回完成' : task.status === 'failed' ? '服务端返回失败' : '已收到结果，请核对详情'}`);
+      announce(`${title}：${task.status === 'completed' ? '服务端明确返回完成' : task.status === 'readonly' ? '宿主声明此能力只读 / 不可用，未执行修改' : task.status === 'failed' ? '服务端返回失败' : '已收到结果，请核对详情'}`);
       return data.result;
     } catch (error) {
       if (generation === S.sessionGeneration) {
@@ -404,6 +418,10 @@
     S.network = { result: null, at: null, busy: false, error: '' };
     S.repair = { result: null, at: null, busy: false, error: '' };
     S.official = { result: null, at: null, busy: false, error: '' };
+    S.jobs = { result: null, at: null, busy: false, error: '' };
+    S.health = { result: null, at: null, busy: false, error: '' };
+    S.repairHistory = { result: null, at: null, busy: false, error: '' };
+    S.channels = { result: null, at: null, busy: false, error: '' };
     S.tasks.forEach((t) => {
       if (!t.resolve) return;
       t.status = 'unknown'; t.result = { status: 'unknown', reason: '会话失效不代表任务取消；重新登录后核对宿主任务。' };
@@ -1022,11 +1040,10 @@
       if (!rows.length) { suggestions.append(empty('官方未返回可应用的修复建议；可运行 Supervisor 健康检查或修复 Supervisor 后复查。')); return; }
       const apply = (id, title) => runAt(output, 'repair.apply', { suggestion_id: id, confirm: true },
         `应用官方修复建议 · ${title || id}`,
-        '将调用官方 ha resolution suggestion apply。可能重启受管容器或修改 Supervisor 状态；请先确认已备份，应用后重新读取建议与状态。');
+        `将提交建议 ${id} 并调用官方 ha resolution suggestion apply。可能重启受管容器或修改 Supervisor 状态；请确认已备份并了解该建议的影响，应用后重新读取建议与状态；结果未知时不要连续重复提交。`);
       suggestions.append(table(['建议 ID', '类型', '上下文 / 说明', '操作'], rows.map((s) => {
         const id = String(s.suggestion_id || s.uuid || '');
         return [id, text(s.type), text(s.title || s.description || `${text(s.context)}${s.reference ? ` / ${text(s.reference)}` : ''}`), button('应用建议', async () => {
-          if (!await confirmAction('应用官方修复建议', `将提交建议 ${id}。请确认已备份并了解该建议的影响；结果未知时不要连续重复提交。`, { suggestion_id: id })) return;
           await apply(id, s.type);
           await loadRepair();
           await fetchState(true);
@@ -1177,8 +1194,8 @@
     const components = panel('组件状态', link('进入日志与诊断 →', 'logs'));
     const services = list(S.state?.services);
     if (!services.length) components.append(empty('N/A · 后端未提供组件状态。宿主与应用故障应分别核对。'));
-    else components.append(table(['组件', '状态', '版本', '原因 / 最近错误', '检查'], services.map((s) => [text(s.id), statusBadge(serviceStatus(s)), text(s.version), text(s.reason, '未提供异常原因'), button(LOG_SOURCES.some(([id]) => id === s.id) ? '查看日志' : '日志来源未支持', () => openLogs(s.id), 'small-button', !LOG_SOURCES.some(([id]) => id === s.id))]), '状态来自最近一次宿主快照；不是自动维修建议'));
-    root.append(components, repairPanel(), serviceControlPanel(), slotsPanel(), hostPowerPanel());
+    else components.append(table(['组件', '状态', '版本', '原因 / 最近错误', '检查'], services.map((s) => [text(s.id), statusBadge(serviceStatus(s)), text(s.version), text(s.reason, '未提供异常原因'), LOG_SOURCES.some(([id]) => id === s.id) ? button('查看日志', () => openLogs(s.id), 'small-button') : node('span', 'muted', '—')]), '状态来自最近一次宿主快照；不是自动维修建议'));
+    root.append(components, repairPanel(), serviceControlPanel(), slotsPanel(), hostPowerPanel(), jobsPanel(), healthHistoryPanel(), repairHistoryPanel());
     const storage = panel('本地硬盘空间监控');
     const disks = list(S.state?.disks);
     storage.append(disks.length ? table(['标识', '挂载点', '容量', '已用', '使用率', '可用', '保护 / 原因'], disks.map((d) => [
@@ -1259,33 +1276,169 @@
     if (tableTarget && !tableTarget.contains(document.activeElement)) tableTarget.replaceChildren(table(['采样时间', `数值（${text(valid[0]?.unit, '单位未提供')}）`, '状态 / 原因'], points.slice(-120).map((v) => [time(v.t), v.value === null ? 'N/A' : `${number(v.value)} ${text(valid[0]?.unit, '')}`.trim(), v.value === null ? v.reason : '有效历史样本']), '最近 120 个历史点；图表上限 15 分钟'));
   }
 
+  // Read-only status / history polls use the action endpoint, but do not flood the task list.
+  async function quietRead(state, operation, title) {
+    const generation = S.sessionGeneration;
+    try {
+      const response = await api('/api/action', 'POST', { operation, params: {} });
+      if (generation !== S.sessionGeneration || !S.authenticated) return;
+      const result = obj(response.result);
+      if (!response.result || outcome(result) === 'failed') throw new Error(text(result.reason || result.error, `${title}失败，未返回有效 result。`));
+      state.result = result; state.at = Date.now(); state.error = '';
+    } catch (error) {
+      if (generation !== S.sessionGeneration || !S.authenticated) return;
+      state.error = error.message;
+    }
+  }
+  function readPanel(state, operation, title) {
+    const load = async () => {
+      if (state.busy || !S.csrf || !S.authenticated) return;
+      state.busy = true; sync();
+      try { await quietRead(state, operation, title); } finally { state.busy = false; sync(); draw(); }
+    };
+    const refresh = button('刷新', load, 'small-button');
+    const sync = () => { refresh.disabled = state.busy || !S.csrf || !S.authenticated; };
+    const draw = () => { state.draw?.(); };
+    return { load, refresh, sync, draw: (fn) => { state.draw = fn; } };
+  }
+  function jobRows(result) {
+    return list(obj(result).jobs).filter((j) => j.done !== true);
+  }
+  async function refreshJobs() {
+    // Polled on the overview page at the state cadence while a host task (OTA / upgrade / pull) runs.
+    if (S.page !== 'overview' || S.jobs.busy || !S.csrf || !S.authenticated || document.hidden) return;
+    if (!S.tasks.some((t) => ['submitting', 'submitted', 'running'].includes(t.status))) return;
+    S.jobs.busy = true;
+    try { await quietRead(S.jobs, 'jobs.status', 'Supervisor 后台任务'); } finally { S.jobs.busy = false; }
+    if (S.page === 'overview') renderPage();
+  }
+  function jobsPanel() {
+    const p = panel('Supervisor 后台任务 · ha jobs info'); const out = node('div');
+    const draw = () => {
+      out.replaceChildren();
+      if (S.jobs.error) out.append(note(S.jobs.error, 'danger'));
+      const r = obj(S.jobs.result);
+      if (r.ok !== true) { out.append(empty(S.jobs.error ? 'Supervisor 后台任务状态读取失败；不会用示例任务填充。' : '尚未读取 Supervisor 后台任务状态。')); return; }
+      const jobs = jobRows(r);
+      out.append(note(`最近读取 ${S.jobs.at ? time(S.jobs.at) : 'N/A'} · 未完成任务 ${number(r.running, 0)} 项 · ${text(r.reason, '')}`));
+      if (!jobs.length) { out.append(empty('当前没有 Supervisor 后台任务')); return; }
+      out.append(table(['任务', '对象', '阶段', '进度', '错误'], jobs.map((j) => {
+        const percent = typeof j.progress === 'number' && Number.isFinite(j.progress) ? Math.max(0, Math.min(100, j.progress)) : null;
+        const bar = node('progress'); bar.max = '100'; bar.value = percent === null ? '0' : String(percent);
+        bar.setAttribute('aria-label', percent === null ? '进度未知' : `进度 ${number(percent, 0)} %`);
+        const wrap = append(node('div'), bar, node('span', 'small mono', percent === null ? '进度未知' : `${number(percent, 0)} %`));
+        const errors = list(j.errors);
+        return [text(j.name), text(j.reference, '未提供'), text(j.phase), text(j.stage, '未提供阶段'), wrap,
+          errors.length ? errors.map((e) => text(e.message || e.type, '错误详情未提供')).join('；') : '无'];
+      })));
+    };
+    const reader = readPanel(S.jobs, 'jobs.status', 'Supervisor 后台任务'); reader.draw(draw);
+    reader.refresh.textContent = '读取后台任务';
+    append(p, append(node('div', 'toolbar'), reader.refresh), out);
+    p.append(note('任务列表来自官方 ha jobs info，进度为 Supervisor 上报的百分比。OTA 安装、Core 升级或镜像拉取等宿主任务执行期间，本面板随状态刷新自动更新；读取失败只显示原因，不推测进度。'));
+    reader.sync(); draw(); if (!S.jobs.at) reader.load();
+    return p;
+  }
+  function healthHistoryPanel() {
+    const p = panel('健康历史 · 周期采样'); const out = node('div');
+    const draw = () => {
+      out.replaceChildren();
+      if (S.health.error) out.append(note(S.health.error, 'danger'));
+      const r = obj(S.health.result);
+      if (r.ok !== true) { out.append(empty(S.health.error ? '健康历史读取失败。' : '尚未读取健康历史。')); return; }
+      const entries = list(r.entries).slice().reverse();
+      out.append(note(`每 ${number(r.interval_seconds, 0)} 秒采样一次 · 累计 ${number(r.total, 0)} 条 · 显示最近 ${entries.length} 条 · ${text(r.reason, '')}`));
+      if (!entries.length) { out.append(empty('暂无健康采样：管理器刚启动尚未完成首次采样，或采样尚未写入历史；请稍后刷新。')); return; }
+      const temperatures = (sample) => {
+        const zones = Object.entries(obj(sample.temperature)).filter(([, v]) => typeof v === 'number' && Number.isFinite(v));
+        return zones.length ? zones.map(([zone, value]) => `${zone} ${number(value)} °C`).join(', ') : 'N/A';
+      };
+      out.append(table(['时间', '状态', '问题', '温度', 'CPU', '内存'], entries.map((e) => [
+        time(e.time), statusBadge(e.status), list(e.issues).length ? list(e.issues).map((issue) => text(issue)).join('；') : '无',
+        temperatures(e), typeof e.cpu === 'number' ? `${number(e.cpu)} %` : 'N/A',
+        typeof e.memory_percent === 'number' ? `${number(e.memory_percent)} %` : 'N/A'
+      ]), '最近健康采样；缺少的指标按 N/A 显示'));
+    };
+    const reader = readPanel(S.health, 'health.history', '健康历史'); reader.draw(draw);
+    reader.refresh.textContent = '刷新健康历史';
+    append(p, append(node('div', 'toolbar'), reader.refresh), out);
+    reader.sync(); draw(); if (!S.health.at) reader.load();
+    return p;
+  }
+  function repairHistoryPanel() {
+    const p = panel('修复历史 · repair.check / repair.apply / supervisor.recover'); const out = node('div');
+    const draw = () => {
+      out.replaceChildren();
+      if (S.repairHistory.error) out.append(note(S.repairHistory.error, 'danger'));
+      const r = obj(S.repairHistory.result);
+      if (r.ok !== true) { out.append(empty(S.repairHistory.error ? '修复历史读取失败。' : '尚未读取修复历史。')); return; }
+      const entries = list(r.entries).slice().reverse();
+      out.append(note(`共 ${number(r.total, 0)} 条 · ${text(r.reason, '')}`));
+      if (!entries.length) { out.append(empty('暂无修复记录：尚未执行 Supervisor 健康检查、应用官方修复建议或 Supervisor 启动修复。')); return; }
+      out.append(table(['时间', '操作', '结果'], entries.map((e) => [time(e.time), text(e.operation), statusBadge(e.status === 'success' ? 'success' : e.status)])));
+    };
+    const reader = readPanel(S.repairHistory, 'repair.history', '修复历史'); reader.draw(draw);
+    reader.refresh.textContent = '刷新修复历史';
+    append(p, append(node('div', 'toolbar'), reader.refresh), out, note('记录来自管理器审计日志的有界尾部，仅含时间、操作与结果；完整审计以管理器审计文件为准。'));
+    reader.sync(); draw(); if (!S.repairHistory.at) reader.load();
+    return p;
+  }
   function networkPanel() {
-    const p = panel('IPv4 地址配置 · 官方 ha network update');
+    const p = panel('IP 地址配置 · 官方 ha network update');
     const statusOut = node('div'); const out = node('div'); const execution = node('div');
     const iface = select([['', '读取后选择接口']]);
-    const method = select([['auto', '自动 DHCP (auto)'], ['static', '静态 IPv4 (static)'], ['disabled', '禁用 IPv4 (disabled)']]);
+    const method = select([['auto', '自动 DHCP (auto)'], ['static', '静态 IPv4 (static)'], ['disabled', '禁用 IPv4 (disabled)'], ['keep', '不修改 IPv4（仅变更 IPv6）']]);
     const address = input('text', '', 32); address.placeholder = '192.168.1.50/24'; address.autocomplete = 'off';
     const gateway = input('text', '', 32); gateway.placeholder = '192.168.1.1'; gateway.autocomplete = 'off';
     const dns = input('text', '', 64); dns.placeholder = '192.168.1.1, 1.1.1.1'; dns.autocomplete = 'off';
+    // IPv6 fields are sent only when the user picks an IPv6 method; auto / disabled carry no static fields.
+    const ipv6Method = select([['', '不修改 IPv6（不提交 IPv6 字段）'], ['auto', '自动 IPv6 (auto)'], ['manual', '静态 IPv6 (manual)'], ['disabled', '禁用 IPv6 (disabled)']]);
+    const ipv6Address = input('text', '', 64); ipv6Address.placeholder = 'fd00::10（不含前缀长度）'; ipv6Address.autocomplete = 'off';
+    const ipv6Prefix = input('number', '64', 3); ipv6Prefix.min = '1'; ipv6Prefix.max = '128'; ipv6Prefix.step = '1';
+    const ipv6Gateway = input('text', '', 64); ipv6Gateway.placeholder = 'fd00::1'; ipv6Gateway.autocomplete = 'off';
+    const ipv6Dns = input('text', '', 96); ipv6Dns.placeholder = 'fd00::53, fd00::54'; ipv6Dns.autocomplete = 'off';
+    const isIPv6 = (value) => typeof value === 'string' && value.length <= 45 && /^[0-9A-Fa-f:]+$/.test(value) && /^[0-9A-Fa-f]*:[0-9A-Fa-f:]*:[0-9A-Fa-f:]*$/.test(value) && !value.includes(':::');
     const form = node('form'); const reason = note('');
     const preview = node('button', '', '预览网络修改'); preview.type = 'submit';
     const confirmOut = node('div');
     let approved = null; let busy = false;
     const allowed = () => !!S.csrf && S.authenticated && !S.stateError;
-    const params = () => {
-      if (!iface.value || !method.value) return null;
-      const data = { interface: iface.value, method: method.value };
-      if (method.value === 'static') {
-        if (!address.value.trim()) return null;
-        data.address = address.value.trim();
-        if (gateway.value.trim()) data.gateway = gateway.value.trim();
-        if (dns.value.trim()) data.dns = dns.value.split(/[\s,;]+/).filter(Boolean).slice(0, 2);
+    const ipv6Params = () => {
+      if (!ipv6Method.value) return {};
+      const data = { ipv6_method: ipv6Method.value };
+      if (ipv6Method.value === 'manual') {
+        const addr = ipv6Address.value.trim();
+        if (!isIPv6(addr) || !/^\d+$/.test(ipv6Prefix.value) || Number(ipv6Prefix.value) < 1 || Number(ipv6Prefix.value) > 128) return null;
+        data.ipv6_address = addr; data.ipv6_prefix_length = Number(ipv6Prefix.value);
+        if (ipv6Gateway.value.trim()) { if (!isIPv6(ipv6Gateway.value.trim())) return null; data.ipv6_gateway = ipv6Gateway.value.trim(); }
+        const servers = ipv6Dns.value.split(/[\s,;]+/).filter(Boolean);
+        if (ipv6Dns.value.trim()) { if (!servers.length || servers.length > 2 || !servers.every(isIPv6)) return null; data.ipv6_dns = servers; }
       }
       return data;
     };
+    const ipv6Label = (params) => !params?.ipv6_method ? '' : `；IPv6 ${params.ipv6_method}${params.ipv6_address ? ` (${params.ipv6_address}/${params.ipv6_prefix_length})` : ''}`;
+    const params = () => {
+      if (!iface.value) return null;
+      const extra = ipv6Params();
+      if (!extra) return null;
+      const data = { interface: iface.value };
+      if (method.value === 'static') {
+        if (!address.value.trim()) return null;
+        data.method = method.value; data.address = address.value.trim();
+        if (gateway.value.trim()) data.gateway = gateway.value.trim();
+        if (dns.value.trim()) data.dns = dns.value.split(/[\s,;]+/).filter(Boolean).slice(0, 2);
+      } else if (method.value) {
+        if (method.value !== 'keep') data.method = method.value;
+        else if (!ipv6Method.value) return null;
+      } else return null;
+      return Object.assign(data, extra);
+    };
     const sync = () => {
       const staticMode = method.value === 'static';
-      address.disabled = gateway.disabled = dns.disabled = !staticMode || busy || !allowed();
+      const ipv6Static = ipv6Method.value === 'manual';
+      const locked = busy || !allowed();
+      address.disabled = gateway.disabled = dns.disabled = !staticMode || locked;
+      ipv6Address.disabled = ipv6Prefix.disabled = ipv6Gateway.disabled = ipv6Dns.disabled = !ipv6Static || locked;
       const ready = allowed() && !!params() && !busy;
       preview.disabled = !ready;
       confirmOut.replaceChildren();
@@ -1310,16 +1463,27 @@
       iface.replaceChildren(node('option', '', '选择网络接口'), ...rows.map((n) => { const o = node('option', '', `${n.name}${n.primary ? '（主接口）' : ''}`); o.value = n.name; return o; }));
       if (rows.some((n) => n.name === current)) iface.value = current;
       else if (rows.some((n) => n.primary)) iface.value = rows.find((n) => n.primary).name;
-      statusOut.append(rows.length ? table(['接口', '连接', 'IPv4 方式', '地址', '网关', 'DNS'], rows.map((n) => [
+      statusOut.append(rows.length ? table(['接口', '连接', 'IPv4 方式', '地址', '网关', 'DNS', 'IPv6 方式', 'IPv6 地址', 'IPv6 网关', 'IPv6 DNS'], rows.map((n) => [
         text(n.name), statusBadge(n.connected === true ? 'active' : n.connected === false ? 'inactive' : 'unknown'),
-        text(n.method), text(n.address), text(n.gateway), text(Array.isArray(n.nameservers) ? n.nameservers.join(', ') : n.nameservers)
+        text(n.method), text(n.address), text(n.gateway), text(Array.isArray(n.nameservers) ? n.nameservers.join(', ') : n.nameservers),
+        text(n.ipv6_method, '未提供'), text(n.ipv6_address, '未提供'), text(n.ipv6_gateway, '未提供'),
+        Array.isArray(n.ipv6_dns) && n.ipv6_dns.length ? n.ipv6_dns.join(', ') : '未提供'
       ])) : empty('N/A · 后端未提供官方 ha network info 接口列表。'));
       const pending = obj(r.pending_confirmation);
       if (pending.token) {
         statusOut.append(note(`待确认网络变更：接口 ${text(pending.interface)}，旧地址 ${text(pending.old_address, '自动')} → 新地址 ${text(pending.new_address, '自动')}；剩余 ${number(pending.seconds_left, 0)} 秒。请先用新地址重新连接并核对可达性，再确认；超时未确认将由宿主自动回退。`, 'warning'));
         const confirmNew = button('确认新连接可达并取消回退', async () => {
           confirmNew.disabled = true;
-          await runAt(confirmOut, 'network.confirm', { token: pending.token, confirm: true }, '确认网络新连接');
+          const result = await runAt(confirmOut, 'network.confirm', { token: pending.token, confirm: true }, '确认网络新连接');
+          // Readback decides: mismatches or an unreadable official config are a warning, never a claimed success.
+          if (result && result.ok === true) {
+            const keys = { method: 'IPv4 方式', address: 'IPv4 地址', gateway: 'IPv4 网关', dns: 'IPv4 DNS', ipv6_method: 'IPv6 方式', ipv6_address: 'IPv6 地址', ipv6_gateway: 'IPv6 网关', ipv6_dns: 'IPv6 DNS' };
+            confirmOut.prepend(result.readback_ok === true
+              ? note('回读一致：官方网络配置与已确认的变更相符，宿主计时回退已取消。')
+              : note(result.readback_ok === false
+                ? `回读与变更不一致（${list(result.mismatches).map((key) => keys[key] || key).join('、') || '字段未提供'}）：新连接已确认且回退已取消，但生效配置待核对，请重新读取网络状态。`
+                : '结果待核对：新连接已确认、回退已取消，但官方网络配置回读不可用，未核对生效配置。', 'warning'));
+          }
           await load(); await fetchState(true);
         }, 'primary', !allowed());
         statusOut.append(confirmNew, confirmOut);
@@ -1329,7 +1493,7 @@
       if (!approved || !params() || JSON.stringify(params()) !== JSON.stringify(approved.params) || Date.now() >= approved.expires) { invalidate(); return; }
       const data = { token: approved.token, confirm: true };
       if (!await confirmAction('应用网络地址变更 · 高风险确认',
-        `将经官方 ha network update 修改接口 ${approved.params.interface} 为 ${approved.params.method}${approved.params.address ? ` (${approved.params.address})` : ''}。当前网页连接可能立即中断；宿主在 ${S.network.result?.rollback_seconds || 120} 秒内未收到“确认新连接可达”会自动回退旧配置。请保留串口 / 本地救援，结果未知时不要重复提交。`, data)) return;
+        `将经官方 ha network update 修改接口 ${approved.params.interface} 为 ${approved.params.method ? approved.params.method : 'IPv4 不变'}${approved.params.address ? ` (${approved.params.address})` : ''}${ipv6Label(approved.params)}。当前网页连接可能立即中断；宿主在 ${S.network.result?.rollback_seconds || 120} 秒内未收到“确认新连接可达”会自动回退旧配置。请保留串口 / 本地救援，结果未知时不要重复提交。`, data)) return;
       approved = null; apply.disabled = true; preview.disabled = true;
       await runAt(execution, 'network.apply', data, '应用网络地址变更');
       await load(); await fetchState(true);
@@ -1338,6 +1502,8 @@
     iface.addEventListener('change', () => { invalidate(); sync(); });
     method.addEventListener('change', () => { invalidate(); sync(); });
     [address, gateway, dns].forEach((input) => input.addEventListener('input', invalidate));
+    [ipv6Method].forEach((control) => control.addEventListener('change', () => { invalidate(); sync(); }));
+    [ipv6Address, ipv6Prefix, ipv6Gateway, ipv6Dns].forEach((control) => control.addEventListener('input', invalidate));
     form.addEventListener('submit', async (event) => {
       event.preventDefault(); const data = params(); if (busy || !allowed() || !data) return;
       approved = null; busy = true; preview.disabled = true; apply.disabled = true;
@@ -1349,7 +1515,8 @@
       approved = ok ? { token: result.token, params: data, expires: Date.now() + result.ttl * 1000 } : null;
       apply.disabled = !approved || !allowed();
     });
-    append(form, append(node('div', 'form-grid'), field('网络接口', iface), field('IPv4 方式', method), field('静态地址（CIDR）', address), field('网关（可选）', gateway), field('DNS（逗号分隔，可选）', dns)), reason, append(node('div', 'form-actions'), preview, apply), out, execution);
+    append(form, append(node('div', 'form-grid'), field('网络接口', iface), field('IPv4 方式', method), field('静态地址（CIDR）', address), field('网关（可选）', gateway), field('DNS（逗号分隔，可选）', dns),
+      field('IPv6 方式（不选择则不提交 IPv6 字段）', ipv6Method), field('IPv6 静态地址（manual 时必填）', ipv6Address), field('IPv6 前缀长度（1–128）', ipv6Prefix), field('IPv6 网关（可选）', ipv6Gateway), field('IPv6 DNS（1–2 个，可选）', ipv6Dns)), reason, append(node('div', 'form-actions'), preview, apply), out, execution);
     p.append(statusOut, form);
     sync(); draw(); if (!S.network.at && allowed()) load();
     return p;
@@ -1412,11 +1579,17 @@
     p.append(form); sync(); return p;
   }
   function parameterTable(keys) {
-    return table(['参数 / 所属对象', '当前值', '持久配置', '范围 / 状态 / 原因', '生效方式'], CONFIG.filter(([key]) => keys.includes(key)).map(([key, label, , range]) => {
+    // 「生效方式」is only a real column for groups whose backend descriptors carry effect / apply_mode;
+    // otherwise every cell would be a permanent "N/A".
+    const rows = CONFIG.filter(([key]) => keys.includes(key)).map(([key, label, , range]) => {
       const d = configDescriptor(key);
       const writable = d.supported === true && d.editable === true && d.readonly === false;
-      return [append(node('div'), node('strong', '', label), node('span', 'muted mono', key)), d.sensitive ? '[已遮蔽]' : Array.isArray(d.current) ? d.current.join(' ') : text(d.current ?? d.value), d.sensitive ? '[已遮蔽]' : text(d.persistent), append(node('div'), statusBadge(writable ? 'available' : 'readonly'), node('span', 'muted', text(d.reason, writable ? text(d.range, range) : '后端未确认此字段可写'))), text(d.effect || d.apply_mode, 'N/A · 未提供')];
-    }));
+      const cells = [append(node('div'), node('strong', '', label), node('span', 'muted mono', key)), d.sensitive ? '[已遮蔽]' : Array.isArray(d.current) ? d.current.join(' ') : text(d.current ?? d.value), d.sensitive ? '[已遮蔽]' : text(d.persistent), append(node('div'), statusBadge(writable ? 'available' : 'readonly'), node('span', 'muted', text(d.reason, writable ? text(d.range, range) : '后端未确认此字段可写')))];
+      return { cells, effect: d.effect || d.apply_mode };
+    });
+    const headers = ['参数 / 所属对象', '当前值', '持久配置', '范围 / 状态 / 原因'];
+    const hasEffect = rows.some((row) => row.effect);
+    return table(hasEffect ? [...headers, '生效方式'] : headers, rows.map((row) => hasEffect ? [...row.cells, text(row.effect, 'N/A · 未提供')] : row.cells));
   }
   function renderSystem(root) {
     const labels = ['系统信息', '基础参数', '网络', '服务与环境', 'OS 更新'];
@@ -1424,7 +1597,7 @@
     const host = obj(S.state?.host);
     if (S.systemTab === '系统信息') {
       const p = panel('系统信息');
-      p.append(kv([['主机名', host.hostname], ['板型', host.board], ['OS / 版本', host.os_version], ['发行修订', host.revision], ['内核', host.kernel], ['架构', host.architecture], ['运行时间', host.uptime], ['启动槽位', host.slot], ['驱动 / 媒体组件', host.components || obj(S.state?.hardware).versions]]));
+      p.append(kv([['主机名', host.hostname], ['板型', host.board], ['OS / 版本', host.os_version], ['发行修订', host.revision], ['内核', host.kernel], ['架构', host.architecture], ['运行时间', host.uptime], ['启动槽位', host.slot]]));
       p.append(note('接口返回与组件存在仅是状态证据，不代表 GPU 渲染、NPU 推理、媒体或 OTA 已实测通过。'));
       root.append(p); return;
     }
@@ -1433,8 +1606,11 @@
     const keys = CONFIG.filter(([, , g]) => g === group).map(([key]) => key);
     const p = panel(group === '网络' ? '实际网络接口' : group === '服务与环境' ? '逐服务参数与环境' : '当前参数');
     if (group === '网络') {
-      p.append(interfaces.length ? table(['接口', '状态', '地址', '网关', 'DNS', '来源'], interfaces.map((n) => [n.name || n.id, statusBadge(n.status), text(n.addresses || n.address || n.ipv4), n.gateway, text(n.dns), n.source])) : empty('N/A · 未发现网络接口或后端未提供网络信息。'));
-      p.append(note('IPv4 地址修改使用下方官方 ha network update 入口，须经预览、显式确认和新连接确认；120 秒内未确认由宿主自动回退旧配置。', 'warning'));
+      // S.state.host.network: [{name, status (operstate), addresses, gateway, dns, source}] from `ip -json address`.
+      const interfaces = Array.isArray(host.network) ? host.network : [];
+      const linkState = (n) => n.status === 'up' ? 'active' : ['down', 'no-carrier', 'dormant', 'lowerlayerdown'].includes(n.status) ? 'inactive' : 'unknown';
+      p.append(interfaces.length ? table(['接口', '状态', '地址', '网关', 'DNS', '来源'], interfaces.map((n) => [text(n.name), statusBadge(linkState(n)), text(n.addresses), text(n.gateway), text(n.dns), text(n.source)])) : empty('N/A · 未发现网络接口或后端未提供网络信息。'));
+      p.append(note('IPv4 / IPv6 地址修改使用下方官方 ha network update 入口，须经预览、显式确认和新连接确认；120 秒内未确认由宿主自动回退旧配置。', 'warning'));
       root.append(p, networkPanel(), configEditor(keys)); return;
     } else if (group === '服务与环境') p.append(note('仅固定服务字段；禁止全局环境注入、任意 unit、LD_PRELOAD、PYTHONPATH。敏感值遮蔽，未修改值不回传。'));
     p.append(parameterTable(keys)); root.append(p, configEditor(keys));
@@ -1564,7 +1740,7 @@
       if (otaInstallReason()) { sync(); return; }
       const evidence = S.ota.result;
       const params = { version: evidence.data.candidate.version, confirm: true };
-      if (!await confirmAction('OS 安装 · 二次风险确认', '此操作安装已核验的宿主 stable 镜像，可能中断服务。请先备份；A/B 不保护共享 boot / SPL 与数据。安装不会自动重启，本控制台也不发出重启操作。结果未知时先读取任务与状态，不重复安装。', params)) return;
+      if (!await confirmAction('OS 安装 · 二次风险确认', '此操作安装已核验的宿主 stable 镜像，可能中断服务。请先备份；A/B 不保护共享 boot / SPL 与数据。OTA 安装本身不自动重启；需要重启时，请在总览页的启动槽位切换 / 重启宿主操作中显式触发。结果未知时先读取任务与状态，不重复安装。', params)) return;
       if (evidence !== S.ota.result || otaInstallReason()) { sync(); return; }
       S.ota.busy = true; S.ota.result = null; S.ota.reason = '安装已提交，需等待任务结果后重新读取状态'; sync();
       try { await runAt(output, 'ota.install', params, '宿主 OS 安装'); }
@@ -1674,6 +1850,12 @@
       if (lines.length) result.add_keys = lines;
       const remove = [...removals].filter(([, entry]) => entry.control.checked && !entry.locked).map(([fingerprint]) => fingerprint).sort();
       if (remove.length) result.remove_keys = remove;
+      // The host rejects an enabled configuration with an empty authorized_keys; surface that before preview.
+      if (enabled.value === 'true') {
+        const kept = new Set(list(snapshot.public_keys).map((key) => key.fingerprint));
+        remove.forEach((fingerprint) => kept.delete(fingerprint));
+        if (kept.size + lines.length === 0) throw new Error('启用 SSH 须至少保留 1 把公钥');
+      }
       if (!Object.keys(result).length) throw new Error('尚无修改；请先修改端口或增删公钥。');
       return result;
     }
@@ -1696,6 +1878,12 @@
       const disableReady = !S.demo && snapshot.fixture === false && pending?.phase === 'disable' && !!confirmationCode && pending.id === codeTransaction && pending.phase === codePhase;
       if (confirmDisable) confirmDisable.disabled = !authorized() || busy || rollbackAttempted || !disableReady || !sshPassword.value;
       sshPassword.disabled = !authorized() || busy || rollbackAttempted || !disableReady;
+      // Purging is offered only while the host reports purge_available (SSH disabled, no live transaction, keys present).
+      const purgeReady = !S.demo && snapshot.fixture === false && snapshot.purge_available === true && !S.stateError && !pending && !latest().pending && !S.ssh.needsRefresh;
+      purgeBlock.hidden = !purgeReady;
+      purgePassword.disabled = !purgeReady || !authorized() || busy;
+      if (!purgeReady) purgePassword.value = '';
+      if (purgeKeys) purgeKeys.disabled = !purgeReady || !authorized() || busy || !purgePassword.value;
       reason.textContent = blocked || (S.demo ? '隔离 fixture 可编辑；模拟结果不改变本机或实机 SSH。' : '生产 SSH 端口固定为官方 22222；写入等价官方 CONFIG 导入结果，须新 SSH 连接确认。');
     }
     function invalidate() {
@@ -1743,7 +1931,15 @@
       finally { keyBusy = false; if (live()) syncButtons(); }
     });
     function renderEvidence(resetInputs = false) {
-      summary.replaceChildren(statusBadge(snapshot.status), kv([['环境', snapshot.fixture === true ? '隔离 fixture · 非实机' : '生产 / 非 fixture'], ['当前启用', typeof snapshot.enabled === 'boolean' ? snapshot.enabled ? '启用' : '停用' : 'N/A'], ['当前端口', snapshot.port], ['监听端口（快照）', list(snapshot.listening_ports).join(' / ') || '无监听 / 未提供'], ['持久配置启用', typeof snapshot.configured?.enabled === 'boolean' ? snapshot.configured.enabled ? '启用' : '停用' : 'N/A'], ['持久配置端口', snapshot.configured?.port], ['认证方式', '仅公钥认证；不开放密码登录'], ['快照原因', snapshot.reason]]));
+      // step/steps come from the ssh.apply response; the phase mapping keeps the label after a snapshot refresh.
+      const stepLabel = (p) => Number.isInteger(p.step) && Number.isInteger(p.steps) && p.steps > 0 && p.step >= 1 && p.step <= p.steps
+        ? `第 ${p.step}/${p.steps} 步，尚未提交`
+        : ({ disable: '第 1/1 步，尚未提交', trial: '第 1/2 步，尚未提交', final: '第 2/2 步，尚未提交' }[p.phase] || '');
+      const policy = obj(snapshot.boot_policy);
+      const summaryRows = [['环境', snapshot.fixture === true ? '隔离 fixture · 非实机' : '生产 / 非 fixture'], ['当前启用', typeof snapshot.enabled === 'boolean' ? snapshot.enabled ? '启用' : '停用' : 'N/A'], ['当前端口', snapshot.port], ['监听端口（快照）', list(snapshot.listening_ports).join(' / ') || '无监听 / 未提供'], ['持久配置启用', typeof snapshot.configured?.enabled === 'boolean' ? snapshot.configured.enabled ? '启用' : '停用' : 'N/A'], ['持久配置端口', snapshot.configured?.port], ['认证方式', '仅公钥认证；不开放密码登录']];
+      if (Object.keys(policy).length) summaryRows.push(['开机持久停用标记', policy.marker_present === true ? '已写入（重启后保持停用）' : policy.marker_present === false ? '未写入' : 'N/A · 宿主未提供标记状态']);
+      summaryRows.push(['快照原因', snapshot.reason]);
+      summary.replaceChildren(statusBadge(snapshot.status), kv(summaryRows));
       if (S.ssh.needsRefresh) summary.append(note('以上仍是旧快照。事务响应不是运行状态回读，请手动刷新。', 'warning'));
       if (resetInputs) {
         enabled.value = typeof snapshot.configured?.enabled === 'boolean' ? String(snapshot.configured.enabled) : '';
@@ -1764,8 +1960,12 @@
         keysView.append(sources.length ? table(['配置来源', '存在', '可读取', '原因'], sources.map((source) => [source.id, typeof source.present === 'boolean' ? source.present ? '是' : '否' : 'N/A', typeof source.readable === 'boolean' ? source.readable ? '是' : '否' : 'N/A', source.reason])) : note('来源状态未提供；以宿主拒绝冲突与救援保护为准。'));
       }
       transactions.replaceChildren();
-      if (pending) transactions.append(note('待确认事务：不是已安全生效。现有网页连接在线不证明新 SSH 可达。', 'warning'), kv([['事务 ID', pending.id], ['阶段（宿主返回）', phaseLabel(pending.phase)], ['宿主剩余秒数（读取时）', Number.isFinite(pending.remaining_seconds) ? `${pending.remaining_seconds} 秒` : 'N/A · 未提供'], ['旧端口 → 新端口（快照）', `${text(pending.old_port)} → ${text(pending.new_port)}`], ['原因', pending.reason]]));
-      else transactions.append(note(S.ssh.needsRefresh ? '待确认状态未知；先刷新快照，不推断超时或恢复。' : '此快照没有 pending 事务；不是后续状态保证。'));
+      if (pending) {
+        const rows = [['事务 ID', pending.id], ['阶段（宿主返回）', phaseLabel(pending.phase)]];
+        const step = stepLabel(pending); if (step) rows.push(['事务步骤', step]);
+        rows.push(['宿主剩余秒数（读取时）', Number.isFinite(pending.remaining_seconds) ? `${pending.remaining_seconds} 秒` : 'N/A · 未提供'], ['旧端口 → 新端口（快照）', `${text(pending.old_port)} → ${text(pending.new_port)}`], ['原因', pending.reason]);
+        transactions.append(note('待确认事务：不是已安全生效。现有网页连接在线不证明新 SSH 可达。', 'warning'), kv(rows));
+      } else transactions.append(note(S.ssh.needsRefresh ? '待确认状态未知；先刷新快照，不推断超时或恢复。' : '此快照没有 pending 事务；不是后续状态保证。'));
       const last = snapshot.last_transaction;
       if (last) transactions.append(node('h3', '', '最近事务 / 恢复证据'), kv([['事务 ID', last.id], ['阶段', phaseLabel(last.phase)], ['已恢复', last.restored === true ? '宿主明确报告已恢复' : last.restored === false ? '宿主未报告恢复成功' : 'N/A · 未提供恢复结论'], ['原因', last.reason]]));
       transactions.append(node('p', 'small muted', '秒数只展示宿主最后返回值，不运行网页倒计时。网页不是守护进程；到期不自动确认、重试或宣称已恢复。请手动刷新SSH状态核对。'));
@@ -1773,7 +1973,7 @@
     // SSH broker calls return synchronously; bypass generic Tasks so one-time codes
     // cannot enter task parameters/results. Never retry a mutation automatically.
     async function request(operation, params) {
-      if (!authorized() || !['ssh.snapshot', 'ssh.preview', 'ssh.apply', 'ssh.rollback', 'ssh.confirm_disable', 'demo.sshproof'].includes(operation) || (operation === 'demo.sshproof' && !S.demo)) throw new Error('SSH 操作未获授权。');
+      if (!authorized() || !['ssh.snapshot', 'ssh.preview', 'ssh.apply', 'ssh.rollback', 'ssh.confirm_disable', 'ssh.purge_keys', 'demo.sshproof'].includes(operation) || (operation === 'demo.sshproof' && !S.demo)) throw new Error('SSH 操作未获授权。');
       const response = await api('/api/action', 'POST', { operation, params });
       if (!response.result || typeof response.result !== 'object' || Array.isArray(response.result)) throw new Error('SSH 响应缺少同步 result；执行状态未知，请手动刷新。');
       return response.result;
@@ -1795,7 +1995,7 @@
         codeView.append(note('请先用本事务新增的公钥，从真实新 SSH 连接登录 22222 端口（网页终端、串口与旧连接都不满足），再在该连接执行下列固定确认工具；每阶段均需新的连接证明。', 'warning'), command);
       }
     }
-    const refresh = button('刷新SSH状态', async () => {
+    async function reloadSnapshot() {
       if (!authorized() || busy) return;
       busy = true; approved = null; inputRevision++; syncButtons();
       previewOutput.replaceChildren(note('刷新使旧预览失效；保留尚未提交的输入。'));
@@ -1814,7 +2014,8 @@
         execution.replaceChildren(note('已显式读取 SSH 快照；删除选择已清空，请核对当前配置 / 事务阶段与恢复结论。'));
       } catch (error) { if (live()) { S.ssh.needsRefresh = true; execution.replaceChildren(note(error.message, 'danger')); } }
       finally { busy = false; if (live()) syncButtons(); }
-    });
+    }
+    const refresh = button('刷新SSH状态', reloadSnapshot);
     const preview = node('button', '', '预览 SSH 差异'); preview.type = 'submit';
     const apply = button('应用已预览 SSH 事务', async () => {
       if (editReason() || !approved) return;
@@ -1826,8 +2027,9 @@
         const result = await request('ssh.apply', { preview_token: evidence.token, confirm: true });
         if (!live()) return;
         if (result.ok === true && result.readonly !== true && result.disabled !== true && result.fixture === S.demo && result.status === 'awaiting_confirmation' && transactionId(result.transaction?.id)) {
-          pending = { ...result.transaction };
-          execution.replaceChildren(note(`${S.demo ? '隔离 fixture' : '宿主'}返回等待确认；不宣称 SSH 已安全生效。${text(result.reason, '')}`, 'warning'));
+          const stepped = Number.isInteger(result.step) && Number.isInteger(result.steps) && result.steps > 0 && result.step >= 1 && result.step <= result.steps;
+          pending = { ...result.transaction, ...(stepped ? { step: result.step, steps: result.steps } : {}) };
+          execution.replaceChildren(note(`${stepped ? `第 ${result.step}/${result.steps} 步，尚未提交。` : ''}${S.demo ? '隔离 fixture' : '宿主'}返回等待确认；不宣称 SSH 已安全生效。${text(result.reason, '')}`, 'warning'));
           showCode(result);
           if (!confirmationCode) execution.append(note('未收到有效一次性确认码；只能刷新状态或回退，不自动重新应用。', 'warning'));
         } else execution.replaceChildren(note(`未确认应用生效 / 只读：${text(result.reason, '未得到完整待确认事务合同')}。请刷新 SSH 状态。`, 'warning'));
@@ -1879,13 +2081,44 @@
         if (!live()) return;
         if (result.ok === true && result.status === 'committed') {
           if (result.transaction) { snapshot.last_transaction = result.transaction; pending = null; }
-          execution.replaceChildren(note('宿主明确报告停用已提交；所有网页会话已撤销，请重新登录并刷新 SSH 状态核对。'));
-          announce('SSH 停用已提交；会话已撤销。');
+          execution.replaceChildren(note('宿主明确报告停用已提交；停用已持久化，重启后保持停用。所有网页会话已撤销，请重新登录并刷新 SSH 状态核对。'));
+          announce('SSH 停用已提交并持久化；会话已撤销。');
         } else execution.replaceChildren(note(`停用确认未得到明确成功结论：${text(result.reason, '请刷新 SSH 状态核对，不自动重试')}。`, 'warning'));
         renderEvidence();
       } catch { if (live()) { S.ssh.needsRefresh = true; execution.replaceChildren(note('停用确认被拒绝或结果未知；不自动重试。请刷新 SSH 状态核对阶段与恢复结论。', 'danger')); } }
       finally { sshPassword.value = ''; busy = false; if (live()) syncButtons(); }
     }, 'danger-button', true);
+    // Factory-empty exit: host allows purging only while SSH is disabled; the admin password is re-entered here
+    // and sent only through request(), never through the generic task list.
+    const purgePassword = input('password', '', 256);
+    purgePassword.autocomplete = 'current-password';
+    purgePassword.setAttribute('aria-label', '清空 SSH 公钥时重新输入当前管理员密码');
+    const purgeBlock = node('div'); purgeBlock.hidden = true;
+    const purgeKeys = S.demo ? null : button('清空全部公钥（恢复出厂空钥）', async () => {
+      if (!authorized() || busy || snapshot.purge_available !== true || snapshot.fixture !== false || !purgePassword.value) return;
+      const password = purgePassword.value;
+      const fingerprints = list(snapshot.public_keys).map((key) => key.fingerprint);
+      if (!await confirmAction('清空全部 SSH 公钥', '将删除全部 SSH 公钥；SSH 保持停用，重启后仍停用；重新启用须先添加公钥并从新 SSH 连接确认。删除后无法从管理器恢复，请确认已在别处保管公钥副本。', { public_keys: fingerprints })) return;
+      if (!live() || busy || snapshot.purge_available !== true) return;
+      busy = true; S.ssh.needsRefresh = true; clearCode(); purgePassword.value = ''; syncButtons();
+      let outcomeNote = null;
+      try {
+        const result = await request('ssh.purge_keys', { password });
+        if (!live()) return;
+        if (result.ok === true && ['purged', 'unchanged'].includes(result.status)) {
+          const removed = list(result.removed).filter((item) => typeof item === 'string');
+          outcomeNote = note(result.status === 'purged'
+            ? `已清空全部公钥（${removed.length} 把）：${removed.length ? removed.join(' / ') : '宿主未列出指纹'}。SSH 保持停用，重启后仍停用；重新启用须先添加公钥并从新 SSH 连接确认。`
+            : '宿主报告 authorized_keys 已为空，无需清空。', 'warning');
+          announce('SSH 公钥已清空；正在重新读取快照。');
+        } else execution.replaceChildren(note(`清空公钥未得到明确成功结论：${text(result.reason, '请刷新 SSH 状态核对，不自动重试')}。`, 'danger'));
+      } catch { if (live()) execution.replaceChildren(note('清空公钥被拒绝或结果未知；不自动重试。请手动刷新 SSH 状态核对公钥清单。', 'danger')); }
+      finally { busy = false; if (live()) syncButtons(); }
+      await reloadSnapshot();
+      if (live() && outcomeNote) execution.prepend(outcomeNote);
+    }, 'danger-button', true);
+    append(purgeBlock, note('仅在 SSH 已停用时可用：删除 authorized_keys 中的全部公钥并写入持久停用标记；SSH 保持停用，重启后仍停用。重新启用须先添加公钥并从新 SSH 连接确认。', 'warning'), append(node('div', 'form-grid'), field('清空公钥：重新输入当前管理员密码', purgePassword)), append(node('div', 'form-actions'), purgeKeys));
+    purgePassword.addEventListener('input', syncButtons);
     form.addEventListener('input', (event) => { if ([enabled, port, addKeys].includes(event.target)) invalidate(); });
     sshPassword.addEventListener('input', syncButtons);
     enabled.addEventListener('change', invalidate);
@@ -1922,6 +2155,7 @@
         note(S.demo ? '模拟按钮仅调用 fixture 的内部新会话证明，不接收 SSH 密码或真实凭据；每阶段均需手动确认，非实机。' : '生产没有网页“新 SSH 确认”按钮。启用 / 改钥须从真实新 SSH 连接运行 haos-manager ssh-confirm；停用须重新输入当前管理员密码并撤销所有网页会话。不能用原连接、网页终端或串口代替新连接证明。', 'warning'),
         append(node('div', 'actions'), refresh, rollback, proof),
         S.demo ? null : append(node('div', 'form-grid'), field('停用确认：重新输入当前管理员密码', sshPassword), append(node('div', 'form-actions'), confirmDisable)),
+        S.demo ? null : purgeBlock,
         execution, codeView);
     } else {
       append(p, summary, note(`当前仅提供只读查看，不显示修改控件：${text(snapshot.reason, '后端未声明 SSH 写入可用')}`, 'warning'),
@@ -1939,8 +2173,9 @@
     root.append(sshEditor());
     const tty = panel('TTY 与救援控制台', link('明确授权后进入网页终端 →', 'terminal'));
     const devices = list(host.tty || host.ttys || obj(S.state?.hardware).tty);
-    tty.append(devices.length ? table(['设备', '用途', '当前参数', '状态 / 原因'], devices.map((d) => [d.device || d.id || d.name, d.purpose || d.role, text(d.parameters || d.baud), text(d.reason, '只读；本合同未提供 TTY 参数写入')])) : empty('N/A · 后端未提供 TTY 发现结果。'));
-    tty.append(note('计划规定主救援串口 ttyS2 / 1500000 与启动控制台首版只读。这是救援约束，不是当前设备采集值；不会自动连接或发送字符。'));
+    // Backend tty entries: {id, device, role, readonly, reason}; no parameter values are collected, so no parameter column.
+    tty.append(devices.length ? table(['设备', '用途', '状态 / 原因'], devices.map((d) => [d.device || d.id || d.name, d.purpose || d.role, text(d.reason, '只读；本管理器不提供 TTY 参数写入')])) : empty('N/A · 后端未提供 TTY 发现结果。'));
+    tty.append(note('串口清单由宿主只读采集 /sys/class/tty 与 /sys/class/tty/console/active 得出；所有串口参数均为只读，本管理器不提供波特率等参数写入，也不会自动连接或发送字符。'));
     root.append(tty);
   }
 
@@ -1998,16 +2233,18 @@
     const body = wrap.querySelector('tbody'); body.id = 'metric-table-body';
     renderMetricRows(body); p.append(wrap); root.append(p);
     const info = obj(S.metrics?.info);
+    // Collector (rkmon-export) only maps node id -> driver name / thermal type; it never reports driver versions,
+    // so no version column is rendered.
     const rows = [];
     [['devfreq', info.devfreq_drivers], ['DRM', info.drm_drivers], ['温区', info.thermal_types]].forEach(([category, entries]) => {
       Object.entries(obj(entries)).slice(0, 256).forEach(([id, driver]) => {
         if (!hardwareMatches({ id: category === '温区' ? `thermal.${id}` : id, device: text(driver, '') })) return;
-        rows.push([category, id, text(driver, 'N/A · 未提供类型 / 驱动'), category === '温区' ? '类型来自 thermal/type；不猜测物理节点关联' : '驱动版本 N/A · 采集器尚未提供；节点对应关系未验证']);
+        rows.push([category, id, text(driver, 'N/A · 未提供驱动名称 / 温区类型')]);
       });
     });
     const devices = panel('只读监控节点与驱动身份');
-    devices.append(rows.length ? table(['类别', '节点 / sysfs 身份', '驱动名称 / 温区类型', '版本 / 关联状态'], rows) : empty(`N/A · ${metricReason(null) || '未提供节点身份信息'}`));
-    devices.append(note('节点身份来自采集快照，有效性见顶部状态；动态发现 card / render 编号，节点存在不代表加速已通过。'));
+    devices.append(rows.length ? table(['类别', '节点 / sysfs 身份', '驱动名称 / 温区类型'], rows) : empty(`N/A · ${metricReason(null) || '未提供节点身份信息'}`));
+    devices.append(note('节点身份来自采集快照，有效性见顶部状态；动态发现 card / render 编号，节点存在不代表加速已通过。温区类型来自 thermal/type，不猜测物理节点关联。'));
     root.append(devices);
   }
   function fanPanel(entries) {
@@ -2065,7 +2302,7 @@
     devices.append(visible.length ? table(['设备身份', '类型', 'governor', '当前频率', '频率范围 / 可用值', '状态 / 原因'], visible.map((d) => [d.id, text(d.kind), text(d.governor), d.kind === 'cpu' ? `${number(d.current_khz, 0)} kHz` : d.kind === 'devfreq' ? `${number(metricReading({ value: d.current_hz, unit: 'Hz' }).value)} MHz` : 'N/A', d.kind === 'cpu' ? `${number(d.min_khz, 0)}–${number(d.max_khz, 0)} kHz · 可用 ${text(d.available_frequencies)} · ${text(d.available_governors)}` : text(d.available_frequencies), `${d.readonly === false ? '运行时能力' : '只读'} · ${text(d.reason)}`])) : empty('N/A · 未提供该类参数设备清单；不代表监控节点不存在。'));
     root.append(devices);
     const tuning = panel('参数与统计开关 · 与监控隔离');
-    append(tuning, note('两线风扇没有 RPM 传感器，PWM 不证明转动；NPU 各核心、MPP 各引擎、RGA 各调度器分别展示。GPU 没有整设备 busy 来源时利用率 N/A。'), note('CPU 运行时写入仅在隔离 fixture 中可用；生产后端已在边界禁用 CPU 写入（持久恢复与板端验收未完成），网页不暴露生产 CPU 写入口。GPU / devfreq / MPP interval / Panthor profiling 写入仍只读，不更改热保护。', 'warning'), button('GPU / devfreq / MPP 写入 · 只读', null, '', true));
+    append(tuning, note('两线风扇没有 RPM 传感器，PWM 不证明转动；NPU 各核心、MPP 各引擎、RGA 各调度器分别展示。GPU 没有整设备 busy 来源时利用率 N/A。'), note('CPU 运行时写入仅在隔离 fixture 中可用；生产后端已在边界禁用 CPU 写入（持久恢复与板端验收未完成），网页不暴露生产 CPU 写入口。GPU / devfreq / MPP interval / Panthor profiling 写入仍只读，不更改热保护。', 'warning'));
     root.append(tuning);
     if (['全部', '温控'].includes(S.hardwareTab)) root.append(fanPanel(entries));
     if (['全部', 'CPU'].includes(S.hardwareTab)) root.append(cpuEditor(entries));
@@ -2150,6 +2387,11 @@
     return { managed: 'HA 受管', unknown: '未识别 · 只读' }[containerClass(c)];
   }
   function capabilities(c) { return Array.isArray(c.actions) ? c.actions : []; }
+  // Terminal targets: running containers with a backend category of managed / independent. hassio_observer
+  // runs a minimal image without /bin/sh, so `docker exec -it <id> /bin/sh` can never succeed there.
+  function terminalTargetable(c) {
+    return c?.status === 'running' && ['managed', 'independent'].includes(c.category) && c.name !== 'hassio_observer';
+  }
   function isAllowed(c, act) {
     if (dockerAvailable() !== true || S.stateError || c.disabled === true) return false;
     if (act !== 'adopt' && c.readonly === true) return false;
@@ -2242,7 +2484,7 @@
     }
     target.addEventListener('change', sync); act.addEventListener('change', sync); version.addEventListener('input', sync);
     optionControls.forEach(({ control }) => control.addEventListener('change', sync));
-    append(ha, append(node('div', 'toolbar'), field('目标', target), field('操作', act), field('Core 版本（可选）', version)), options, reason, submit, output, note('Supervisor 处于 failed / 未运行状态时，“重启”会先执行 reset-failed 再重启宿主 haos-supervisor.service；Core 操作仍须 Supervisor 与 HA CLI 可用。addon options 明确禁用：CLI 5.6.0 缺少此命令，不能绕过 CLI 注入 token / API。受管 addon / plugin 未发现正式身份与能力时仅只读，不凭容器名字推断操作。'), button('addon options · 后端未支持', null, '', true)); sync(); root.append(ha);
+    append(ha, append(node('div', 'toolbar'), field('目标', target), field('操作', act), field('Core 版本（可选）', version)), options, reason, submit, output, note('Supervisor 处于 failed / 未运行状态时，“重启”会先执行 reset-failed 再重启宿主 haos-supervisor.service；Core 操作仍须 Supervisor 与 HA CLI 可用。addon options 明确禁用：CLI 5.6.0 缺少此命令，不能绕过 CLI 注入 token / API。受管 addon / plugin 未发现正式身份与能力时仅只读，不凭容器名字推断操作。')); sync(); root.append(ha);
 
     const addons = panel('加载项（Add-ons）· 官方 HA CLI');
     const addonOut = node('div'); const addonTable = node('div'); const addonResult = node('div');
@@ -2403,7 +2645,7 @@
       finally { officialBusy = false; officialLoad.disabled = !officialAllowed(); drawOfficial(); }
     }
     append(official, note('版本直接读取官方 ha core/addons/supervisor/os info 的 version_latest；选用后仅填入上方对应更新表单，仍须经既有能力检查与二次确认。独立容器不按此处版本自动拉取可变镜像 tag，仍须本地已批准 ARM64 digest。'), append(node('div', 'toolbar'), officialLoad), officialOut, officialTable);
-    drawAddons(); syncAddon(); drawOfficial(); root.append(addons, official, storePanel(), authPanel(), recorderPanel());
+    drawAddons(); syncAddon(); drawOfficial(); root.append(addons, official, storePanel(), authPanel(), recorderPanel(), coreUpgradePanel(), supervisorChannelPanel());
     if (!S.addons.at && addonAvailable()) loadAddons();
     if (!S.official.at && officialAllowed()) loadOfficial();
   }
@@ -2554,13 +2796,121 @@
       days.disabled = busy || !allowed();
       preview.disabled = busy || !allowed() || !validDays();
       apply.disabled = busy || !allowed() || !approved;
+      analyze.disabled = reindex.disabled = busy || !allowed();
     }
     days.addEventListener('input', invalidate);
-    append(p, note('仅修改 recorder 块的 purge_keep_days（1–365 天）；内联或 !include 的 recorder 配置会被拒绝。写入后回读配置并等待 Core 运行状态确认。'), append(node('div', 'toolbar'), loadButton), summary, append(node('div', 'toolbar'), field('保留天数（1–365）', days), preview, apply), output, execution);
+    // Recorder maintenance: explicit confirm per action, result judged by PRAGMA quick_check readback.
+    const maintainOut = node('div');
+    const maintain = (action, label) => button(label, async () => {
+      if (busy || !allowed()) return;
+      const params = { action, confirm: true };
+      if (!await confirmAction(`recorder ${label} · 维护确认`, `将在 Home Assistant Core 容器内对 recorder 数据库执行 ${label}。维护期间历史写入可能短暂阻塞；该操作不可回滚；结果以 PRAGMA quick_check 为准。请先确认已有备份，结果未知时不要立即重复提交。`, params)) return;
+      busy = true; sync();
+      try {
+        const result = await runAt(maintainOut, 'recorder.maintain', params, `recorder ${label}`);
+        if (result && typeof result === 'object') {
+          const status = outcome(result);
+          maintainOut.prepend(note(status === 'unknown'
+            ? `结果未知：${text(result.reason, '维护命令未在时限内返回')}。请稍后重新读取数据库大小并核对，不要立即重复提交。`
+            : `数据库大小 ${bytesLabel(result.db_bytes_before)} → ${bytesLabel(result.db_bytes_after)} · 完整性（PRAGMA quick_check）：${result.integrity_ok === true ? '通过' : result.integrity_ok === false ? '未通过' : 'N/A · 未返回'} · 耗时 ${number(result.elapsed_seconds, 1)} 秒${text(result.db_path ? ` · ${result.db_path}` : '', '')} · ${text(result.reason, '')}`, status === 'completed' ? '' : 'warning'));
+        }
+        busy = false; await load();
+      } finally { busy = false; sync(); }
+    }, '', !allowed());
+    const analyze = maintain('analyze', '分析（ANALYZE）');
+    const reindex = maintain('reindex', '重建索引（REINDEX）');
+    append(p, note('仅修改 recorder 块的 purge_keep_days（1–365 天）；内联或 !include 的 recorder 配置会被拒绝。写入后回读配置并等待 Core 运行状态确认。'), append(node('div', 'toolbar'), loadButton), summary, append(node('div', 'toolbar'), field('保留天数（1–365）', days), preview, apply), output, execution,
+      node('h3', '', '数据库维护 · ANALYZE / REINDEX'), note('维护经官方 docker exec 在 Core 容器内执行，更新查询统计或重建索引；执行后以 PRAGMA quick_check 判定数据库完整性，管理器不会自动修复。'), append(node('div', 'actions'), analyze, reindex), maintainOut);
     sync(); if (allowed()) load();
     return p;
   }
 
+  function coreUpgradePanel() {
+    const p = panel('Core 指定版本升级 · ha core update --version'); const output = node('div');
+    const version = input('text', '', 32); version.autocomplete = 'off'; version.placeholder = '例如 2026.12.1（YYYY.M.N，不含 beta 后缀）';
+    const reason = node('p', 'small muted');
+    let busy = false;
+    const allowed = () => !!S.csrf && S.authenticated && !S.stateError && !!serviceMatch('core') && serviceMatch('core').disabled !== true && serviceMatch('core').readonly !== true;
+    const valid = () => UPGRADE_VERSION.test(version.value.trim());
+    const upgrade = button('升级到指定版本', async () => {
+      if (busy || !allowed() || !valid()) { sync(); return; }
+      const params = { version: version.value.trim(), confirm: true };
+      if (!await confirmAction('Core 指定版本升级 · 高风险确认', `将调用官方 ha core update --version ${params.version}。升级前管理器自动创建仅含 HA 配置目录的备份；Core 数据库迁移不可逆，管理器不提供自动降级，目标版本不高于当前版本时后端会拒绝。升级会重启 Home Assistant Core，最长等待约 270 秒回读版本与健康状态；超时表示结果未知，Supervisor 可能仍在后台安装，请稍后重新读取版本，不要重复提交。`, params)) return;
+      if (!allowed() || !valid() || params.version !== version.value.trim()) { sync(); return; }
+      busy = true; sync();
+      try {
+        const result = await runAt(output, 'core.upgrade', params, 'Core 指定版本升级');
+        if (result && typeof result === 'object') {
+          const status = outcome(result);
+          output.prepend(note(status === 'unknown'
+            ? `结果未知：${text(result.reason, '升级请求未得到确认')}。请稍后重新读取 Core 版本与 Supervisor 后台任务，不要重复提交。`
+            : status === 'completed'
+              ? `Core ${text(result.version_before, 'N/A')} → ${text(result.version, 'N/A')} · 容器状态 ${text(result.status, 'N/A')} · 耗时 ${number(result.elapsed_seconds, 1)} 秒。${text(result.reason, '')}`
+              : status === 'failed' && result.status === 'timeout'
+                ? `结果未知：${text(result.reason, '回读超时')}。当前回读版本 ${text(result.version, 'N/A')}，目标 ${text(result.target, 'N/A')}；Supervisor 可能仍在后台安装，不要重复提交。`
+                : `升级未完成：${text(result.reason, '后端未说明原因')}。${result.version ? `回读版本 ${text(result.version)}。` : ''}`, status === 'completed' ? '' : 'warning'));
+        }
+      } finally { busy = false; sync(); }
+    }, 'danger-button', true);
+    function sync() {
+      upgrade.disabled = busy || !allowed() || !valid();
+      version.disabled = busy || !allowed();
+      reason.textContent = !serviceMatch('core') ? '不可用：宿主快照未提供 Core 组件状态。' : !allowed() ? '不可用：Core 组件只读或会话未授权。' : version.value.trim() && !valid() ? '版本格式无效：须为 YYYY.M.N，例如 2026.12.1（指定版本升级不接受 beta 后缀）。' : '仅允许升级到高于当前版本的正式版本；数据库迁移不可逆，不提供自动降级。升级前自动备份 HA 配置目录。';
+    }
+    version.addEventListener('input', sync);
+    append(p, note('指定版本升级走官方 ha core update --version；后端先自动备份，再提交升级并回读版本、容器运行与健康状态。升级前请确认已有完整备份。', 'warning'), append(node('div', 'toolbar'), field('目标 Core 版本（YYYY.M.N）', version), upgrade), reason, output);
+    sync(); return p;
+  }
+  function supervisorChannelPanel() {
+    const p = panel('Supervisor 更新通道 · ha supervisor options --channel'); const output = node('div'); const listing = node('div');
+    const channel = select([['', '读取后选择通道']]);
+    let busy = false;
+    const allowed = () => !!S.csrf && S.authenticated && !S.stateError;
+    const current = () => text(obj(S.channels.result).current, '');
+    const descriptions = () => list(obj(S.channels.result).channels);
+    const draw = () => {
+      listing.replaceChildren();
+      if (S.channels.error) listing.append(note(S.channels.error, 'danger'));
+      const r = obj(S.channels.result);
+      if (r.ok === true) {
+        listing.append(kv([['当前通道', current() || 'N/A'], ['读取时间', S.channels.at ? time(S.channels.at) : 'N/A']]));
+        listing.append(table(['通道', '说明'], descriptions().map((row) => [row.name === current() ? `${text(row.name)}（当前）` : text(row.name), text(row.description)])));
+      } else if (!S.channels.error) listing.append(empty('尚未读取 Supervisor 更新通道。'));
+      const names = descriptions().map((row) => row.name).filter((name) => typeof name === 'string');
+      const chosen = channel.value;
+      channel.replaceChildren(node('option', '', names.length ? '选择目标通道' : '读取后可选择通道'), ...names.map((name) => { const o = node('option', '', name); o.value = name; return o; }));
+      if (names.includes(chosen)) channel.value = chosen;
+      if (r.reason) listing.append(note(`说明：${text(r.reason)}`));
+    };
+    const load = async () => {
+      if (busy || !allowed()) return;
+      busy = true; sync();
+      try { await quietRead(S.channels, 'supervisor.channels', 'Supervisor 更新通道'); } finally { busy = false; sync(); draw(); }
+    };
+    const refresh = button('读取当前通道', load, 'small-button');
+    const apply = button('切换', async () => {
+      if (busy || !allowed() || !channel.value || channel.value === current()) { sync(); return; }
+      const params = { channel: channel.value, confirm: true };
+      if (!await confirmAction(`切换 Supervisor 更新通道为 ${params.channel} · 高风险确认`, `将调用官方 ha supervisor options --channel=${params.channel}（当前 ${current() || '未知'}）。该设置改变 Supervisor 自身的更新来源（并影响加载项与系统更新列表中出现的版本），不改变 Home Assistant Core 的更新渠道。切换后可能出现测试 / 开发版本；回读不一致时后端会尝试恢复原通道。请确认了解影响，结果未知时不要连续重复提交。`, params)) return;
+      if (!allowed() || channel.value !== params.channel) { sync(); return; }
+      busy = true; sync();
+      try {
+        const result = await runAt(output, 'supervisor.channel', params, `Supervisor 通道切换 · ${params.channel}`);
+        if (result && typeof result === 'object' && result.ok !== true && 'channel_before' in result) {
+          output.prepend(note(`切换未成功：${text(result.reason, '回读不一致')}。恢复原通道（${text(result.channel_before)}）：${result.restored === true ? '已确认恢复' : result.restored === false ? '恢复未获确认，请人工核对' : '结果未知，请人工核对'}。`, 'warning'));
+        }
+      } finally { busy = false; sync(); await load(); }
+    }, 'danger-button', true);
+    function sync() {
+      refresh.disabled = busy || !allowed();
+      channel.disabled = busy || !allowed();
+      apply.disabled = busy || !allowed() || !channel.value || channel.value === current();
+    }
+    channel.addEventListener('change', sync);
+    append(p, note('通道决定 Supervisor 自身的更新来源，并影响加载项与系统更新列表中出现的版本；不改变 Core 的更新渠道。管理器内 Supervisor 更新仍仅允许在 stable 通道执行。', 'warning'), append(node('div', 'toolbar'), refresh), listing, append(node('div', 'toolbar'), field('目标通道', channel), apply), output);
+    sync(); draw(); if (!S.channels.at && allowed()) load();
+    return p;
+  }
   function renderContainerDetail(destination, c) {
     const kind = containerClass(c); const id = text(c.id, '');
     const p = panel(`${text(c.name || c.id)} · ${classificationLabel(c)}`, button('关闭详情', () => { destination.replaceChildren(); S.selectedContainer = ''; }));
@@ -2575,17 +2925,23 @@
       }
       inspect.disabled = dockerAvailable() === false || !S.csrf;
     }, '', dockerAvailable() === false || !S.csrf);
-    const actions = node('div', 'actions'); append(actions, inspect, button('容器日志 · 后端来源未支持', null, '', true), button('选择此终端目标', () => { S.terminal.target = id; location.hash = '#terminal'; }, '', c.status !== 'running' || !['managed', 'independent'].includes(c.category)));
-    p.append(note('日志来源只支持固定宿主 / HA 服务；本合同不支持 container:ID。'));
-    ['start', 'stop', 'restart'].forEach((act) => {
-      const labels = { start: '启动', stop: '停止', restart: '重启' };
-      const allowed = kind === 'independent' && isAllowed(c, act) && !!S.csrf;
-      const b = button(labels[act], async () => {
-        b.disabled = true;
-        await runAt(output, 'container.action', { id, action: act }, `容器${labels[act]}`, `目标 ${id}。${labels[act]}可能中断应用；请核对独立身份和持久数据。`);
-        b.disabled = !allowed;
-      }, act === 'stop' ? 'danger-button' : '', !allowed); actions.append(b);
-    });
+    const actions = node('div', 'actions');
+    append(actions, inspect, button('选择此终端目标', () => { S.terminal.target = id; location.hash = '#terminal'; }, '', !terminalTargetable(c)));
+    p.append(note('本管理器不提供 container:ID 容器日志；Core / Supervisor 日志请到「日志与诊断」按来源查看。'));
+    // Lifecycle buttons exist only for adopted independent containers the backend allows. Managed / unknown
+    // containers get an explicit explanation in place of permanently disabled buttons.
+    if (kind === 'independent') {
+      ['start', 'stop', 'restart'].forEach((act) => {
+        const labels = { start: '启动', stop: '停止', restart: '重启' };
+        const allowed = () => isAllowed(c, act) && !!S.csrf;
+        if (!allowed()) return;
+        const b = button(labels[act], async () => {
+          b.disabled = true;
+          await runAt(output, 'container.action', { id, action: act }, `容器${labels[act]}`, `目标 ${id}。${labels[act]}可能中断应用；请核对独立身份和持久数据。`);
+          b.disabled = !allowed();
+        }, act === 'stop' ? 'danger-button' : ''); actions.append(b);
+      });
+    } else actions.append(node('span', 'muted', kind === 'managed' ? 'HA 受管容器由 Supervisor 管理，请在 HA 中操作' : '未识别容器为只读；明确接管为独立容器后才提供启动 / 停止 / 重启'));
     p.append(actions);
     if (kind !== 'independent') p.append(note(kind === 'managed' ? 'HA 受管容器仅通过 HA / Supervisor 支持操作；不露任意 env 编辑或 Docker 重建。' : '未知身份只读。接管需后端明确授权并重新核验受管清单；不依赖名字 / labels。', 'warning'));
     if (kind === 'unknown' || (kind === 'independent' && c.classification !== 'adopted')) {
@@ -2668,13 +3024,22 @@
     p.append(form); syncRollback(); return p;
   }
 
+  // Items of a disk.preview / images.preview / disk.scan answer: one row per reclaimable object.
+  const CLEANUP_TYPES = { build_cache: '构建缓存', dangling_image: '悬空镜像（无标签）', unused_image: '未被容器引用的镜像', stopped_container: '已停止的已接管容器' };
+  function cleanupItems(items) {
+    return table(['类型', '对象', '大小', '共享层', '可回收'], list(items).map((item) => [
+      text(CLEANUP_TYPES[item.type] || item.type, item.type),
+      item.type === 'build_cache' ? 'buildkit' : `${list(item.tags).join(', ') || '（无标签）'}${item.tags?.length ? ' · ' : ''}${text(item.id)}`,
+      bytesLabel(item.size_bytes), bytesLabel(item.shared_bytes), bytesLabel(item.reclaimable_bytes)
+    ]), '预览返回的清理对象');
+  }
   function renderDisks(root) {
     const p = panel('磁盘 / 分区 / 挂载');
     const entries = Array.isArray(S.state?.disks) ? S.state.disks : [];
-    p.append(entries.length ? table(['设备标识', '挂载点', '容量 / 可用', 'inode（后端字段 / 数量）', '保护 / 原因'], entries.map((d) => {
-      const inodes = Object.entries(d).filter(([key]) => /inode/i.test(key));
-      return [d.id, d.mount, `${bytesLabel(d.total_bytes)} / ${bytesLabel(d.free_bytes)}`, inodes.length ? inodes.map(([key, value]) => `${key}: ${typeof value === 'number' && Number.isFinite(value) && value >= 0 ? number(value, 0) : 'N/A · 未提供有效数值'}`).join(' · ') : 'N/A · 当前快照未提供 inode 采样', text(d.reason, '文件系统只读；不提供格式化或卷删除')];
-    })) : empty('N/A · 未提供挂载数据，不推测容量或健康状态。'));
+    // Backend disks(): {id, mount, total_bytes, free_bytes, used_bytes, used_percent, readonly, reason}; no inode sampling exists.
+    p.append(entries.length ? table(['设备标识', '挂载点', '容量 / 可用', '保护 / 原因'], entries.map((d) => [
+      d.id, d.mount, `${bytesLabel(d.total_bytes)} / ${bytesLabel(d.free_bytes)}`, text(d.reason, '文件系统只读；不提供格式化或卷删除')]
+    )) : empty('N/A · 未提供挂载数据，不推测容量或健康状态。'));
     const official = panel('官方 swap / 数据盘只读汇总');
     const officialOut = node('div');
     const officialLoad = button('读取官方存储信息', async () => {
@@ -2691,7 +3056,6 @@
     }, 'primary');
     official.append(note('官方 swap / 数据盘状态与本地 statvfs 容量相互独立；任一来源不可用按 N/A 降级。'), append(node('div', 'toolbar'), officialLoad), officialOut);
     root.append(p, official);
-    const occupancy = panel('占用分类 / SMART'); occupancy.append(note('N/A · 后端快照未提供占用分类或 SMART 健康数据；容量与 inode 仅按实际返回字段展示，不推断磁盘健康。')); root.append(occupancy);
     const clean = panel('安全清理 · 选择明确 ID → 预览 → 确认');
     clean.append(note('仅已接管且停止的独立容器。后端 disk.preview 要求 1–32 个明确完整 ID；空数组不是发现候选接口。预览返回的 ids / token 才是可执行范围，不删除卷、镜像、日志、HA 数据或回退资产。', 'warning'));
     const output = node('div'); const candidates = node('div'); const execution = node('div');
@@ -2718,6 +3082,7 @@
       approved = allowed ? { token: result.token, ids: result.ids.slice(), expires: Date.now() + result.ttl * 1000 } : null;
       apply.disabled = !approved || !S.csrf;
       output.prepend(note(allowed ? `后端已核验 ${result.ids.length} 个固定对象 · 预计 ${bytesLabel(result.estimated_bytes)} · 有效 ${result.ttl} 秒。选择改变必须重新预览。` : `清理禁用：${text(result.reason, '预览未返回有效 token / ids / ttl')}`, allowed ? '' : 'warning'));
+      if (allowed && list(result.items).length) output.prepend(cleanupItems(result.items));
     }, 'primary', true);
     function invalidate() {
       approved = null; apply.disabled = true;
@@ -2734,7 +3099,72 @@
     });
     candidates.append(rows.length ? table(['选择', '对象', '完整 ID', '状态', '保护 / 原因'], rows) : empty('没有容器快照候选，不生成示例对象。'));
     append(clean, candidates, preview, output, append(node('div', 'actions'), apply), execution); root.append(clean);
-    root.append(imagesCleanupPanel(), journalPanel());
+    root.append(imagesCleanupPanel(), journalPanel(), dockerPrunePanel());
+  }
+
+  function dockerPrunePanel() {
+    const p = panel('Docker 构建缓存与未引用镜像 · 扫描 → 确认清理');
+    const summary = node('div'); const items = node('div'); const out = node('div'); const execution = node('div');
+    let scan = null; let approved = null; let busy = false;
+    const allowed = () => !!S.csrf && S.authenticated && !S.stateError && dockerAvailable() === true;
+    const labels = { build_cache: '构建缓存', dangling_image: '悬空镜像（无标签）', unused_image: '未被容器引用的镜像' };
+    const draw = () => {
+      items.replaceChildren(); summary.replaceChildren();
+      if (!scan) { items.append(empty('尚未扫描可回收空间。')); return; }
+      const rows = list(scan.items).map((item) => [
+        text(labels[item.type] || item.type),
+        item.type === 'build_cache' ? `buildkit · ${number(item.count, 0)} 条缓存记录` : `${list(item.tags).join(', ') || '（无标签）'} · ${text(item.id)}`,
+        bytesLabel(item.size_bytes), bytesLabel(item.shared_bytes), bytesLabel(item.reclaimable_bytes)
+      ]);
+      items.append(rows.length ? table(['类型', '对象', '大小', '共享层', '可回收'], rows) : empty('本次扫描未发现可回收的构建缓存或未引用镜像。'));
+      const usage = obj(scan.usage);
+      summary.append(kv([
+        ['预计可回收合计', bytesLabel(scan.estimated_bytes)],
+        ['docker system df · 镜像层占用', bytesLabel(usage.layers_bytes)],
+        ['docker system df · 构建缓存占用', bytesLabel(usage.build_cache_bytes)],
+        ['受保护对象（不清理）', `${number(list(scan.protected).length, 0)} 个`]
+      ]));
+      if (list(scan.protected).length) summary.append(table(['受保护镜像', '标签', '大小', '保护原因'], list(scan.protected).slice(0, 16).map((row) => [text(row.id), list(row.tags).join(', ') || '（无标签）', bytesLabel(row.size_bytes), text(row.reason)])));
+      summary.append(note(text(scan.scope, '构建缓存、悬空镜像与未引用镜像；不含容器、卷与日志；删除不可回滚。')));
+    };
+    const scanButton = button('扫描可回收空间', async () => {
+      if (busy || !allowed()) return;
+      approved = null; busy = true; sync();
+      const result = await runAt(out, 'disk.scan', {}, 'Docker 可回收空间扫描');
+      busy = false;
+      scan = result?.ok === true && validToken(result.token) && typeof result.ttl === 'number' && result.ttl > 0 && Array.isArray(result.items) ? result : null;
+      approved = scan ? { token: scan.token, expires: Date.now() + scan.ttl * 1000 } : null;
+      if (scan) out.prepend(note(`扫描完成 · 预计可回收 ${bytesLabel(scan.estimated_bytes)} · 清理预览有效 ${scan.ttl} 秒，过期须重新扫描。`));
+      draw(); sync();
+    }, 'primary');
+    const clean = button('清理构建缓存与未引用镜像', async () => {
+      if (!approved || Date.now() >= approved.expires || !scan) { invalidate(); return; }
+      const params = { token: approved.token, confirm: true };
+      if (!await confirmAction('Docker 构建缓存与未引用镜像清理 · 高风险确认', `将删除本次扫描列出的 ${list(scan.items).length} 项对象（预计可回收 ${bytesLabel(scan.estimated_bytes)}）。正在被容器使用的镜像、HA 系统镜像、本地已批准 digest 与回退事务镜像受保护，不会被清理；不含容器、卷与日志。删除不可回滚，未引用镜像如需使用须重新拉取。执行结果未知时不要自动重复提交。`, params)) return;
+      if (!approved || Date.now() >= approved.expires) { invalidate(); return; }
+      approved = null; busy = true; sync();
+      try {
+        const result = await runAt(execution, 'disk.prune', params, 'Docker 构建缓存与未引用镜像清理');
+        if (result && typeof result === 'object') {
+          const status = outcome(result);
+          const before = obj(result.usage_before); const after = obj(result.usage_after);
+          execution.prepend(note(status === 'unknown'
+            ? `结果未知：已处理 ${list(result.removed).length} 项，但 ${text(result.reason, 'docker system df 回读失败')}。实际释放量未知，请重新扫描核对，不要立即重复清理。`
+            : status === 'completed'
+              ? `已清理 ${list(result.removed).length} 项 · 实际释放 ${bytesLabel(result.freed_bytes)} · 构建缓存回收 ${bytesLabel(result.cache_reclaimed_bytes)}。镜像层占用 ${bytesLabel(before.layers_bytes)} → ${bytesLabel(after.layers_bytes)}，构建缓存 ${bytesLabel(before.build_cache_bytes)} → ${bytesLabel(after.build_cache_bytes)}。`
+              : `清理未全部完成：已处理 ${list(result.removed).length} 项 · ${text(result.reason, '后端未说明原因')}。请重新扫描核对。`, status === 'completed' ? '' : 'warning'));
+        }
+      } finally { busy = false; sync(); }
+      scan = null; draw();
+    }, 'danger-button', true);
+    function invalidate() { approved = null; out.replaceChildren(note('扫描已过期，必须重新扫描后才能清理。')); sync(); }
+    function sync() {
+      scanButton.disabled = busy || !allowed();
+      clean.disabled = busy || !allowed() || !approved;
+    }
+    append(p, note('扫描只读取 docker system df 与镜像清单并生成 30 秒有效的清理预览；清理仅作用于预览列出的对象，执行时再次核验保护与指纹，目标变化即拒绝。', 'warning'), append(node('div', 'toolbar'), scanButton), summary, items, out, append(node('div', 'actions'), clean), execution);
+    sync(); draw(); if (allowed()) scanButton.click();
+    return p;
   }
 
   function imagesCleanupPanel() {
@@ -2784,6 +3214,7 @@
       if (result?.ok === true && validToken(result.token) && Array.isArray(result.ids) && JSON.stringify(result.ids) === JSON.stringify(ids) && typeof result.ttl === 'number' && result.ttl > 0) {
         approved = { token: result.token, ids: result.ids.slice(), expires: Date.now() + result.ttl * 1000 };
         out.prepend(note(`后端已核验 ${result.ids.length} 个镜像 · 预计释放 ${bytesLabel(result.estimated_bytes)} · 有效 ${result.ttl} 秒。选择改变必须重新预览。`));
+        if (list(result.items).length) out.prepend(cleanupItems(result.items));
       }
       sync();
     }, 'primary', true);
@@ -3000,7 +3431,6 @@
     append(layout, sources, work); p.append(layout); root.append(p);
     const diagnostic = panel('诊断上下文', link('主动进入独立终端 →', 'terminal'));
     diagnostic.append(note('终端默认关闭。HA / Docker 故障只降级对应来源，保留宿主 journal、内核与宿主终端；不自动安装 shell、启动容器或维修。'));
-    if (dockerAvailable() === false && /container:/.test(S.logs.source)) diagnostic.append(note('Docker 不可达，容器日志可能无法读取。请选择宿主 journal / Docker 服务日志。', 'warning'));
     root.append(diagnostic, diagnosticsPanel()); updateLogDisplay(); if (!S.logs.paused) readLogs();
   }
   async function readLogs(manual = false) {
@@ -3079,8 +3509,10 @@
   function renderTerminal(root) {
     const t = S.terminal; const p = panel('授权终端会话');
     const options = [['host', '宿主 · ROOT']];
-    list(S.state?.containers).forEach((c) => { if (c.id) options.push([String(c.id), `${text(c.name || c.id)} · 容器`]); });
-    if (t.target && !options.some(([id]) => id === t.target)) options.push([t.target, `${t.target} · 状态未知`]);
+    list(S.state?.containers).forEach((c) => { if (terminalTargetable(c)) options.push([String(c.id), `${text(c.name || c.id)} · 容器`]); });
+    // Only eligible targets are listed (no "状态未知" placeholder); a stale selection falls back to host.
+    const dropped = t.target && t.target !== 'host' && !options.some(([id]) => id === t.target) ? t.target : '';
+    if (dropped) t.target = 'host';
     const target = select(options, t.target || 'host'); target.id = 'terminal-target';
     const permission = node('div', 'terminal-permission'); permission.id = 'terminal-permission';
     const password = input('password', '', 1024); password.autocomplete = 'off'; password.id = 'terminal-password'; password.required = !S.demo;
@@ -3101,7 +3533,7 @@
       permission.textContent = target.value === 'host' ? 'ROOT / 宿主 · 任意 root 命令不受普通参数白名单保护。仅 HTTP / WS 本地访问，单独重新认证；默认不录入终端输出。' : `容器 / ${target.value} · 权限由容器配置决定；无 shell、停止或引擎失效时不能连接。不自动启动 / 安装。`;
       password.value = ''; check.checked = false;
       const c = list(S.state?.containers).find((v) => String(v.id) === target.value);
-      const blocked = target.value !== 'host' && (dockerAvailable() !== true || c?.status !== 'running' || !['managed', 'independent'].includes(c?.category));
+      const blocked = target.value !== 'host' && (dockerAvailable() !== true || !terminalTargetable(c));
       const available = typeof window.Terminal === 'function' && typeof window.FitAddon?.FitAddon === 'function';
       connect.disabled = blocked || !available || !!t.unavailable || !S.csrf || t.connecting || !!t.ws;
       if ($('terminal-retry')) $('terminal-retry').hidden = !t.unavailable || S.demo;
@@ -3128,9 +3560,15 @@
     });
     append(form, append(node('div', 'form-grid'), field('明确选择目标', target), S.demo ? note('隔离演示无需输入凭据；PTY 是否可用由演示后端明确返回。') : field('重新输入管理员密码（不自动填写）', password)), label, connect);
     append(p, permission, form, status, append(node('div', 'toolbar'), exitFocus, close, retry, int, term), viewport, note('终端不自动录制输入输出。Shift+Tab 可离开终端输入，或使用上方“移出终端焦点”；无全局快捷键抢占 PTY 按键。离开此页会关闭当前连接，不自动重放命令。'));
+    if (dropped) p.append(note(`先前选择的终端目标 ${text(dropped)} 已不在可选列表（容器已停止、身份未识别或没有 shell），已改回宿主；请重新明确选择目标。`, 'warning'));
     root.append(p); updateTarget(); updateTerminalControls();
     loadTerminalResources().then(() => { if (S.page === 'terminal' && target.isConnected && !t.ws && !t.connecting) { updateTarget(); updateTerminalControls(); } });
   }
+  const TERMINAL_RESUME_WINDOW = 50000;
+  const TERMINAL_RESUME_INTERVAL = 1000;
+  const TERMINAL_RESIZE_DELAY = 200;
+  const TERMINAL_RESUME_GONE = '连接中断，正在尝试接回会话…';
+  const TERMINAL_RESUME_FAILED = '会话无法接回，请重新输入密码授权';
   function startTerminal(ticket, target, generation) {
     const t = S.terminal;
     try {
@@ -3143,43 +3581,85 @@
         return true;
       });
       $('terminal-viewport').replaceChildren(); t.term.open($('terminal-viewport')); t.fit.fit();
-      const url = new URL('/api/terminal', location.href); url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      // Ticket is sent once in the first frame. Never put it in URL, DOM, storage or task records.
-      const ws = new WebSocket(url.href); t.ws = ws; t.target = target;
-      ws.addEventListener('open', () => {
-        if (generation !== t.generation || !S.authenticated) { ws.close(); return; }
-        ws.send(JSON.stringify({ ticket })); ticket = '';
-        $('terminal-status').textContent = 'WebSocket 已连接，等待后端 ready；尚未声明 PTY 可用。';
-      });
-      ws.addEventListener('message', (event) => {
-        if (generation !== t.generation) return;
-        if (typeof event.data !== 'string' || event.data.length > MAX_TEXT) { closeTerminal('终端帧无效或超过 256 KiB，连接已关闭。'); return; }
-        let message;
-        try { message = JSON.parse(event.data); } catch { closeTerminal('终端协议无法解析，连接已关闭。'); return; }
-        if (message.type === 'ready') {
-          t.ready = true; t.connecting = false;
-          $('terminal-status').textContent = `真实 PTY 就绪 · ${target === 'host' ? 'ROOT / 宿主' : `容器 / ${target}`}`;
-          $('session-terminal').hidden = false; $('session-terminal').textContent = `终端已授权 · ${target === 'host' ? 'ROOT / 宿主' : target} · 任意目标权限命令；离页关闭，不自动重连。`;
-          fitTerminal(); updateTerminalControls(); t.term.focus(); announce('终端已就绪；请核对目标权限。');
-        } else if (message.type === 'output' && typeof message.data === 'string') {
-          if (message.data.length > MAX_TEXT || t.outputPending + message.data.length > 1048576) { closeTerminal('终端输出背压超过 1 MiB，已关闭连接防止积压。'); return; }
-          const size = message.data.length; t.outputPending += size;
-          t.term.write(message.data, () => { if (generation === t.generation) t.outputPending = Math.max(0, t.outputPending - size); });
-        } else if (message.type === 'closed') {
-          closeTerminal(`后端结束会话：${text(message.reason, '未提供 PTY 回收原因；请核对审计')}`, true);
-        } else { closeTerminal('收到未支持的终端帧，已关闭连接。'); }
-      });
-      ws.addEventListener('error', () => { if (generation === t.generation && $('terminal-status')) $('terminal-status').textContent = '终端连接错误；不会自动重连。请核对后端会话。'; });
-      ws.addEventListener('close', (event) => {
-        if (generation === t.generation) closeTerminal(`连接结束（${event.code}）。${event.reason ? text(event.reason) : '未收到后端 PTY 回收确认；不会自动重连。'}`);
-      });
+      t.target = target; t.resizeSent = '';
       t.disposables.push(t.term.onData((data) => {
         if (data.length > 16384) { announce('单次终端输入超过 16 KiB，已拒绝。'); return; }
         sendTerminal({ type: 'input', data });
       }));
       t.observer = new ResizeObserver(fitTerminal); t.observer.observe($('terminal-viewport'));
-      updateTerminalControls();
+      openTerminalSocket(ticket, generation, false);
     } catch (error) { closeTerminal(`终端初始化失败：${error.message}`); }
+  }
+  // 首次授权与断线接回共用同一条 WS：仅第一帧的票据来源不同（授权票据 / resume 票据）。
+  function openTerminalSocket(ticket, generation, resuming) {
+    const t = S.terminal; const target = t.target;
+    const url = new URL('/api/terminal', location.href); url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    // Ticket is sent once in the first frame. Never put it in URL, DOM, storage or task records.
+    const ws = new WebSocket(url.href); t.ws = ws;
+    ws.addEventListener('open', () => {
+      if (generation !== t.generation || !S.authenticated) { ws.close(); return; }
+      ws.send(JSON.stringify({ ticket })); ticket = '';
+      $('terminal-status').textContent = resuming ? TERMINAL_RESUME_GONE : 'WebSocket 已连接，等待后端 ready；尚未声明 PTY 可用。';
+    });
+    ws.addEventListener('message', (event) => {
+      if (generation !== t.generation) return;
+      if (typeof event.data !== 'string' || event.data.length > MAX_TEXT) { closeTerminal('终端帧无效或超过 256 KiB，连接已关闭。'); return; }
+      let message;
+      try { message = JSON.parse(event.data); } catch { closeTerminal('终端协议无法解析，连接已关闭。'); return; }
+      if (message.type === 'attached') {
+        // 每次成功连接（含接回）都会带来新的 resume 票据，始终以最新一帧为准。
+        t.resume = typeof message.resume === 'string' && message.resume && message.resume.length <= 8192 ? message.resume : '';
+        if (resuming) {
+          // 接回的 PTY 已存在，后端不会重发 ready；attached 即表示接回成功。
+          t.ready = true; t.connecting = false; clearInterval(t.resumeTimer); t.resumeTimer = 0;
+          $('terminal-status').textContent = `真实 PTY 就绪 · ${target === 'host' ? 'ROOT / 宿主' : `容器 / ${target}`}`;
+          announce('终端会话已接回。');
+        }
+        // 接回后的 PTY 可能保留旧尺寸：attach 之后强制重发一次当前尺寸。
+        sendTerminalResize(true); updateTerminalControls();
+      } else if (message.type === 'ready') {
+        t.ready = true; t.connecting = false;
+        $('terminal-status').textContent = `真实 PTY 就绪 · ${target === 'host' ? 'ROOT / 宿主' : `容器 / ${target}`}`;
+        $('session-terminal').hidden = false; $('session-terminal').textContent = `终端已授权 · ${target === 'host' ? 'ROOT / 宿主' : target} · 任意目标权限命令；离页关闭；断线仅限时接回。`;
+        fitTerminal(); updateTerminalControls(); t.term?.focus(); announce('终端已就绪；请核对目标权限。');
+      } else if (message.type === 'output' && typeof message.data === 'string') {
+        if (message.data.length > MAX_TEXT || t.outputPending + message.data.length > 1048576) { closeTerminal('终端输出背压超过 1 MiB，已关闭连接防止积压。'); return; }
+        const size = message.data.length; t.outputPending += size;
+        t.term?.write(message.data, () => { if (generation === t.generation) t.outputPending = Math.max(0, t.outputPending - size); });
+      } else if (message.type === 'closed') {
+        closeTerminal(`后端结束会话：${text(message.reason, '未提供 PTY 回收原因；请核对审计')}`, true);
+      } else { closeTerminal('收到未支持的终端帧，已关闭连接。'); }
+    });
+    ws.addEventListener('error', () => { if (generation === t.generation && $('terminal-status') && !resuming) $('terminal-status').textContent = '终端连接错误；请核对后端会话。'; });
+    ws.addEventListener('close', (event) => {
+      // closeTerminal 会先递增 generation，因此走到这里的一律不是前端主动关闭。
+      if (generation !== t.generation) return;
+      if (!resuming) t.resumeAt = Date.now();
+      const remaining = TERMINAL_RESUME_WINDOW - (Date.now() - t.resumeAt);
+      // 1008 表示后端拒绝接回（票据已用 / 过期 / 会话失效），不再重试。
+      if (t.resume && event.code !== 1008 && remaining > 0) scheduleTerminalResume(event.code, remaining);
+      else closeTerminal(`${resuming || t.resume ? `${TERMINAL_RESUME_FAILED}；` : ''}连接结束（${event.code}）。${event.reason ? text(event.reason) : '未收到后端 PTY 回收确认；不会自动重连。'}`, resuming);
+    });
+  }
+  // 断线接回：每秒重试一次，直到 50 秒窗口结束；终端画面保留，期间不发送输入。
+  function scheduleTerminalResume(code, remaining) {
+    const t = S.terminal; const generation = t.generation;
+    const ws = t.ws; t.ws = null; t.ready = false; t.connecting = true;
+    if (ws && ws.readyState < WebSocket.CLOSING) ws.close(1000, 'client closed');
+    $('terminal-status').textContent = `${TERMINAL_RESUME_GONE}（${code}，剩余 ${Math.ceil(remaining / 1000)} 秒）`;
+    updateTerminalControls();
+    clearInterval(t.resumeTimer); t.resumeTimer = setInterval(() => {
+      if (generation !== t.generation || !t.resume || !S.authenticated) { stopTerminalResume(); return; }
+      const left = TERMINAL_RESUME_WINDOW - (Date.now() - t.resumeAt);
+      if (left <= 0) { closeTerminal(`${TERMINAL_RESUME_FAILED}；接回窗口已到（${TERMINAL_RESUME_WINDOW / 1000} 秒）。`); return; }
+      if (t.ws && t.ws.readyState < WebSocket.CLOSING) return;
+      openTerminalSocket(t.resume, generation, true);
+    }, TERMINAL_RESUME_INTERVAL);
+  }
+  function stopTerminalResume() {
+    const t = S.terminal; clearInterval(t.resumeTimer); t.resumeTimer = 0;
+    const ws = t.ws; t.ws = null; if (ws && ws.readyState < WebSocket.CLOSING) ws.close(1000, 'client closed');
+    t.resume = '';
   }
   function sendTerminal(frame) {
     const t = S.terminal;
@@ -3187,14 +3667,30 @@
     if (t.ws.bufferedAmount > MAX_TEXT) { closeTerminal('终端发送缓冲超过 256 KiB，已关闭；不重放积压输入。'); return false; }
     t.ws.send(JSON.stringify(frame)); return true;
   }
+  // 只有尺寸与上次已发送的不同（或强制）时才发送 resize。
+  function sendTerminalResize(force = false) {
+    const t = S.terminal;
+    const cols = Math.min(400, Math.max(2, t.term?.cols || 0)); const rows = Math.min(200, Math.max(1, t.term?.rows || 0));
+    if (!t.term || cols < 2 || rows < 1) return;
+    const size = `${cols}x${rows}`;
+    if (!force && size === t.resizeSent) return;
+    if (sendTerminal({ type: 'resize', cols, rows })) t.resizeSent = size;
+  }
   function fitTerminal() {
     const t = S.terminal;
     if (!t.term || !t.fit || !$('terminal-viewport')) return;
-    try { t.fit.fit(); if (t.ready) sendTerminal({ type: 'resize', cols: Math.min(400, Math.max(2, t.term.cols)), rows: Math.min(200, Math.max(1, t.term.rows)) }); }
+    try {
+      t.fit.fit();
+      // 连续变化时用定时器合并，最多每 200 毫秒发送一次。
+      if (t.resizeTimer) return;
+      t.resizeTimer = setTimeout(() => { t.resizeTimer = 0; if (t.ready) sendTerminalResize(); }, TERMINAL_RESIZE_DELAY);
+    }
     catch { if ($('terminal-status')) $('terminal-status').textContent = '终端尺寸适配失败；请关闭后手动重新授权，不自动新建。'; }
   }
   function closeTerminal(reason, backendClosed = false) {
     const t = S.terminal; t.generation++; t.ready = false; t.connecting = false;
+    clearInterval(t.resumeTimer); t.resumeTimer = 0; t.resume = ''; t.resumeAt = 0;
+    clearTimeout(t.resizeTimer); t.resizeTimer = 0; t.resizeSent = '';
     t.observer?.disconnect(); t.observer = null;
     t.disposables.forEach((d) => d.dispose()); t.disposables = [];
     const ws = t.ws; t.ws = null;
@@ -3214,7 +3710,7 @@
     if ($('terminal-connect')) {
       const target = $('terminal-target')?.value || t.target;
       const c = list(S.state?.containers).find((v) => String(v.id) === target);
-      const blocked = target !== 'host' && (dockerAvailable() !== true || c?.status !== 'running' || !['managed', 'independent'].includes(c?.category));
+      const blocked = target !== 'host' && (dockerAvailable() !== true || !terminalTargetable(c));
       const available = typeof window.Terminal === 'function' && typeof window.FitAddon?.FitAddon === 'function';
       $('terminal-connect').disabled = blocked || !available || !!t.ws || t.connecting || !!t.unavailable || !S.csrf;
     }
@@ -3223,7 +3719,8 @@
   function renderSettings(root) {
     const settings = obj(S.state?.settings); const manager = obj(settings.manager);
     const p = panel('管理器与会话');
-    p.append(kv([['管理器版本', settings.version || settings.manager_version], ['登录身份', manager.username || settings.username || settings.account || (S.demo ? '隔离演示账号' : '独立管理员 · 未提供名称')], ['会话期限', settings.session_expires || settings.session_timeout], ['监听', manager.listen || settings.listen || settings.listen_address || '全部网卡 (0.0.0.0 / ::)'], ['协议', manager.protocol || 'HTTP'], ['端口', manager.port || 58765], ['日志保留', settings.log_retention_days]]));
+    // settings = {fields, log_sources, ssh, version, manager:{username, listen, port, protocol}}: no session / log-retention values are collected.
+    p.append(kv([['管理器版本', settings.version || settings.manager_version], ['登录身份', manager.username || settings.username || settings.account || (S.demo ? '隔离演示账号' : '独立管理员 · 未提供名称')], ['监听', manager.listen || settings.listen || settings.listen_address || '全部网卡 (0.0.0.0 / ::)'], ['协议', manager.protocol || 'HTTP'], ['端口', manager.port || 58765]]));
     p.append(note('管理器使用 HTTP 本地访问，默认监听所有网卡和 IP、端口 58765；默认账号 admin，首次登录后可在下方修改账号、密码和端口。HTTP 登录凭据在局域网内明文传输，请仅在可信本地网络使用。', 'warning'));
     root.append(p);
 
@@ -3368,6 +3865,6 @@
     updateGlobal(); if (!fresh()) updateMetricNodes();
     if (!document.hidden) { fetchMetrics(); if (S.page === 'logs') readLogs(); }
   }, 2000);
-  setInterval(() => { if (S.active && S.authenticated && !document.hidden) fetchState(false); }, 10000);
+  setInterval(() => { if (S.active && S.authenticated && !document.hidden) { fetchState(false); refreshJobs(); } }, 10000);
   bootstrap();
 })();

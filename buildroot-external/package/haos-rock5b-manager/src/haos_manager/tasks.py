@@ -8,9 +8,12 @@ from .auth import atomic_json, private_json
 
 
 class Tasks:
-    def __init__(self, directory, audit):
+    def __init__(self, directory, audit, budgets=None):
         self.path = Path(directory) / "tasks.json"
         self.audit = audit
+        # Optional longer budget per operation (auto-backup plus the operation itself).
+        self.budgets = {str(key): int(value) for key, value in (budgets or {}).items()
+                        if isinstance(value, int) and 30 <= value <= 900}
         self.entries = OrderedDict()
         self.runners = set()
         self.lock = asyncio.Lock()
@@ -59,7 +62,7 @@ class Tasks:
                 entry["status"] = "running"
                 self.save()
                 try:
-                    result = await asyncio.wait_for(function(), 300)
+                    result = await asyncio.wait_for(function(), getattr(self, "budgets", {}).get(entry["operation"], 300))
                     if result.get("ok") is False or result.get("disabled") is True or result.get("readonly") is True or result.get("status") in ("readonly", "disabled", "failure"):
                         entry.update(status="failure", result=result, reason=result.get("reason", "动作未执行"))
                     elif result.get("status") in ("unknown", "pending"):

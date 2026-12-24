@@ -370,7 +370,7 @@ class SSH:
             transport = "https" if transaction["phase"] == "disable" else "ssh"
             if not isinstance(proof, ConnectionProof) or proof.authenticated is not True or proof.transport != transport:
                 raise Rejected("缺少独立认证连接证明")
-            if proof.boot_id != transaction["boot_id"] or proof.generation != transaction["generation"] or not isinstance(proof.started_mono, (int, float)) or not math.isfinite(proof.started_mono) or not transaction["phase_started"] < proof.started_mono <= self.clock():
+            if proof.boot_id != transaction["boot_id"] or proof.generation != transaction["generation"] or not isinstance(proof.started_mono, (int, float)) or not math.isfinite(proof.started_mono) or not transaction["phase_started"] - 1 < proof.started_mono <= self.clock():
                 raise Rejected("旧会话或无效连接不能确认SSH配置")
             text(proof.session_id, r"[a-f0-9]{32}", 32)
             if proof.session_id == transaction["first_session"]:
