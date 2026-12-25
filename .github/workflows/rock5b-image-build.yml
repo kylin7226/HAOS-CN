@@ -174,8 +174,27 @@ jobs:
         with:
           python-version: '3.12.15'
 
+      # The job log is only readable when signed in; annotations are public, so failing
+      # tests (name and first traceback lines) are repeated there.
       - name: Run local regression checks
-        run: python3 -m unittest discover -s .github/tests -v
+        run: |
+          set -o pipefail
+          status=0
+          python3 -m unittest discover -s .github/tests -v 2>&1 | tee /tmp/unittest.log || status=$?
+          if [ "$status" -ne 0 ]; then
+            awk '
+              /^(FAIL|ERROR): / {
+                if (block && shown <= 8) print block
+                block = "::error title=unittest::" $0; shown++; lines = 0; next
+              }
+              /^=+$/ { if (block && shown <= 8) print block; block = ""; next }
+              /^-+$/ { next }
+              block && lines < 12 { gsub(/%/, "%25"); block = block "%0A" $0; lines++ }
+              END { if (block && shown <= 8) print block }
+            ' /tmp/unittest.log
+            grep -E '^(FAILED|OK) ' /tmp/unittest.log | tail -n 1 | sed 's/^/::error title=unittest summary::/'
+            exit "$status"
+          fi
 
       - name: Free up disk space
         run: |
