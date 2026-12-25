@@ -904,6 +904,21 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("list" in argv or "--api-token" in argv or "plugins" in argv for argv in commands))
         self.assertEqual(len(commands), 8)
 
+    async def test_inventory_tolerates_optional_plugin_the_supervisor_never_installed(self):
+        # Board fact: `ha multicast info` answers version null / enabled false and no container exists.
+        sources, identities = self.inventory()
+        absent = f"{6:064x}"
+        self.assertEqual(self.engine.containers[absent]["Name"], "/hassio_multicast")
+        del self.engine.containers[absent]
+        sources["multicast"] = {"version": None, "enabled": False}
+        result = await self.ops.dispatch("inventory.refresh", {})
+        self.assertTrue(result["ok"], result)
+        self.assertNotIn(absent, self.containers._inventory()[0])
+        self.assertTrue(identities - {absent} <= self.containers._inventory()[0])
+        # A null version without the Supervisor's "not installed" answer is still a refusal.
+        sources["multicast"] = {"version": None}
+        self.assertFalse((await self.ops.dispatch("inventory.refresh", {}))["ok"])
+
     @staticmethod
     def stats(sample):
         return {"read": f"2026-01-01T00:00:{sample * 2:02d}Z",

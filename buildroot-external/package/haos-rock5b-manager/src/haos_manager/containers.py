@@ -426,6 +426,8 @@ class Containers:
             raise Rejected("Supervisor/addons inventories disagree")
         versions = {}
         for key in ("supervisor", "core", *cls.PLUGINS):
+            if key in cls.PLUGINS and cls._plugin_absent(sources[key]):
+                continue
             try:
                 versions[key] = text(sources[key]["version"], r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", 128)
             except (Rejected, KeyError, TypeError):
@@ -443,7 +445,8 @@ class Containers:
             names[name] = item
         expected = [("/hassio_supervisor", authority["versions"]["supervisor"], "ghcr.io/home-assistant/aarch64-hassio-supervisor"),
                     ("/homeassistant", authority["versions"]["core"], authority["core_image"])]
-        expected += [(f"/hassio_{plugin}", authority["versions"][plugin], None) for plugin in cls.PLUGINS]
+        expected += [(f"/hassio_{plugin}", authority["versions"][plugin], None)
+                     for plugin in cls.PLUGINS if plugin in authority["versions"]]
         for slug, version in authority["addons"].items():
             matches = [name for name in (f"/addon_{slug}", f"/app_{slug}") if name in names]
             if len(matches) != 1:
@@ -549,6 +552,12 @@ class Containers:
     def fingerprint(item: dict) -> str:
         value = {key: item.get(key) for key in ("Id", "Created", "Image", "Config", "HostConfig", "Mounts")}
         return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    @staticmethod
+    def _plugin_absent(source: dict) -> bool:
+        # The Supervisor answers an optional plugin it never installed (Rock 5B has no
+        # multicast) with a null version and enabled=false; it is not part of the identity.
+        return source.get("version") is None and source.get("enabled") is False
 
     @staticmethod
     def managed_metadata(item: dict) -> bool:
