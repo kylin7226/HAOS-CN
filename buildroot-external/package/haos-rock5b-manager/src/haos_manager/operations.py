@@ -711,7 +711,8 @@ finally:
         return self._unknown("backup remove returned but absence from backup list not proven")
 
     RESTORE_WAIT = 240
-    RESTORE_CORE_WAIT = 90
+    # 板端实测：恢复任务结束后 Core 容器约 100 秒才重新运行，窗口须留足余量。
+    RESTORE_CORE_WAIT = 180
     RESTORE_ITEM = re.compile(r"[a-z0-9][a-z0-9_/-]{0,63}")
     RESTORE_JOB = re.compile(r"[0-9a-f]{32}")
 
@@ -730,14 +731,20 @@ finally:
                 return None
             await asyncio.sleep(3)
 
+    @staticmethod
+    def _core_ready(state, actual):
+        # The installed `ha core info` schema has no health flag; the Engine state decides.
+        # A flag that is present and false (future CLI, or a failed Core) still fails the check.
+        return (state.get("Running") is True and not state.get("Paused") and not state.get("Restarting")
+                and (state.get("Health") or {}).get("Status") not in {"unhealthy", "starting"}
+                and actual.get("healthy", True) is True)
+
     async def _core_running(self, deadline):
         while True:
             try:
                 actual = await self._cli_data(self.HA_ACTIONS[("core", "info")], timeout=10)
                 state = await self._managed_state("core", actual)
-                if (state.get("Running") is True and not state.get("Paused") and not state.get("Restarting")
-                        and (state.get("Health") or {}).get("Status") not in {"unhealthy", "starting"}
-                        and actual.get("healthy") is True):
+                if self._core_ready(state, actual):
                     return True, self._safe_str(actual.get("version"), 32)
             except (Rejected, TimeoutError, OSError, KeyError, TypeError):
                 pass
@@ -804,12 +811,12 @@ finally:
         self.containers.sample_cache = None
         return {"ok": True, "status": "restored", **scope, "job_id": job, "core_running": running, "core_version": version,
                 "elapsed_seconds": round(asyncio.get_running_loop().time() - started, 1),
-                "reason": ("Supervisor 恢复任务已完成且无错误，Core 运行与健康状态回读一致"
-                           if running else "Supervisor 恢复任务已完成且无错误，但 Core 尚未回到运行且健康的状态；请稍后重新读取 Core 状态")}
+                "reason": ("Supervisor 恢复任务已完成且无错误，Core 容器已重新运行且 CLI 可读"
+                           if running else "Supervisor 恢复任务已完成且无错误，但 Core 容器尚未重新运行；请稍后重新读取 Core 状态")}
 
     # Per-operation task budget; a pre-operation backup shares the window with the operation.
     TASK_BUDGETS = {"ota.install": 420, "ota.url_install": 480, "ha.action": 420, "container.rebuild": 420,
-                    "core.upgrade": 420, "backups.restore": 360}
+                    "core.upgrade": 420, "backups.restore": 480}
     PRE_BACKUP_BUDGET = 90
 
     async def _pre_backup(self, label, params):
@@ -2973,17 +2980,15 @@ finally:
             try:
                 actual = await self._cli_data(info_argv, timeout=10)
                 state = await self._managed_state("core", actual)
-                running = state.get("Running") is True and not state.get("Paused") and not state.get("Restarting")
-                healthy = (state.get("Health") or {}).get("Status") not in {"unhealthy", "starting"}
                 if isinstance(actual.get("version"), str):
                     last = actual["version"]
-                if last == version and running and healthy and actual.get("healthy") is True:
+                if last == version and self._core_ready(state, actual):
                     self.containers.sample_cache = None
                     return {"ok": True, "version_before": current, "version": version,
                             "status": state.get("Status", "unknown"),
                             "elapsed_seconds": round(asyncio.get_running_loop().time() - started, 1),
                             **self._backup_fields(backup),
-                            "reason": "Core 已升级到指定版本并回读一致（版本、容器运行与健康状态）；数据库迁移不可逆，管理器不会自动降级或重试"}
+                            "reason": "Core 已升级到指定版本，版本与容器运行状态回读一致；数据库迁移不可逆，管理器不会自动降级或重试"}
             except (Rejected, TimeoutError, OSError, KeyError, TypeError):
                 pass
             if asyncio.get_running_loop().time() >= deadline:

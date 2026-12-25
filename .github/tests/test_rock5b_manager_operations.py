@@ -1614,6 +1614,50 @@ class BusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rejected["status"], "rejected")
         self.assertIn("未提交任何任务", rejected["reason"])
 
+    async def test_backups_restore_core_readback_uses_installed_core_info_schema(self):
+        self.production()
+        jobs = {"jobs": [{"uuid": "a" * 32, "done": True, "errors": []}]}
+        core = {"version": "2026.12.3"}  # the installed `ha core info` carries no health flag
+
+        async def cli(argv, timeout=5):
+            head = argv[:3]
+            if head == ["/usr/bin/ha", "backups", "info"]:
+                return {"slug": "prod-part", "type": "partial", "homeassistant": "2026.12.3", "folders": [], "addons": []}
+            if head == ["/usr/bin/ha", "backups", "restore"]:
+                return {"job_id": "a" * 32}
+            if head == ["/usr/bin/ha", "jobs", "info"]:
+                return dict(jobs)
+            if head == ["/usr/bin/ha", "core", "info"]:
+                return dict(core)
+            raise Rejected("unexpected argv")
+
+        running = {"Running": True, "Restarting": False, "Health": {"Status": "healthy"}}
+        self.ops._cli_data = cli
+        self.ops._managed_state = AsyncMock(return_value=running)
+        with patch("haos_manager.operations.os.geteuid", return_value=0):
+            restored = await self.ops.dispatch("backups.restore", {"slug": "prod-part", "confirm": True})
+        self.assertTrue(restored["ok"], restored)
+        self.assertEqual(restored["status"], "restored")
+        self.assertTrue(restored["core_running"])
+        self.assertEqual(restored["core_version"], "2026.12.3")
+        self.assertIn("Core 容器已重新运行且 CLI 可读", restored["reason"])
+
+        # A false health flag or a Core container that is not running yet is reported as not ready.
+        for info, state in (({"version": "2026.12.3", "healthy": False}, running),
+                            ({"version": "2026.12.3"}, {"Running": False, "Restarting": True,
+                                                       "Health": {"Status": "starting"}})):
+            core.clear()
+            core.update(info)
+            self.ops._managed_state = AsyncMock(return_value=state)
+            with patch("haos_manager.operations.os.geteuid", return_value=0), \
+                    patch.object(Operations, "RESTORE_WAIT", 0), patch.object(Operations, "RESTORE_CORE_WAIT", 0), \
+                    patch("asyncio.sleep", AsyncMock()):
+                pending = await self.ops.dispatch("backups.restore", {"slug": "prod-part", "confirm": True})
+            self.assertTrue(pending["ok"], pending)
+            self.assertEqual(pending["status"], "restored")
+            self.assertFalse(pending["core_running"])
+            self.assertIn("尚未重新运行", pending["reason"])
+
     async def test_service_power_diagnostics_and_addon_contracts(self):
         self.assertTrue((await self.ops.dispatch("service.action", {
             "name": "docker", "action": "restart", "confirm": True}))["ok"])

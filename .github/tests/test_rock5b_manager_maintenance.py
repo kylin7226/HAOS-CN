@@ -199,6 +199,14 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["version"], "2026.11.3")
         self.assertIn("不一致", result["reason"])
         self.assertIn("不会自动降级", result["reason"])
+        # A readback that does carry a false health flag is never reported as a success.
+        self.ops.runner.run.reset_mock()
+        self.core_upgrade_cli(health=False)
+        with patch("haos_manager.operations.os.geteuid", return_value=0), \
+                patch.object(Operations, "CORE_UPGRADE_WAIT", 0), patch("asyncio.sleep", AsyncMock()):
+            result = await self.call("core.upgrade", version="2026.12.1", confirm=True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], "timeout")
         # The Supervisor rejects an unpublished version synchronously: report that rejection instead of
         # waiting for a version change that cannot happen.
         async def rejected(argv, timeout=5):
@@ -222,8 +230,10 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("拒绝了升级请求", result["reason"])
         self.assertNotIn("synthetic-secret", json.dumps(result))
 
-    def core_upgrade_cli(self, reach_target=True):
-        """`ha core info` reports the target only after `ha core update` ran."""
+    def core_upgrade_cli(self, reach_target=True, health=None):
+        """`ha core info` reports the target only after `ha core update` ran.
+
+        The installed CLI emits no health flag for Core; `health` adds one explicitly."""
         state = {"updated": False}
 
         async def run(argv, timeout=5):
@@ -232,7 +242,8 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
                 return json.dumps({"result": "ok", "data": {}})
             if "core" in argv and "info" in argv:
                 version = "2026.12.1" if state["updated"] and reach_target else "2026.11.3"
-                return json.dumps({"result": "ok", "data": {"version": version, "healthy": True}})
+                info = {"version": version, **({} if health is None else {"healthy": health})}
+                return json.dumps({"result": "ok", "data": info})
             raise Rejected("unexpected CLI call " + " ".join(argv))
 
         self.ops.runner.run = AsyncMock(side_effect=run)
