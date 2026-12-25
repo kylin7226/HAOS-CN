@@ -180,14 +180,21 @@ Core 真实升级、Supervisor 通道切换、IPv6 写入（会改变板端真�
 仅用本地演示验证。板端管理页面未用浏览器自动化驱动（不把管理凭据交给浏览器自动化），以板端提供的
 `app.js` 与仓库文件一致为准；逐项结果见
 [REVIEW-2026-12-23.md](../../../package/haos-rock5b-manager/REVIEW-2026-12-23.md) §9.5。
-2026-12-25 四项修订（仅本地 fixture 验证，未装板）：终端取消重复输入密码，登录会话 + 明确风险确认后
+2026-12-25 四项修订：终端取消重复输入密码，登录会话 + 明确风险确认后
 一键连接，CSP 显式允许同源 `ws://<Host>`，授权失效、名额上限、容器缺失/未运行/身份未确认、服务不可用等
 拒绝以固定中文原因帧返回浏览器；SSH 页密钥生成改用 tweetnacl-js 1.0.3（新增 `haos-manager-tweetnacl` 包，
 纯 HTTP 可用，不依赖 WebCrypto，OpenSSH 私钥格式不变，指纹由宿主预览显示），结果面板提供复制公钥、
 下载私钥、显示私钥；风扇改为只读监控，删除后端手动写档位接口与界面入口；界面外壳（分组导航、顶栏状态
 胶囊、状态行/折叠面板）及概览、SSH/TTY 页重构，概览数据盘用量改读 `state.disks`，其余页面沿用原布局。
 本地 567 项测试通过（3 项跳过），fixture 浏览器检查覆盖概览/SSH 渲染、密钥生成与 SSH 预览→应用→
-两阶段模拟确认→刷新闭环，无 console 错误。
+两阶段模拟确认→刷新闭环，无 console 错误。dev 镜像 `18.5.dev517834528240001`（提交 `a004407`，
+CI 运行 `51783452824`）已 URL OTA 装板到 A 槽并 mark-good：板端确认首页新外壳与 CSP
+`connect-src 'self' ws://<Host>:58765`、`/vendor/nacl-fast.min.js` 200、`/keygen.js` 用 nacl 无 WebCrypto、
+`/app.js` 含数据盘卡片与 CSP 违规检测；`cooling_device0`（pwm-fan）`readonly: true` 且为新只读说明，
+`config.preview/apply` `service: fan` 返回 `unsupported configuration service`；`disks.data` 用量可读；
+终端授权无需密码/confirm 即签发，WS 握手、echo 与断开正常，错误 ticket 返回 `code: ticket`，
+不存在的目标返回 `container_missing` 原因帧。登录后的浏览器交互（密钥生成复制/下载/显示、SSH 确认闭环）
+未在板端用浏览器自动化验证，仍以 fixture 浏览器检查为准。
 文件页提供命名 root（data/overlay/boot 可写，etc/root 只读视图）内的浏览、文本编辑、
 新建/重命名/删除（不递归）、分块上传与流式下载，逐段 `openat`/`O_NOFOLLOW` 拒绝符号链接、
 `..` 与特殊文件，保存用乐观并发校验与原子替换，boot（vfat）写入需额外确认；

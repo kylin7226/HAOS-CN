@@ -4,7 +4,8 @@
 必须遵守的规则、改完如何验证，以及已经踩过的坑。技术细节不在这里展开，见
 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
-- 本文件最后核对：2026-12-25，实机为 `rock5b-manager` 分支的 dev 镜像（B 槽）；
+- 本文件最后核对：2026-12-25，实机为 `rock5b-manager` 分支的 dev 镜像
+  `18.5.dev517834528240001`（A 槽，2026-12-25 URL OTA，已 mark-good）；
   `rock5b-port` 的 r4（18.5.0.4，仅 ELD 提示限速）已由 CI 构建并进入 stable 索引
   （板端升级页可见该候选版本），尚未装板；构建、签名和发布结果以对应 CI 为准。管理器外挂在 `rock5b-manager` 分支；
   管理器改为首次启动自动初始化（HTTP、全部网卡/IP、端口 58765，默认账号 admin），
@@ -402,12 +403,15 @@ python3 -m unittest discover -s .github/tests -v
 
 ## 当前状态（2026-12-23）
 
-- 2026-12-25 管理器四项修订（本地 fixture 验证，尚未构建镜像或装板）：终端取消重复输入密码，
+- 2026-12-25 管理器四项修订：终端取消重复输入密码，
   登录会话 + 明确风险确认后一键连接，CSP 显式允许同源 `ws://<Host>`，拒绝原因以固定中文原因帧
   返回；SSH 页密钥生成改用 tweetnacl-js 1.0.3（新增 `haos-manager-tweetnacl` 包，纯 HTTP 可用），
   结果面板提供复制公钥/下载私钥/显示私钥；风扇改为只读监控并删除后端手动写档位接口与界面入口；
   界面外壳及概览、SSH/TTY 页重构（概览数据盘用量改读 `state.disks`，其余页面沿用原布局）。
-  本地 567 项测试通过（3 项跳过）。
+  本地 567 项测试通过（3 项跳过）；dev 镜像 `18.5.dev517834528240001`（提交 `a004407`，
+  CI 运行 `51783452824`）已 URL OTA 到 A 槽并 mark-good，板端验证静态资源/CSP、风扇只读与
+  写接口拒绝、数据盘用量、终端免密授权与 WS 交互及 `ticket`/`container_missing` 原因帧；
+  登录后浏览器交互与 SSH 确认闭环仍只在 fixture 浏览器验证。
 - 2026-12-23 管理器接入生产 SSH 写入与浏览器端密钥生成：`ssh_live.py` 经 root broker 对
   `/root/.ssh/authorized_keys` 原子写入（0600、root:root）并启停官方 Dropbear（端口固定官方
   22222），CONFIG 来源存在或不可确认时禁写；事务到期 / 重启由 broker `_ssh_guard` 自动回退，
