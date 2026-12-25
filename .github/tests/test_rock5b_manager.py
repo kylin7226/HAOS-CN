@@ -537,6 +537,38 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             server.close()
             await server.wait_closed()
 
+    async def test_terminal_refusal_sends_reason_frame_before_closing(self):
+        from types import SimpleNamespace
+        from haos_manager.webapi import WebAPI, COOKIE
+        api = WebAPI({"version": 2, "listen": "all", "port": 58765})
+        token, _ = api.sessions.create()
+        request = SimpleNamespace(host="127.0.0.1:58765", headers={"Origin": "http://127.0.0.1:58765"}, query_string="", cookies={COOKIE: token})
+
+        class Socket:
+            def __init__(self):
+                self.sent, self.closed = [], False
+
+            async def prepare(self, request):
+                pass
+
+            async def receive(self):
+                return SimpleNamespace(type=1, data=json.dumps({"ticket": "unknown-ticket"}))
+
+            async def send_json(self, data):
+                self.sent.append(data)
+
+            async def close(self, **kwargs):
+                self.closed = True
+
+        socket = Socket()
+        module = SimpleNamespace(web=SimpleNamespace(WebSocketResponse=lambda **kwargs: socket), WSMsgType=SimpleNamespace(TEXT=1))
+        with patch.dict(sys.modules, {"aiohttp": module}):
+            await asyncio.wait_for(api.terminal(request), 5)
+        self.assertEqual(socket.sent[-1]["code"], "ticket")
+        self.assertIn("终端授权已失效", socket.sent[-1]["error"])
+        self.assertTrue(socket.closed)
+        self.assertEqual(api.sockets, {})
+
     async def test_auth_terminal_grant_and_audit_no_secrets(self):
         from haos_manager.broker import Broker
         from haos_manager.protocol import rpc
@@ -563,9 +595,13 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     await call("terminal.open", {"ticket": "forged"})
                 with self.assertRaises(ValueError):
-                    await call("terminal.grant", {"password": "fixture-only-password", "target": "host", "confirm": False})
-                grant = await call("terminal.grant", {"password": "fixture-only-password", "target": "host", "confirm": True})
+                    await call("terminal.grant", {"target": "host", "confirm": False})
+                grant = await call("terminal.grant", {"target": "host", "confirm": True})
                 self.assertIn("ticket", grant)
+                container = "a" * 64
+                container_grant = await call("terminal.grant", {"target": container, "confirm": True})
+                with self.assertRaisesRegex(ValueError, "容器不存在或信息不可读"):
+                    await call("terminal.open", {"ticket": container_grant["ticket"]})
                 result = await call("config.apply", {"password": "must-not-be-logged"})
                 await asyncio.gather(*list(broker.tasks.runners))
                 finished = await call("tasks.read", {"id": result["task"]["id"]})
@@ -762,6 +798,7 @@ class WebSessionResponseTests(unittest.IsolatedAsyncioTestCase):
             async def receive(self):
                 raise ValueError("fixture rejects missing grant")
 
+            send_json = AsyncMock()
             close = AsyncMock()
 
         api = WebAPI({"version": 2, "listen": "all", "port": 58765})
@@ -817,14 +854,14 @@ class WebSessionResponseTests(unittest.IsolatedAsyncioTestCase):
         token, entry = api.sessions.create()
         request = SimpleNamespace(cookies={COOKIE: token}, headers={"X-CSRF-Token": entry["csrf"]},
                                   content_type="application/json",
-                                  json=AsyncMock(return_value={"target": "host", "confirm": True}))
+                                  json=AsyncMock(return_value={"target": "host", "confirm": False, "password": "must-not-forward"}))
         web = SimpleNamespace(json_response=lambda data, status=200: SimpleNamespace(data=data, status=status))
         aiohttp = SimpleNamespace(web=web)
 
         calls = []
 
         async def spy(operation, params=None):
-            calls.append(operation)
+            calls.append((operation, params))
             return {"ticket": "broker-ticket"}
 
         api.call = spy
@@ -854,6 +891,17 @@ class WebSessionResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(api.terminal_grants), 1)
         self.assertEqual(response.data["ticket"], next(iter(api.terminal_grants)))
         self.assertEqual(api.terminal_grants[response.data["ticket"]]["broker"], "broker-ticket")
+        # The browser never re-enter a password: the grant carries only the target plus the server-side confirmation.
+        self.assertEqual(calls, [("terminal.grant", {"target": "host", "confirm": True})])
+
+    async def test_content_security_policy_names_websocket_origin_only_for_valid_host(self):
+        from types import SimpleNamespace
+        from haos_manager.webapi import WebAPI
+        api = WebAPI({"port": 58765})
+        self.assertIn("connect-src 'self' ws://192.168.199.229:58765;", api.content_security_policy(SimpleNamespace(host="192.168.199.229:58765")))
+        self.assertIn("connect-src 'self' ws://[fe80::1]:58765;", api.content_security_policy(SimpleNamespace(host="[fe80::1]:58765")))
+        for host in ("192.168.199.229:8080", "bad host:58765", "evil;x:58765"):
+            self.assertIn("connect-src 'self';", api.content_security_policy(SimpleNamespace(host=host)))
 
 
 class CliPasswordTests(unittest.TestCase):
@@ -1231,7 +1279,7 @@ class ManagerArtifactAuditTests(unittest.TestCase):
 
     def test_each_vendor_bundle_and_license_missing_modified_or_symlink_rejected(self):
         names = [name for _, _, assets in self.audit_module.VENDOR_ASSETS.values() for name in assets]
-        names += ["licenses/xterm-LICENSE", "licenses/addon-fit-LICENSE"]
+        names += ["licenses/xterm-LICENSE", "licenses/addon-fit-LICENSE", "licenses/tweetnacl-LICENSE"]
         for name in names:
             for operation in ("missing", "modified", "symlink"):
                 with self.subTest(name=name, operation=operation), self.fixture() as (root, target):
@@ -1644,7 +1692,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertFalse((overlay / "usr/sbin/haos-manager").exists())
 
     def test_addon_subpackages_require_manager_option(self):
-        for name in ("haos-manager-deps", "haos-manager-xterm", "haos-manager-xterm-addon-fit", "haos-rock5b-metrics"):
+        for name in ("haos-manager-deps", "haos-manager-xterm", "haos-manager-xterm-addon-fit", "haos-manager-tweetnacl", "haos-rock5b-metrics"):
             with self.subTest(package=name):
                 config = (ROOT / "buildroot-external/package" / name / "Config.in").read_text()
                 self.assertIn("depends on BR2_PACKAGE_HAOS_ROCK5B_MANAGER", config)

@@ -7,17 +7,17 @@
   const METRIC_TTL = 6000;
   const TEMPERATURE = /^(?:thermal[._]|(?:cpu|gpu|npu)[._].*(?:temperature|temp))/i;
   const PAGES = {
-    overview: ['总览', 'HOST / OVERVIEW', '先确认宿主，再定位组件。监控不会自动触发维护操作。'],
-    system: ['系统配置', 'HOST / CONFIGURATION', '固定参数、逐服务环境与网络。预览差异后再保存。'],
-    access: ['SSH 与 TTY', 'HOST / RESCUE ACCESS', '保留公钥救援与主串口；网页终端需单独授权。'],
-    hardware: ['硬件', 'HOST / HARDWARE', '按实际设备与指标源展示；驱动存在不等于加速任务通过。'],
-    containers: ['容器', 'WORKLOAD / CONTAINERS', '区分 HA 受管、独立与未知对象，不绕过 Supervisor。'],
-    disks: ['磁盘', 'STORAGE / DISKS', '先预览，后确认。HA 数据、卷、备份与回退资产受保护。'],
-    backups: ['备份与恢复', 'STORAGE / BACKUPS', '通过官方 HA CLI 创建、恢复与删除备份；恢复前请确认当前数据已保留。'],
-    files: ['文件', 'HOST / FILES', '命名 root 内的浏览、编辑与受限传输；不跟随符号链接，不递归删除。'],
-    logs: ['日志与诊断', 'DIAGNOSTICS / LOGS', '限量读取，故障按组件降级；原始日志可能包含敏感信息。'],
-    terminal: ['终端', 'MAINTENANCE / TERMINAL', '真实 PTY · 默认不连接 · 断线仅限时接回同一会话，不重放输入。'],
-    settings: ['管理设置', 'MANAGER / SETTINGS', '独立会话、HTTP 监听、账号与审计；不显示凭据。']
+    overview: ['总览', '宿主、Home Assistant 与各组件的当前状态。'],
+    system: ['系统配置', '主机名、时区、网络与固定参数；修改前先预览差异。'],
+    access: ['SSH 与 TTY', 'SSH 公钥与端口设置，以及救援串口清单。'],
+    hardware: ['硬件', 'CPU、GPU、NPU、温度与风扇的读数。'],
+    containers: ['容器', '查看、重建与回滚 Home Assistant 相关容器。'],
+    disks: ['磁盘', '空间占用、可清理空间与受保护的数据分区。'],
+    backups: ['备份与恢复', '通过 Home Assistant 官方工具创建、恢复与删除备份。'],
+    files: ['文件', '浏览与编辑宿主配置文件。'],
+    logs: ['日志与诊断', '按来源查看宿主与组件日志。'],
+    terminal: ['终端', '登录后在宿主上打开 root 终端。'],
+    settings: ['管理设置', '管理器账号、端口与操作审计。']
   };
   const CONFIG = [
     ['host.hostname', '主机名', '基础参数', '主机名；由后端核验范围'],
@@ -52,7 +52,7 @@
   const LOG_SOURCES = [['host', '宿主 journal'], ['kernel', '内核'], ['core', 'Home Assistant Core'], ['supervisor', 'Supervisor'], ['docker', 'Docker 服务'], ['ssh', 'SSH'], ['journal', 'Journal'], ['manager', '管理器']];
   const validToken = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value);
   const S = {
-    authenticated: false, demo: false, csrf: '', page: 'overview', state: null, sessionGeneration: 0,
+    authenticated: false, demo: false, csrf: '', page: 'overview', state: null, sessionGeneration: 0, cspBlocked: null,
     metrics: null, stateError: '', metricError: '', stateAt: null,
     stateBusy: false, metricsBusy: false, bootstrapBusy: false,
     tasks: [], taskSeq: 0, taskReads: 0, renderSeq: 0, active: true, rollbackTokens: new Map(), rebuildTargets: new Map(),
@@ -151,6 +151,10 @@
     const ms = timestamp(value);
     return ms === null ? 'N/A · 未提供时间' : new Date(ms).toLocaleString('zh-CN', { hour12: false });
   }
+  function clock(value) {
+    const ms = timestamp(value);
+    return ms === null ? 'N/A' : new Date(ms).toLocaleTimeString('zh-CN', { hour12: false });
+  }
   function timestamp(value) {
     if (value === null || value === undefined || value === '') return null;
     const ms = typeof value === 'number' ? (value < 1e12 ? value * 1000 : value) : Date.parse(value);
@@ -159,21 +163,25 @@
   function number(value, digits = 1) {
     return typeof value === 'number' && Number.isFinite(value) ? value.toLocaleString('zh-CN', { maximumFractionDigits: digits }) : 'N/A';
   }
+  const STATUS_LABELS = {
+    running: '运行中', active: '运行中', online: '可达', available: '可用', healthy: '健康', ok: '有效',
+    success: '成功', succeeded: '成功', completed: '完成', failed: '失败', error: '错误', offline: '不可达',
+    unavailable: '不可用', stopped: '已停止', exited: '已退出', inactive: '未运行', degraded: '降级',
+    unknown: '未知', submitting: '已提交', submitted: '已受理', failure: '失败', pending: '已受理', accepted: '已受理', queued: '排队中', stale: '已过期',
+    readonly: '只读', 'read-only': '只读', unsupported: '未支持', uninitialized: '未初始化',
+    unconfirmed: '结果待确认', 'manual-intervention': '需人工处理', paused: '已暂停'
+  };
+  function statusLabel(value) {
+    const raw = text(value, 'unknown').toLowerCase();
+    return STATUS_LABELS[raw] || text(value);
+  }
   function statusBadge(value, prefix = '') {
     const raw = text(value, 'unknown').toLowerCase();
-    const labels = {
-      running: '运行中', active: '运行中', online: '可达', available: '可用', healthy: '健康', ok: '有效',
-      success: '成功', succeeded: '成功', completed: '完成', failed: '失败', error: '错误', offline: '不可达',
-      unavailable: '不可用', stopped: '已停止', exited: '已退出', inactive: '未运行', degraded: '降级',
-      unknown: '未知 · 待核对', submitting: '已提交 · 等待响应', submitted: '已受理 · 等待执行', failure: '失败', pending: '已受理', accepted: '已受理', queued: '排队中', stale: '已过期',
-      readonly: '只读 / 不可用', 'read-only': '只读 / 不可用', unsupported: '未支持', uninitialized: '未初始化',
-      unconfirmed: '结果待确认', 'manual-intervention': '需人工处理', paused: '已暂停'
-    };
     const good = ['active', 'online', 'available', 'healthy', 'ok', 'success', 'succeeded', 'completed'];
     const bad = ['failed', 'failure', 'error', 'offline', 'unavailable', 'unhealthy'];
     const neutral = ['readonly', 'read-only'];
     const kind = good.includes(raw) ? 'good' : bad.includes(raw) ? 'bad' : ['running', 'pending', 'accepted', 'queued'].includes(raw) ? 'info' : neutral.includes(raw) ? 'neutral' : 'warn';
-    return node('span', `badge ${kind}`, `${prefix}${labels[raw] || text(value)}`);
+    return node('span', `badge ${kind}`, `${prefix}${statusLabel(value)}`);
   }
   function kv(items) {
     const dl = node('dl', 'kv');
@@ -631,7 +639,7 @@
     }
     value.replaceChildren(node('span', '', parts.join(' / ')), node('span', 'metric-unit', ''));
     p.querySelector('.metric-meta').textContent = `${text(m?.device, '设备未提供')} · ${text(m?.source, '来源未提供')} · ${time(S.metrics?.sample_time)}`;
-    p.querySelector('.metric-reason').textContent = reason || text(m.reason, '有效采样；无自动调节');
+    p.querySelector('.metric-reason').textContent = reason || text(m.reason, '');
   }
   function npuSummary() {
     const cores = S.metrics?.metrics.filter((m) => /^npu\.core[0-9]+$/.test(m.id) && !metricReason(m)) || [];
@@ -649,11 +657,32 @@
     p.querySelector('.metric-value').textContent = summary.value === null ? 'N/A' : `Core ${summary.core} · ${number(summary.value)} %`;
     p.querySelector('.metric-reason').textContent = summary.reason;
   }
+  function diskUsageCard() {
+    const p = node('section', 'panel metric-card'); p.dataset.diskUsage = '';
+    append(p, node('h3', 'metric-label', '数据盘已用'), node('div', 'metric-value'), node('div', 'metric-meta'), node('div', 'metric-reason'));
+    updateDiskCard(p); return p;
+  }
+  function updateDiskCard(p) {
+    const disks = list(S.state?.disks);
+    const disk = disks.find((d) => d.id === 'data') || disks[0];
+    const value = p.querySelector('.metric-value');
+    if (!disk) {
+      value.replaceChildren(node('span', '', 'N/A'), node('span', 'metric-unit', ''));
+      p.querySelector('.metric-meta').textContent = S.stateError ? '状态获取失败' : '后端未提供磁盘容量';
+      p.querySelector('.metric-reason').textContent = S.stateError ? S.stateError : '';
+      return;
+    }
+    const valid = typeof disk.used_percent === 'number' && Number.isFinite(disk.used_percent);
+    value.replaceChildren(node('span', '', valid ? `${number(disk.used_percent)} %` : 'N/A'), node('span', 'metric-unit', ''));
+    p.querySelector('.metric-meta').textContent = `${text(disk.mount || disk.id, '数据盘')} · 已用 ${bytesLabel(disk.used_bytes)} / ${bytesLabel(disk.total_bytes)}`;
+    p.querySelector('.metric-reason').textContent = valid ? '' : text(disk.reason, '未提供使用率');
+  }
   function updateMetricNodes() {
     const hardware = $('hardware-readings');
     if (hardware && !hardware.contains(document.activeElement) && !hardware.querySelector('[data-paused="true"]') && hardware.dataset.identity !== hardwareIdentity()) renderHardwareReadings(hardware);
     document.querySelectorAll('[data-npu-summary]').forEach(updateNPUSummary);
     document.querySelectorAll('[data-metric-pattern]').forEach(updateMetricCard);
+    document.querySelectorAll('[data-disk-usage]').forEach(updateDiskCard);
     const body = $('metric-table-body');
     if (body) renderMetricRows(body);
     document.querySelectorAll('[data-trend-pattern]').forEach(updateTrend);
@@ -666,13 +695,49 @@
     const docker = serviceMatch('docker');
     return docker ? ['running', 'active', 'online', 'available', 'ok', 'healthy'].includes(String(serviceStatus(docker))) : null;
   }
+  function healthKind(value) {
+    const raw = String(value ?? '').toLowerCase();
+    if (['running', 'active', 'online', 'available', 'ok', 'healthy', 'success', 'succeeded', 'completed'].includes(raw)) return 'good';
+    if (['failed', 'failure', 'error', 'offline', 'unavailable', 'unhealthy', 'inactive', 'stopped', 'exited'].includes(raw)) return 'bad';
+    return 'warn';
+  }
+  function pill(kind, label, title) {
+    const p = node('span', `pill ${kind}`);
+    p.append(node('i', 'dot'), node('span', '', label));
+    if (title) p.title = title;
+    return p;
+  }
+  function chip(kind, label, title) {
+    const c = node('span', `chip ${kind}`);
+    c.append(node('i', 'dot'), node('span', '', label));
+    if (title) c.title = title;
+    return c;
+  }
+  function overallHealth() {
+    if (S.stateError) return { kind: 'bad', label: '状态获取失败', detail: S.stateError };
+    if (!S.state) return { kind: 'unknown', label: '正在获取状态', detail: '' };
+    const services = list(S.state.services);
+    if (!services.length) return { kind: 'unknown', label: '状态未知', detail: '后端未提供组件状态' };
+    const bad = []; const warn = [];
+    services.forEach((s) => { const kind = healthKind(serviceStatus(s)); if (kind === 'bad') bad.push(s.id); else if (kind === 'warn') warn.push(s.id); });
+    if (bad.length) return { kind: 'bad', label: `${bad.length} 个组件异常`, detail: bad.join('、') };
+    if (warn.length) return { kind: 'warn', label: '部分组件状态未知', detail: warn.join('、') };
+    return { kind: 'good', label: '运行正常', detail: '' };
+  }
   function updateGlobal() {
     const host = obj(S.state?.host);
     $('hostname').textContent = text(host.hostname, 'Rock 5B');
+    const version = $('host-version');
+    const versionText = text(host.os_version || host.os, '');
+    version.textContent = versionText; version.hidden = !versionText;
     const status = $('global-status');
-    const ha = serviceMatch('core'); const supervisor = serviceMatch('supervisor'); const docker = serviceMatch('docker');
-    status.replaceChildren(statusBadge(S.stateError ? 'unavailable' : S.state ? 'available' : 'unknown', '宿主 API · '), statusBadge(serviceStatus(ha), 'HA · '), statusBadge(serviceStatus(supervisor), 'Supervisor · '), statusBadge(serviceStatus(docker), 'Docker · '));
-    $('freshness').textContent = fresh() ? `采样 ${time(S.metrics.sample_time)}${S.demo ? ' · 演示样本' : ''}` : `N/A · ${metricReason(null)}`;
+    const overall = overallHealth();
+    const components = [['HA', 'core'], ['Supervisor', 'supervisor'], ['Docker', 'docker']].map(([label, id]) => {
+      const s = serviceMatch(id);
+      return chip(s ? healthKind(serviceStatus(s)) : 'warn', `${label} ${s ? statusLabel(serviceStatus(s)) : '未知'}`);
+    });
+    status.replaceChildren(pill(overall.kind, overall.label, overall.detail), ...components);
+    $('freshness').textContent = fresh() ? `采样 ${clock(S.metrics.sample_time)}${S.demo ? ' · 演示' : ''}` : S.metrics ? '采样已过期' : '等待采样';
     $('state-time').textContent = S.stateAt ? `状态获取于 ${time(S.stateAt)}` : '尚未获取状态';
     const messages = [S.stateError ? `状态获取失败：${S.stateError}。页面中的状态可能陈旧。` : '', S.metricError || (S.metrics?.status && S.metrics.status !== 'ok') ? `监控降级：${metricReason(null)}` : '', !S.csrf && S.authenticated ? '会话未提供 CSRF，写操作不可用；只读快照仍可查看。' : ''].filter(Boolean);
     $('connection-banner').hidden = messages.length === 0; $('connection-banner').textContent = messages.join(' ');
@@ -688,13 +753,12 @@
   }
   function renderPage() {
     if (!S.authenticated) return;
-    const [title, kicker, description] = PAGES[S.page];
-    $('page-title').textContent = title; $('page-kicker').textContent = kicker; $('page-description').textContent = description;
+    const [title, description] = PAGES[S.page];
+    $('page-title').textContent = title; $('page-description').textContent = description;
     document.title = `${title} · Rock 5B 宿主管理`;
     if (S.page === 'terminal' && $('terminal-viewport')) return;
     disposeSSH?.(); disposeSSH = null;
     const root = $('page-content'); root.replaceChildren(); root.setAttribute('aria-busy', 'false');
-    root.append(node('p', 'small muted', `页面对象快照：${S.stateAt ? time(S.stateAt) : '尚未获取'} · 顶部状态与指标自动更新；详情 / 编辑通过刷新或重新进入更新，不重置正在操作的表单。`));
     if (!S.state && !['terminal', 'logs', 'files'].includes(S.page)) root.append(note(S.stateError || '正在获取状态；以下 N/A 不是零值。', S.stateError ? 'warning' : ''));
     const renderers = { overview: renderOverview, system: renderSystem, access: renderAccess, hardware: renderHardware, containers: renderContainers, disks: renderDisks, backups: renderBackups, files: renderFiles, logs: renderLogs, terminal: renderTerminal, settings: renderSettings };
     renderers[S.page](root);
@@ -1185,32 +1249,52 @@
   }
   function renderOverview(root) {
     const host = obj(S.state?.host);
-    const id = panel('宿主身份', statusBadge(S.stateError ? 'unavailable' : S.state ? 'available' : 'unknown', '快照 API · '));
-    id.append(identity([['板型 / 主机名', `${text(host.board, 'N/A · 后端未提供板型')} / ${text(host.hostname)}`], ['OS / 发行修订', `${text(host.os_version)} / ${text(host.revision)}`], ['内核 / 架构', `${text(host.kernel)} / ${text(host.architecture)}`], ['运行时间', text(host.uptime, 'N/A · 未提供运行时间')]]));
-    if (host.reason) id.append(note(host.reason));
-    root.append(id);
-    root.append(append(node('div', 'grid four'), metricCard('CPU · 总体使用率', /^(cpu[._]usage|cpu[._]total[._]usage|cpu[._]total|cpu_usage_percent)$/i), metricCard('内存 · 使用量 / 比例', /^(memory[._]used|memory[._]usage|memory_usage_percent|memory[._]used[._]percent)$/i, { pairPattern: /^(memory[._]used[._]percent|memory[._]usage_percent|memory_usage_percent)$/i }), metricCard('数据盘 · 已用空间', /^(disk[._]usage|disk[._]used[._]percent|data[._]usage|disk_usage_percent)$/i), metricCard('CPU · 温度', TEMPERATURE, { kind: 'cpu' })));
-    root.append(append(node('div', 'grid two'), trend('CPU 短期趋势', /^(cpu[._]usage|cpu[._]total[._]usage|cpu[._]total|cpu_usage_percent)$/i), trend('温度短期趋势', TEMPERATURE, { kind: 'cpu' })));
-    const components = panel('组件状态', link('进入日志与诊断 →', 'logs'));
+    const overall = overallHealth();
+    const state = node('div', 'state-line');
+    const meta = [text(host.board, ''), text(host.os_version || host.os, ''), host.kernel ? `内核 ${text(host.kernel)}` : '', host.uptime ? `已运行 ${text(host.uptime)}` : ''].filter(Boolean).join(' · ');
+    state.append(
+      pill(overall.kind, overall.label, overall.detail),
+      node('span', 'state-text', overall.detail ? `异常组件：${overall.detail}` : S.state ? '所有组件状态正常。' : '正在获取宿主状态。'),
+      node('span', 'state-meta', meta || '后端未提供宿主信息'));
+    root.append(state);
+    if (obj(host.config_import).warning) root.append(note(obj(host.config_import).warning, 'warning'));
+
+    root.append(append(node('div', 'grid four'),
+      metricCard('CPU 使用率', /^(cpu[._]usage|cpu[._]total[._]usage|cpu[._]total|cpu_usage_percent)$/i),
+      metricCard('内存使用', /^(memory[._]used|memory[._]usage|memory_usage_percent|memory[._]used[._]percent)$/i, { pairPattern: /^(memory[._]used[._]percent|memory[._]usage_percent|memory_usage_percent)$/i }),
+      diskUsageCard(),
+      metricCard('CPU 温度', TEMPERATURE, { kind: 'cpu' })));
+    root.append(append(node('div', 'grid two'), trend('CPU 使用率 · 近 15 分钟', /^(cpu[._]usage|cpu[._]total[._]usage|cpu[._]total|cpu_usage_percent)$/i), trend('CPU 温度 · 近 15 分钟', TEMPERATURE, { kind: 'cpu' })));
+
+    const components = panel('组件状态', link('查看日志 →', 'logs'));
     const services = list(S.state?.services);
-    if (!services.length) components.append(empty('N/A · 后端未提供组件状态。宿主与应用故障应分别核对。'));
-    else components.append(table(['组件', '状态', '版本', '原因 / 最近错误', '检查'], services.map((s) => [text(s.id), statusBadge(serviceStatus(s)), text(s.version), text(s.reason, '未提供异常原因'), LOG_SOURCES.some(([id]) => id === s.id) ? button('查看日志', () => openLogs(s.id), 'small-button') : node('span', 'muted', '—')]), '状态来自最近一次宿主快照；不是自动维修建议'));
-    root.append(components, repairPanel(), serviceControlPanel(), slotsPanel(), hostPowerPanel(), jobsPanel(), healthHistoryPanel(), repairHistoryPanel());
-    const storage = panel('本地硬盘空间监控');
+    if (!services.length) components.append(empty('后端未提供组件状态。'));
+    else components.append(table(['组件', '状态', '版本', '说明', '日志'], services.map((s) => [text(s.id), statusBadge(serviceStatus(s)), text(s.version, '—'), text(s.reason, '—'), LOG_SOURCES.some(([id]) => id === s.id) ? button('查看日志', () => openLogs(s.id), 'small-button') : node('span', 'muted', '—')])));
+    root.append(components);
+
+    const maintenance = node('details', 'fold');
+    append(maintenance, node('summary', '', '维护与修复'), append(node('div', 'fold-body'), repairPanel(), serviceControlPanel(), slotsPanel(), hostPowerPanel(), jobsPanel(), healthHistoryPanel(), repairHistoryPanel()));
+    root.append(maintenance);
+
+    const details = node('details', 'fold');
+    const identityPanel = panel('宿主信息');
+    identityPanel.append(identity([
+      ['板型 / 主机名', `${text(host.board, '未提供板型')} / ${text(host.hostname)}`],
+      ['系统 / 版本', `${text(host.os, '未提供')} / ${text(host.os_version || host.revision)}`],
+      ['内核 / 架构', `${text(host.kernel)} / ${text(host.architecture)}`],
+      ['运行时间', text(host.uptime, '未提供运行时间')],
+      ...(host.slot ? [['启动槽位', text(host.slot)]] : [])]));
+    if (host.reason) identityPanel.append(note(host.reason));
+    const storage = panel('本地存储');
     const disks = list(S.state?.disks);
-    storage.append(disks.length ? table(['标识', '挂载点', '容量', '已用', '使用率', '可用', '保护 / 原因'], disks.map((d) => [
+    storage.append(disks.length ? table(['标识', '挂载点', '容量', '已用', '使用率', '可用', '说明'], disks.map((d) => [
       text(d.id), text(d.mount), bytesLabel(d.total_bytes), bytesLabel(d.used_bytes),
       typeof d.used_percent === 'number' ? `${number(d.used_percent)} %` : 'N/A',
-      bytesLabel(d.free_bytes), text(d.reason, '文件系统只读；不提供格式化或卷删除')
-    ])) : empty('N/A · 未提供本地挂载容量；不推测空间或健康状态。'));
-    storage.append(note('容量随快照刷新；使用率按 statvfs 的 total / free 计算，不等于 SMART 健康结论。详细明细见「磁盘」页。'));
-    root.append(storage);
-    if (obj(host.config_import).warning) root.append(note(obj(host.config_import).warning, 'warning'));
-    const events = panel('近期事件');
-    const auditEvents = list(obj(S.state?.settings).audit).map((a) => ({ time: a.time, target: a.target || 'host', message: `${text(a.operation)} · ${text(a.status)}` }));
-    const records = list(S.state?.events || obj(S.state?.settings).events || auditEvents);
-    events.append(records.length ? table(['时间', '对象', '事件'], records.slice(0, 20).map((e) => [time(e.time || e.sample_time), text(e.target || e.source), text(e.message || e.reason)])) : empty('后端未提供近期事件；前端不生成虚构的运行记录。'));
-    root.append(events);
+      bytesLabel(d.free_bytes), text(d.reason, '只读')])) : empty('后端未提供本地挂载容量。'));
+    const audit = list(obj(S.state?.settings).audit);
+    const auditPanel = audit.length ? append(panel('操作审计'), table(['时间', '对象 / 动作', '结果'], audit.slice(0, 10).map((a) => [time(a.time), `${text(a.target || 'host')} / ${text(a.operation)}`, statusBadge(a.status)]))) : null;
+    append(details, node('summary', '', '技术细节'), append(node('div', 'fold-body'), identityPanel, storage, auditPanel));
+    root.append(details);
   }
   function historyPoints(pattern, options = {}) {
     const history = Array.isArray(S.metrics?.history) ? S.metrics.history : [];
@@ -1788,14 +1872,15 @@
   }
 
   function sshEditor() {
-    const p = panel('SSH · 结构化救援事务');
+    const p = node('div', 'ssh-editor');
     let snapshot = obj(obj(S.state?.host).ssh || obj(S.state?.settings).ssh);
     let pending = snapshot.pending; let approved = null; let busy = false; let disposed = false;
     let rollbackAttempted = false; let inputRevision = 0; let keyBusy = false;
     // Confirmation codes belong only to this mounted component, never to S.tasks or storage.
     let confirmationCode = ''; let codeTransaction = ''; let codePhase = '';
-    const summary = node('div'); const keysView = node('div'); const transactions = node('div');
-    const reason = note('', 'warning'); const validation = node('p', 'small muted');
+    const stateLine = node('div', 'state-line');
+    const summary = node('div'); const keysView = node('div'); const sourcesView = node('div'); const transactions = node('div');
+    const reason = node('p', 'small muted'); const validation = node('p', 'small muted');
     const previewOutput = node('div'); const execution = node('div'); const codeView = node('div');
     execution.setAttribute('role', 'status'); execution.setAttribute('aria-live', 'polite');
     const form = node('form');
@@ -1884,7 +1969,9 @@
       purgePassword.disabled = !purgeReady || !authorized() || busy;
       if (!purgeReady) purgePassword.value = '';
       if (purgeKeys) purgeKeys.disabled = !purgeReady || !authorized() || busy || !purgePassword.value;
-      reason.textContent = blocked || (S.demo ? '隔离 fixture 可编辑；模拟结果不改变本机或实机 SSH。' : '生产 SSH 端口固定为官方 22222；写入等价官方 CONFIG 导入结果，须新 SSH 连接确认。');
+      const hint = blocked || (S.demo ? '隔离演示：修改只对演示后端生效，不影响本机或实机 SSH。' : '修改后先预览差异；应用后须从新的 SSH 连接确认。');
+      reason.className = blocked ? 'note warning' : 'small muted';
+      reason.textContent = hint;
     }
     function invalidate() {
       inputRevision++; approved = null;
@@ -1895,28 +1982,63 @@
       const base = current.trim(); const clean = line.trim();
       return base ? `${base}\n${clean}` : clean;
     }
-    const generateKey = button('浏览器生成 Ed25519 密钥对', async () => {
+    const keyResult = node('div', 'key-result'); keyResult.id = 'key-result';
+    let keyPair = null;
+    function downloadKeyPair() {
+      const blob = new Blob([keyPair.privateKey], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = node('a'); a.href = url; a.download = keyPair.name;
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    async function copyText(value) {
+      if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(value); return true; }
+      const area = node('textarea', 'mono'); area.value = value; area.setAttribute('readonly', ''); area.style.position = 'fixed'; area.style.opacity = '0';
+      document.body.append(area); area.select();
+      const ok = document.execCommand('copy'); area.remove(); return ok;
+    }
+    function renderKeyResult() {
+      if (!keyPair) { keyResult.replaceChildren(); return; }
+      const pub = node('textarea', 'mono'); pub.value = keyPair.publicKey; pub.readOnly = true; pub.rows = 2; pub.setAttribute('aria-label', '新生成的公钥');
+      const copy = button('复制公钥', async () => {
+        const ok = await copyText(keyPair.publicKey).catch(() => false);
+        copy.textContent = ok ? '已复制' : '复制失败，请手动选择复制';
+      });
+      const download = button('下载私钥', () => downloadKeyPair());
+      let shown = false;
+      const reveal = button('显示私钥', () => {
+        shown = !shown;
+        const priv = $('key-private');
+        if (shown && priv) priv.hidden = false;
+        else if (priv) priv.hidden = true;
+        else {
+          const area = node('textarea', 'mono'); area.id = 'key-private'; area.value = keyPair.privateKey; area.readOnly = true; area.rows = 8; area.setAttribute('aria-label', '新生成的私钥');
+          keyResult.append(area);
+        }
+        reveal.textContent = shown ? '隐藏私钥' : '显示私钥';
+      });
+      keyResult.replaceChildren(
+        note('公钥已填入上方“添加公钥”。私钥只保留在本页，请立即下载保存；刷新或离开页面后无法再次获取。', 'warning'),
+        append(node('div', 'form-grid'), field('公钥', pub)), append(node('div', 'form-actions'), copy, download, reveal));
+    }
+    const generateKey = button('生成密钥对', async () => {
       if (editReason() || keyBusy || !authorized() || !window.HAOSKeyGen) return;
       keyBusy = true; syncButtons();
       try {
         const pair = await window.HAOSKeyGen.generateEd25519(keyComment.value);
         if (!live()) return;
-        const blob = new Blob([pair.privateKey], { type: 'text/plain;charset=utf-8' });
-        const url = URL.createObjectURL(blob);
-        const a = node('a'); a.href = url; a.download = `haos-rock5b-ed25519-${Date.now()}.key`;
-        document.body.append(a); a.click(); a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        keyPair = { ...pair, name: `haos-rock5b-ed25519-${new Date().toISOString().slice(0, 10)}.key` };
         addKeys.value = appendKeyLine(addKeys.value, pair.publicKey);
         invalidate();
-        execution.replaceChildren(note(`已在浏览器生成 Ed25519 密钥对（指纹 ${pair.fingerprint}）：私钥已下载到本地文件，仅此一次，不会发送到管理器；请将私钥保存到安全 SSH 客户端，公钥随下方事务提交。`, 'warning'));
-        announce('已在浏览器生成密钥对，私钥已下载到本地。');
-      } catch (error) { if (live()) execution.replaceChildren(note(`密钥生成失败：${error.message}`, 'danger')); }
+        renderKeyResult();
+        announce('已生成密钥对。');
+      } catch (error) { if (live()) keyResult.replaceChildren(note(`密钥生成失败：${error.message}`, 'danger')); }
       finally { keyBusy = false; if (live()) syncButtons(); }
     }, '', true);
     keyUpload.addEventListener('change', async () => {
       const file = keyUpload.files?.[0]; keyUpload.value = '';
       if (!file || editReason() || keyBusy || !authorized()) return;
-      if (file.size > 65536) { execution.replaceChildren(note('公钥文件超过 64 KiB；仅接受 OpenSSH 公钥文本。', 'danger')); return; }
+      if (file.size > 65536) { keyResult.replaceChildren(note('公钥文件超过 64 KiB；仅接受 OpenSSH 公钥文本。', 'danger')); return; }
       keyBusy = true; syncButtons();
       try {
         const content = await file.text();
@@ -1926,8 +2048,8 @@
         if (!lines.length || lines.some((line) => !publicKey.test(line) || /PRIVATE[ \t]+KEY/i.test(line))) throw new Error('文件不是逐行 OpenSSH 公钥；不接收私钥、密码或带选项的 authorized_keys。');
         addKeys.value = lines.reduce((value, line) => appendKeyLine(value, line), addKeys.value);
         invalidate();
-        execution.replaceChildren(note(`已从 ${file.name} 读入 ${lines.length} 条公钥；未读取私钥，请预览差异后再应用。`));
-      } catch (error) { if (live()) execution.replaceChildren(note(`公钥文件读取失败：${error.message}`, 'danger')); }
+        keyResult.replaceChildren(note(`已从 ${file.name} 读入 ${lines.length} 条公钥，预览差异后再应用。`));
+      } catch (error) { if (live()) keyResult.replaceChildren(note(`公钥文件读取失败：${error.message}`, 'danger')); }
       finally { keyBusy = false; if (live()) syncButtons(); }
     });
     function renderEvidence(resetInputs = false) {
@@ -1936,7 +2058,18 @@
         ? `第 ${p.step}/${p.steps} 步，尚未提交`
         : ({ disable: '第 1/1 步，尚未提交', trial: '第 1/2 步，尚未提交', final: '第 2/2 步，尚未提交' }[p.phase] || '');
       const policy = obj(snapshot.boot_policy);
-      const summaryRows = [['环境', snapshot.fixture === true ? '隔离 fixture · 非实机' : '生产 / 非 fixture'], ['当前启用', typeof snapshot.enabled === 'boolean' ? snapshot.enabled ? '启用' : '停用' : 'N/A'], ['当前端口', snapshot.port], ['监听端口（快照）', list(snapshot.listening_ports).join(' / ') || '无监听 / 未提供'], ['持久配置启用', typeof snapshot.configured?.enabled === 'boolean' ? snapshot.configured.enabled ? '启用' : '停用' : 'N/A'], ['持久配置端口', snapshot.configured?.port], ['认证方式', '仅公钥认证；不开放密码登录']];
+      const enabledNow = typeof snapshot.enabled === 'boolean' ? snapshot.enabled : null;
+      const keyCount = list(snapshot.public_keys).length;
+      const listening = list(snapshot.listening_ports).join(' / ');
+      const headline = enabledNow === null ? 'SSH 状态未知' : enabledNow ? 'SSH 已启用' : 'SSH 已停用';
+      const detail = enabledNow === null ? '' : enabledNow
+        ? `端口 ${text(snapshot.port)} · 仅公钥认证 · ${keyCount} 把公钥${listening ? ` · 监听 ${listening}` : ''}`
+        : `仅公钥认证 · ${keyCount} 把公钥`;
+      stateLine.replaceChildren(
+        pill(enabledNow === true ? 'good' : '', headline),
+        node('span', 'state-text', detail || '后端未提供 SSH 运行状态'),
+        node('span', 'state-meta', pending ? `有待确认事务 · ${phaseLabel(pending.phase)}` : text(snapshot.reason, '')));
+      const summaryRows = [['环境', snapshot.fixture === true ? '隔离 fixture · 非实机' : '生产 / 非 fixture'], ['当前启用', typeof snapshot.enabled === 'boolean' ? snapshot.enabled ? '启用' : '停用' : 'N/A'], ['当前端口', snapshot.port], ['监听端口（快照）', listening || '无监听 / 未提供'], ['持久配置启用', typeof snapshot.configured?.enabled === 'boolean' ? snapshot.configured.enabled ? '启用' : '停用' : 'N/A'], ['持久配置端口', snapshot.configured?.port], ['认证方式', '仅公钥认证；不开放密码登录']];
       if (Object.keys(policy).length) summaryRows.push(['开机持久停用标记', policy.marker_present === true ? '已写入（重启后保持停用）' : policy.marker_present === false ? '未写入' : 'N/A · 宿主未提供标记状态']);
       summaryRows.push(['快照原因', snapshot.reason]);
       summary.replaceChildren(statusBadge(snapshot.status), kv(summaryRows));
@@ -1946,7 +2079,7 @@
         port.value = text(snapshot.configured?.port, ''); addKeys.value = ''; removals.clear();
         const keys = list(snapshot.public_keys);
         const lockedFingerprints = new Set(keys.filter((key) => key.readonly !== false || key.protected !== false || key.verified !== true).map((key) => key.fingerprint));
-        keysView.replaceChildren(keys.length ? table(['选择删除', '算法 / 公钥指纹', '注释', '来源', '验证 / 保护'], keys.map((key) => {
+        keysView.replaceChildren(keys.length ? table(['', '算法 / 公钥指纹', '注释', '来源', '保护'], keys.map((key) => {
           const fingerprint = key.fingerprint;
           const locked = typeof fingerprint !== 'string' || !fingerprint || lockedFingerprints.has(fingerprint);
           const control = input('checkbox'); control.checked = false; control.disabled = true;
@@ -1954,21 +2087,20 @@
           if (!removals.has(fingerprint)) removals.set(fingerprint, { control, locked });
           else { control.disabled = true; control.setAttribute('aria-label', `重复来源公钥 ${text(fingerprint)}；使用首条指纹选择`); }
           control.addEventListener('change', invalidate);
-          return [control, append(node('div'), node('span', '', key.algorithm), node('p', 'mono', fingerprint)), key.comment || '无注释', key.source, `${key.verified === true ? '已验证' : '未验证'} · ${key.protected === true ? '救援钥保护' : key.readonly !== false ? '来源只读' : '宿主复核后可删除'}`];
-        }), '按公钥指纹删除；只读 / 受保护 / 未验证条目不可直接勾选') : note('未提供公钥清单；不会擅自删除或导出密钥。'));
+          return [control, append(node('div'), node('span', '', key.algorithm), node('p', 'mono', fingerprint)), key.comment || '无注释', key.source, `${key.verified === true ? '已验证' : '未验证'} · ${key.protected === true ? '救援钥保护' : key.readonly !== false ? '来源只读' : '可删除'}`];
+        }), '勾选要删除的公钥；受保护、只读或未验证的公钥不能直接删除') : note('未提供公钥清单。'));
         const sources = list(snapshot.sources);
-        keysView.append(sources.length ? table(['配置来源', '存在', '可读取', '原因'], sources.map((source) => [source.id, typeof source.present === 'boolean' ? source.present ? '是' : '否' : 'N/A', typeof source.readable === 'boolean' ? source.readable ? '是' : '否' : 'N/A', source.reason])) : note('来源状态未提供；以宿主拒绝冲突与救援保护为准。'));
+        sourcesView.replaceChildren(sources.length ? table(['配置来源', '存在', '可读取', '原因'], sources.map((source) => [source.id, typeof source.present === 'boolean' ? source.present ? '是' : '否' : 'N/A', typeof source.readable === 'boolean' ? source.readable ? '是' : '否' : 'N/A', source.reason])) : note('来源状态未提供。'));
       }
       transactions.replaceChildren();
       if (pending) {
         const rows = [['事务 ID', pending.id], ['阶段（宿主返回）', phaseLabel(pending.phase)]];
         const step = stepLabel(pending); if (step) rows.push(['事务步骤', step]);
         rows.push(['宿主剩余秒数（读取时）', Number.isFinite(pending.remaining_seconds) ? `${pending.remaining_seconds} 秒` : 'N/A · 未提供'], ['旧端口 → 新端口（快照）', `${text(pending.old_port)} → ${text(pending.new_port)}`], ['原因', pending.reason]);
-        transactions.append(note('待确认事务：不是已安全生效。现有网页连接在线不证明新 SSH 可达。', 'warning'), kv(rows));
-      } else transactions.append(note(S.ssh.needsRefresh ? '待确认状态未知；先刷新快照，不推断超时或恢复。' : '此快照没有 pending 事务；不是后续状态保证。'));
+        transactions.append(note('事务尚未确认生效；当前网页连接正常不代表新的 SSH 可达。', 'warning'), kv(rows));
+      } else transactions.append(node('p', 'small muted', S.ssh.needsRefresh ? '待确认状态未知，请先刷新快照。' : '当前没有待确认的 SSH 事务。'));
       const last = snapshot.last_transaction;
-      if (last) transactions.append(node('h3', '', '最近事务 / 恢复证据'), kv([['事务 ID', last.id], ['阶段', phaseLabel(last.phase)], ['已恢复', last.restored === true ? '宿主明确报告已恢复' : last.restored === false ? '宿主未报告恢复成功' : 'N/A · 未提供恢复结论'], ['原因', last.reason]]));
-      transactions.append(node('p', 'small muted', '秒数只展示宿主最后返回值，不运行网页倒计时。网页不是守护进程；到期不自动确认、重试或宣称已恢复。请手动刷新SSH状态核对。'));
+      if (last) transactions.append(node('h3', '', '最近事务'), kv([['事务 ID', last.id], ['阶段', phaseLabel(last.phase)], ['已恢复', last.restored === true ? '宿主明确报告已恢复' : last.restored === false ? '宿主未报告恢复成功' : 'N/A · 未提供恢复结论'], ['原因', last.reason]]));
     }
     // SSH broker calls return synchronously; bypass generic Tasks so one-time codes
     // cannot enter task parameters/results. Never retry a mutation automatically.
@@ -2015,7 +2147,7 @@
       } catch (error) { if (live()) { S.ssh.needsRefresh = true; execution.replaceChildren(note(error.message, 'danger')); } }
       finally { busy = false; if (live()) syncButtons(); }
     }
-    const refresh = button('刷新SSH状态', reloadSnapshot);
+    const refresh = button('刷新 SSH 状态', reloadSnapshot);
     const preview = node('button', '', '预览 SSH 差异'); preview.type = 'submit';
     const apply = button('应用已预览 SSH 事务', async () => {
       if (editReason() || !approved) return;
@@ -2119,7 +2251,8 @@
     }, 'danger-button', true);
     append(purgeBlock, note('仅在 SSH 已停用时可用：删除 authorized_keys 中的全部公钥并写入持久停用标记；SSH 保持停用，重启后仍停用。重新启用须先添加公钥并从新 SSH 连接确认。', 'warning'), append(node('div', 'form-grid'), field('清空公钥：重新输入当前管理员密码', purgePassword)), append(node('div', 'form-actions'), purgeKeys));
     purgePassword.addEventListener('input', syncButtons);
-    form.addEventListener('input', (event) => { if ([enabled, port, addKeys].includes(event.target)) invalidate(); });
+    addKeys.addEventListener('input', invalidate);
+    form.addEventListener('input', (event) => { if ([enabled, port].includes(event.target)) invalidate(); });
     sshPassword.addEventListener('input', syncButtons);
     enabled.addEventListener('change', invalidate);
     form.addEventListener('submit', async (event) => {
@@ -2147,20 +2280,41 @@
       } catch (error) { if (live()) previewOutput.replaceChildren(note(error.message, 'danger')); }
       finally { busy = false; if (live()) syncButtons(); }
     });
-    append(form, append(node('div', 'form-grid'), field('SSH 启用 / 停用', enabled), field(S.demo ? 'SSH 端口（1024–65535）' : 'SSH 端口（生产固定 22222）', port), field('添加公钥（仅 public key，每行一条；不接收私钥或密码）', addKeys, 'full'), append(node('div', 'form-grid'), field('生成密钥注释', keyComment), field('或上传 .pub 公钥文件', keyUpload)), append(node('div', 'form-actions'), generateKey)), keysView,
-      note('readonly / protected 公钥不能直接勾选删除。救援钥替换必须先添加新公钥并完成新连接确认，再另起事务删除可删除的旧钥；CONFIG 等来源冲突由宿主拒绝，不能用混合增删绕过保护。浏览器生成的私钥只下载一次、不发送到管理器；请妥善保管私钥，仅在确认阶段用新公钥建立真实 SSH 连接。', 'warning'), validation, reason,
-      append(node('div', 'form-actions'), preview, apply), previewOutput);
+    const keysPanel = panel('公钥');
+    const addBlock = node('div', 'add-key');
+    append(addBlock,
+      node('h3', '', '添加公钥'),
+      field('粘贴 OpenSSH 公钥（每行一条，不接收私钥或密码）', addKeys, 'full'),
+      append(node('div', 'form-grid'), field('生成密钥的注释', keyComment), field('或上传 .pub 公钥文件', keyUpload)),
+      append(node('div', 'form-actions'), generateKey),
+      keyResult);
+    append(keysPanel, keysView, addBlock, node('p', 'small muted', '受保护的救援公钥不能直接勾选删除；替换救援钥须先添加新公钥并完成新连接确认。'));
+
+    const settingsPanel = panel('连接设置');
+    append(form,
+      append(node('div', 'form-grid'), field('SSH 启用 / 停用', enabled), field(S.demo ? 'SSH 端口（1024–65535）' : 'SSH 端口（固定 22222）', port)),
+      validation, reason,
+      append(node('div', 'form-actions'), preview, apply),
+      previewOutput);
+    settingsPanel.append(form);
+
+    const pendingPanel = panel('待确认事务', append(node('div', 'actions'), refresh, rollback, proof));
+    append(pendingPanel, transactions, codeView,
+      S.demo ? null : append(node('div', 'form-grid'), field('停用确认：重新输入当前管理员密码', sshPassword), append(node('div', 'form-actions'), confirmDisable)),
+      execution);
+
+    const detailsFold = node('details', 'fold');
+    const snapshotPanel = panel('SSH 快照');
+    append(snapshotPanel, summary, sourcesView);
+    append(detailsFold, node('summary', '', '技术细节'), append(node('div', 'fold-body'), snapshotPanel, purgeBlock,
+      note(S.demo ? '模拟确认只在隔离演示生效，不代表实机 SSH。' : '启用或修改公钥须从真实的新 SSH 连接运行 haos-manager ssh-confirm；停用须重新输入当前管理员密码。', 'warning')));
+
+    p.append(stateLine);
     if (writable(snapshot) && writable(latest())) {
-      append(p, summary, form, node('h3', '', '事务 / 宿主回退状态'), transactions,
-        note(S.demo ? '模拟按钮仅调用 fixture 的内部新会话证明，不接收 SSH 密码或真实凭据；每阶段均需手动确认，非实机。' : '生产没有网页“新 SSH 确认”按钮。启用 / 改钥须从真实新 SSH 连接运行 haos-manager ssh-confirm；停用须重新输入当前管理员密码并撤销所有网页会话。不能用原连接、网页终端或串口代替新连接证明。', 'warning'),
-        append(node('div', 'actions'), refresh, rollback, proof),
-        S.demo ? null : append(node('div', 'form-grid'), field('停用确认：重新输入当前管理员密码', sshPassword), append(node('div', 'form-actions'), confirmDisable)),
-        S.demo ? null : purgeBlock,
-        execution, codeView);
+      p.append(settingsPanel, keysPanel, pendingPanel, detailsFold);
     } else {
-      append(p, summary, note(`当前仅提供只读查看，不显示修改控件：${text(snapshot.reason, '后端未声明 SSH 写入可用')}`, 'warning'),
-        node('h3', '', '事务 / 宿主回退状态'), transactions,
-        append(node('div', 'actions'), refresh), execution, codeView);
+      p.append(note(`当前仅可查看，不能修改：${text(snapshot.reason, '后端未声明 SSH 写入可用')}`, 'warning'),
+        append(panel('待确认事务', refresh), transactions, codeView, execution), detailsFold);
     }
     renderEvidence(true);
     // Initial controls are disabled until the returned section has been mounted.
@@ -2171,11 +2325,11 @@
   function renderAccess(root) {
     const host = obj(S.state?.host);
     root.append(sshEditor());
-    const tty = panel('TTY 与救援控制台', link('明确授权后进入网页终端 →', 'terminal'));
+    const tty = panel('TTY 与救援串口', link('打开网页终端 →', 'terminal'));
     const devices = list(host.tty || host.ttys || obj(S.state?.hardware).tty);
     // Backend tty entries: {id, device, role, readonly, reason}; no parameter values are collected, so no parameter column.
-    tty.append(devices.length ? table(['设备', '用途', '状态 / 原因'], devices.map((d) => [d.device || d.id || d.name, d.purpose || d.role, text(d.reason, '只读；本管理器不提供 TTY 参数写入')])) : empty('N/A · 后端未提供 TTY 发现结果。'));
-    tty.append(note('串口清单由宿主只读采集 /sys/class/tty 与 /sys/class/tty/console/active 得出；所有串口参数均为只读，本管理器不提供波特率等参数写入，也不会自动连接或发送字符。'));
+    tty.append(devices.length ? table(['设备', '用途', '说明'], devices.map((d) => [d.device || d.id || d.name, d.purpose || d.role, text(d.reason, '只读')])) : empty('后端未提供 TTY 发现结果。'));
+    tty.append(node('p', 'small muted', '串口清单由宿主只读采集；串口参数只读，管理器不提供修改。'));
     root.append(tty);
   }
 
@@ -2248,48 +2402,17 @@
     root.append(devices);
   }
   function fanPanel(entries) {
-    const p = panel('系统风扇 · 档位监控与手动调整');
+    const p = panel('系统风扇');
     const cooling = entries.filter((d) => d.kind === 'fan' || d.kind === 'cooling');
-    p.append(cooling.length ? table(['冷却设备', '类型', '当前档位', '可调范围', '保护 / 说明'], cooling.map((d) => [
+    p.append(cooling.length ? table(['冷却设备', '类型', '当前档位', '档位范围', '说明'], cooling.map((d) => [
       text(d.id), text(d.type),
       typeof d.state === 'number' ? `${number(d.state, 0)} / ${text(d.max_state, 'N/A')}` : 'N/A',
-      d.readonly === false ? `${text(d.min_state ?? 0, '0')}–${text(d.max_state, 'N/A')} · 可手动` : '只读',
+      `${text(d.min_state ?? 0, '0')}–${text(d.max_state, 'N/A')}`,
       text(d.reason, '非风扇 cooling device')
     ])) : empty('N/A · 后端未提供 cooling_device 风扇节点；不推测风扇状态。'));
-    const fan = cooling.find((d) => d.readonly === false && Number.isInteger(d.max_state) && Number.isInteger(d.min_state));
-    const out = node('div'); const exec = node('div');
-    const levels = fan ? Array.from({ length: fan.max_state - fan.min_state + 1 }, (_, i) => [String(fan.min_state + i), `档位 ${fan.min_state + i}${fan.min_state + i === 0 ? ' · 恢复自动调速' : ''}`]) : [];
-    const level = select(levels);
-    const form = node('form'); const reason = note('');
-    const preview = node('button', '', '预览风扇档位'); preview.type = 'submit';
-    let approved = null; let busy = false;
-    const allowed = () => !!fan && !!S.csrf && S.authenticated && !S.stateError;
-    const apply = button('应用手动档位', async () => {
-      if (!approved || Number(level.value) !== approved.level || Date.now() >= approved.expires) { invalidate(); return; }
-      const params = { service: 'fan', changes: { level: approved.level }, revision: approved.revision };
-      if (!await confirmAction('手动调整系统风扇档位', '将写入 /sys/class/thermal/cooling_device cur_state 并回读，重启后不保留。两线风扇无 RPM 传感器，PWM 不证明转动；低于 55 °C 时温控不会改写手动档位，超过 55 °C 后温控可能覆盖手动值；设为 0 恢复自动调速。', params)) return;
-      approved = null; apply.disabled = true; preview.disabled = true;
-      await runAt(exec, 'config.apply', params, '手动调整系统风扇档位');
-      await fetchState(true);
-    }, 'primary', true);
-    function invalidate() { approved = null; apply.disabled = true; out.replaceChildren(note('档位已变化或预览过期，必须重新预览。')); }
-    level.addEventListener('change', invalidate);
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault(); if (busy || !allowed() || !level.value) return;
-      const target = Number(level.value);
-      approved = null; busy = true; preview.disabled = true; apply.disabled = true;
-      const result = await runAt(out, 'config.preview', { service: 'fan', changes: { level: target } }, '风扇档位预览');
-      busy = false; preview.disabled = !allowed();
-      if (!result || target !== Number(level.value)) return;
-      const ok = result.ok === true && result.supported === true && result.readonly === false && result.service === 'fan'
-        && typeof result.revision === 'string' && /^[a-f0-9]{64}$/.test(result.revision) && result.changes?.level === target;
-      out.prepend(note(ok ? `可执行 · 当前档位 ${text(result.current, 'N/A')} → ${target} / ${text(result.max_state, 'N/A')}。${text(result.reason, '')}` : `调整禁用：${text(result.reason, '后端未声明可写风扇设备')}`, ok ? '' : 'warning'));
-      approved = ok ? { level: target, revision: result.revision, expires: Date.now() + 300000 } : null;
-      apply.disabled = !approved || !allowed();
-    });
-    append(form, append(node('div', 'form-grid'), field('手动档位（0 恢复自动）', level)), reason, append(node('div', 'form-actions'), preview, apply), out, exec);
-    reason.textContent = fan ? `已识别 ${fan.id} (${text(fan.type)})；后端按板级 pwm-fan 温控合同回读。${text(fan.reason, '')}` : '未发现可手动调整的 pwm-fan cooling device；手动写入保持禁用。';
-    p.append(form);
+    const zones = (S.metrics?.metrics || []).filter((m) => TEMPERATURE.test(String(m.id)));
+    p.append(zones.length ? table(['温区', '当前温度', '采样状态'], zones.map((m) => [text(m.id), readingLabel(m), metricReason(m) || '有效采样'])) : note('温度读数未提供；风扇档位仍以后端 cooling_device 回读为准。'));
+    p.append(note('风扇档位由内核温控按温度自动调节；管理器只读监控，不提供手动调速。'));
     return p;
   }
   function renderHardware(root) {
@@ -3507,60 +3630,56 @@
     return promise;
   }
   function renderTerminal(root) {
-    const t = S.terminal; const p = panel('授权终端会话');
-    const options = [['host', '宿主 · ROOT']];
-    list(S.state?.containers).forEach((c) => { if (terminalTargetable(c)) options.push([String(c.id), `${text(c.name || c.id)} · 容器`]); });
+    const t = S.terminal; const p = panel('终端');
+    const options = [['host', '宿主（root）']];
+    list(S.state?.containers).forEach((c) => { if (terminalTargetable(c)) options.push([String(c.id), `${text(c.name || c.id)}（容器）`]); });
     // Only eligible targets are listed (no "状态未知" placeholder); a stale selection falls back to host.
     const dropped = t.target && t.target !== 'host' && !options.some(([id]) => id === t.target) ? t.target : '';
     if (dropped) t.target = 'host';
     const target = select(options, t.target || 'host'); target.id = 'terminal-target';
-    const permission = node('div', 'terminal-permission'); permission.id = 'terminal-permission';
-    const password = input('password', '', 1024); password.autocomplete = 'off'; password.id = 'terminal-password'; password.required = !S.demo;
-    const check = input('checkbox'); check.id = 'terminal-confirm'; check.required = true;
-    const label = node('label', 'check-row'); label.htmlFor = check.id; append(label, check, node('span', '', '我已选择目标，并理解此会话可执行任意目标权限命令；关闭连接不保证收回脱离会话的作业'));
-    const form = node('form'); const connect = node('button', 'danger-button', '重新认证并授权连接'); connect.type = 'submit'; connect.id = 'terminal-connect';
-    const status = node('p', 'small muted', '未连接 · 未创建 PTY'); status.id = 'terminal-status';
+    const permission = node('p', 'small muted'); permission.id = 'terminal-permission';
+    const form = node('form'); const connect = node('button', 'danger-button', '连接'); connect.type = 'submit'; connect.id = 'terminal-connect';
+    const status = node('p', 'small muted', '未连接'); status.id = 'terminal-status';
     const viewport = node('div', 'terminal-viewport'); viewport.id = 'terminal-viewport';
     const exitFocus = button('移出终端焦点', () => $('terminal-close').focus()); exitFocus.id = 'terminal-focus-exit';
-    const close = button('关闭会话', () => closeTerminal('用户关闭连接；已请求关闭 WebSocket，等待后端 PTY 回收结果。')); close.id = 'terminal-close';
+    const close = button('断开连接', () => closeTerminal('已断开连接。')); close.id = 'terminal-close';
     const retry = button('重试加载终端资源', () => { resetTerminalResources(); renderPage(); }); retry.id = 'terminal-retry'; retry.hidden = !t.unavailable || S.demo;
-    const int = button('发送 INT', () => sendTerminal({ type: 'signal', signal: 'INT' })); int.id = 'terminal-int';
-    const term = button('发送 TERM', async () => {
-      if (await confirmAction('发送 TERM', '终止当前目标 PTY 进程组可能中断前台维护操作；不保证终止脱离会话的作业。', { target: t.target })) sendTerminal({ type: 'signal', signal: 'TERM' });
+    const int = button('发送 Ctrl+C', () => sendTerminal({ type: 'signal', signal: 'INT' })); int.id = 'terminal-int';
+    const term = button('结束会话进程', async () => {
+      if (await confirmAction('结束会话进程', '终止当前命令行的进程组，正在运行的命令会被中断。', { target: t.target })) sendTerminal({ type: 'signal', signal: 'TERM' });
     }, 'danger-button'); term.id = 'terminal-term';
     const updateTarget = () => {
       t.target = target.value;
-      permission.textContent = target.value === 'host' ? 'ROOT / 宿主 · 任意 root 命令不受普通参数白名单保护。仅 HTTP / WS 本地访问，单独重新认证；默认不录入终端输出。' : `容器 / ${target.value} · 权限由容器配置决定；无 shell、停止或引擎失效时不能连接。不自动启动 / 安装。`;
-      password.value = ''; check.checked = false;
       const c = list(S.state?.containers).find((v) => String(v.id) === target.value);
+      permission.textContent = target.value === 'host' ? '以 root 身份进入宿主命令行，可以执行任意命令。' : `进入容器 ${text(c?.name || target.value)} 的命令行，权限与容器本身相同。`;
       const blocked = target.value !== 'host' && (dockerAvailable() !== true || !terminalTargetable(c));
       const available = typeof window.Terminal === 'function' && typeof window.FitAddon?.FitAddon === 'function';
       connect.disabled = blocked || !available || !!t.unavailable || !S.csrf || t.connecting || !!t.ws;
       if ($('terminal-retry')) $('terminal-retry').hidden = !t.unavailable || S.demo;
       if (!available || t.unavailable) {
-        const reason = t.unavailable || '正在核验本地 xterm / addon-fit 资源；完成前终端不可用，不创建 PTY。';
+        const reason = t.unavailable || '正在加载终端组件…';
         viewport.replaceChildren(empty(reason)); status.textContent = reason;
       } else if (blocked) status.textContent = `目标不可用：${text(c?.reason, dockerAvailable() === false ? 'Docker 不可达' : '容器未运行或没有 shell')}。`;
-      else status.textContent = '未连接 · 需要你主动授权，不自动创建会话';
+      else status.textContent = '未连接';
     };
     target.addEventListener('change', updateTarget);
     form.addEventListener('submit', async (event) => {
-      event.preventDefault(); if (!check.checked || connect.disabled || t.connecting || t.ws) return;
+      event.preventDefault(); if (connect.disabled || t.connecting || t.ws) return;
       t.connecting = true; connect.disabled = true; target.disabled = true;
       const generation = ++t.generation; const selectedTarget = target.value;
-      status.textContent = '正在请求一次性授权；尚未创建终端。';
-      const credential = password.value; password.value = '';
+      status.textContent = '正在连接…';
       try {
-        const grant = await api('/api/terminal/grant', 'POST', { password: credential, confirm: true, target: selectedTarget });
+        const grant = await api('/api/terminal/grant', 'POST', { target: selectedTarget });
         if (generation !== t.generation || S.page !== 'terminal' || !S.authenticated) return;
         if (typeof grant.ticket !== 'string' || !grant.ticket || grant.ticket.length > 8192) throw new Error('后端没有返回有效的一次性终端 ticket。');
         startTerminal(grant.ticket, selectedTarget, generation);
-      } catch (error) { if (generation === t.generation) { status.textContent = `授权 / 连接失败：${error.message}`; t.connecting = false; target.disabled = false; connect.disabled = !S.csrf; } }
-      finally { password.value = ''; check.checked = false; }
+      } catch (error) {
+        if (generation === t.generation) { status.textContent = `无法连接：${error.message}`; t.connecting = false; target.disabled = false; connect.disabled = !S.csrf; }
+      }
     });
-    append(form, append(node('div', 'form-grid'), field('明确选择目标', target), S.demo ? note('隔离演示无需输入凭据；PTY 是否可用由演示后端明确返回。') : field('重新输入管理员密码（不自动填写）', password)), label, connect);
-    append(p, permission, form, status, append(node('div', 'toolbar'), exitFocus, close, retry, int, term), viewport, note('终端不自动录制输入输出。Shift+Tab 可离开终端输入，或使用上方“移出终端焦点”；无全局快捷键抢占 PTY 按键。离开此页会关闭当前连接，不自动重放命令。'));
-    if (dropped) p.append(note(`先前选择的终端目标 ${text(dropped)} 已不在可选列表（容器已停止、身份未识别或没有 shell），已改回宿主；请重新明确选择目标。`, 'warning'));
+    append(form, append(node('div', 'form-grid'), field('连接目标', target)), S.demo ? note('隔离演示不提供真实命令行。') : node('div'), append(node('div', 'form-actions'), connect));
+    append(p, permission, form, status, append(node('div', 'toolbar'), exitFocus, close, retry, int, term), viewport, note('终端内容不录制。Shift+Tab 可离开终端输入，或使用上方“移出终端焦点”；离开此页会断开连接。'));
+    if (dropped) p.append(note(`先前选择的终端目标 ${text(dropped)} 已不在可选列表（容器已停止、身份未识别或没有 shell），已改回宿主；请重新选择目标。`, 'warning'));
     root.append(p); updateTarget(); updateTerminalControls();
     loadTerminalResources().then(() => { if (S.page === 'terminal' && target.isConnected && !t.ws && !t.connecting) { updateTarget(); updateTerminalControls(); } });
   }
@@ -3568,7 +3687,18 @@
   const TERMINAL_RESUME_INTERVAL = 1000;
   const TERMINAL_RESIZE_DELAY = 200;
   const TERMINAL_RESUME_GONE = '连接中断，正在尝试接回会话…';
-  const TERMINAL_RESUME_FAILED = '会话无法接回，请重新输入密码授权';
+  const TERMINAL_RESUME_FAILED = '会话无法接回，请重新连接';
+  const TERMINAL_REASONS = {
+    ticket: '授权已失效，请重新点击连接', limit: '终端会话数量已达上限，请先断开其他终端',
+    container_missing: '容器不存在，请到容器页刷新列表', container_not_running: '容器未运行，请先启动容器',
+    container_unmanaged: '容器身份未经确认，不能进入终端', container_identity: '容器身份无效',
+    unavailable: '维护服务暂不可用，请稍后重试', closed: '连接已中断，请重新连接',
+  };
+  function terminalTargetLabel(target) {
+    if (target === 'host') return '宿主（root）';
+    const c = list(S.state?.containers).find((v) => String(v.id) === String(target));
+    return `容器 ${text(c?.name || target)}`;
+  }
   function startTerminal(ticket, target, generation) {
     const t = S.terminal;
     try {
@@ -3599,7 +3729,7 @@
     ws.addEventListener('open', () => {
       if (generation !== t.generation || !S.authenticated) { ws.close(); return; }
       ws.send(JSON.stringify({ ticket })); ticket = '';
-      $('terminal-status').textContent = resuming ? TERMINAL_RESUME_GONE : 'WebSocket 已连接，等待后端 ready；尚未声明 PTY 可用。';
+      $('terminal-status').textContent = resuming ? TERMINAL_RESUME_GONE : '正在建立会话…';
     });
     ws.addEventListener('message', (event) => {
       if (generation !== t.generation) return;
@@ -3612,25 +3742,33 @@
         if (resuming) {
           // 接回的 PTY 已存在，后端不会重发 ready；attached 即表示接回成功。
           t.ready = true; t.connecting = false; clearInterval(t.resumeTimer); t.resumeTimer = 0;
-          $('terminal-status').textContent = `真实 PTY 就绪 · ${target === 'host' ? 'ROOT / 宿主' : `容器 / ${target}`}`;
+          $('terminal-status').textContent = `已连接 · ${terminalTargetLabel(target)}`;
           announce('终端会话已接回。');
         }
         // 接回后的 PTY 可能保留旧尺寸：attach 之后强制重发一次当前尺寸。
         sendTerminalResize(true); updateTerminalControls();
       } else if (message.type === 'ready') {
         t.ready = true; t.connecting = false;
-        $('terminal-status').textContent = `真实 PTY 就绪 · ${target === 'host' ? 'ROOT / 宿主' : `容器 / ${target}`}`;
-        $('session-terminal').hidden = false; $('session-terminal').textContent = `终端已授权 · ${target === 'host' ? 'ROOT / 宿主' : target} · 任意目标权限命令；离页关闭；断线仅限时接回。`;
-        fitTerminal(); updateTerminalControls(); t.term?.focus(); announce('终端已就绪；请核对目标权限。');
+        $('terminal-status').textContent = `已连接 · ${terminalTargetLabel(target)}`;
+        $('session-terminal').hidden = false; $('session-terminal').textContent = `终端已连接 · ${terminalTargetLabel(target)} · 离开此页会断开`;
+        fitTerminal(); updateTerminalControls(); t.term?.focus(); announce('终端已就绪。');
       } else if (message.type === 'output' && typeof message.data === 'string') {
-        if (message.data.length > MAX_TEXT || t.outputPending + message.data.length > 1048576) { closeTerminal('终端输出背压超过 1 MiB，已关闭连接防止积压。'); return; }
+        if (message.data.length > MAX_TEXT || t.outputPending + message.data.length > 1048576) { closeTerminal('终端输出积压超过 1 MiB，已断开连接。'); return; }
         const size = message.data.length; t.outputPending += size;
         t.term?.write(message.data, () => { if (generation === t.generation) t.outputPending = Math.max(0, t.outputPending - size); });
       } else if (message.type === 'closed') {
-        closeTerminal(`后端结束会话：${text(message.reason, '未提供 PTY 回收原因；请核对审计')}`, true);
-      } else { closeTerminal('收到未支持的终端帧，已关闭连接。'); }
+        closeTerminal(`会话已结束${message.reason ? `：${text(message.reason)}` : ''}。`, true);
+      } else if (typeof message.error === 'string') {
+        closeTerminal(`无法连接：${TERMINAL_REASONS[message.code] || text(message.error, '后端拒绝了连接')}${TERMINAL_REASONS[message.code] ? `（${text(message.error)}）` : ''}`, true);
+      } else { closeTerminal('收到无法识别的终端数据，已断开连接。'); }
     });
-    ws.addEventListener('error', () => { if (generation === t.generation && $('terminal-status') && !resuming) $('terminal-status').textContent = '终端连接错误；请核对后端会话。'; });
+    ws.addEventListener('error', () => {
+      if (generation !== t.generation || resuming) return;
+      const blocked = Date.now() - (S.cspBlocked?.at || 0) < 5000 && S.cspBlocked?.uri?.startsWith('ws');
+      $('terminal-status').textContent = blocked
+        ? '浏览器安全策略阻止了 WebSocket 连接（CSP connect-src）。请更新固件，或换用最新版 Chrome / Edge / Firefox。'
+        : '无法建立 WebSocket 连接：网络不通、服务未运行或被浏览器拦截。';
+    });
     ws.addEventListener('close', (event) => {
       // closeTerminal 会先递增 generation，因此走到这里的一律不是前端主动关闭。
       if (generation !== t.generation) return;
@@ -3638,7 +3776,7 @@
       const remaining = TERMINAL_RESUME_WINDOW - (Date.now() - t.resumeAt);
       // 1008 表示后端拒绝接回（票据已用 / 过期 / 会话失效），不再重试。
       if (t.resume && event.code !== 1008 && remaining > 0) scheduleTerminalResume(event.code, remaining);
-      else closeTerminal(`${resuming || t.resume ? `${TERMINAL_RESUME_FAILED}；` : ''}连接结束（${event.code}）。${event.reason ? text(event.reason) : '未收到后端 PTY 回收确认；不会自动重连。'}`, resuming);
+      else closeTerminal(`${resuming || t.resume ? `${TERMINAL_RESUME_FAILED}；` : ''}${event.code === 1008 ? '后端拒绝了连接：授权或登录已失效，请重新连接。' : `连接已断开（${event.code}）。`}`, resuming);
     });
   }
   // 断线接回：每秒重试一次，直到 50 秒窗口结束；终端画面保留，期间不发送输入。
@@ -3698,8 +3836,7 @@
     t.term?.dispose(); t.term = null; t.fit = null; t.outputPending = 0;
     $('session-terminal').hidden = true; $('session-terminal').textContent = '';
     if ($('terminal-status')) $('terminal-status').textContent = reason || '会话已结束；未自动重连。';
-    if ($('terminal-viewport')) $('terminal-viewport').replaceChildren(empty(backendClosed ? reason : '未连接 · 终端输出未留存；PTY 回收需后端确认。'));
-    if ($('terminal-password')) $('terminal-password').value = '';
+    if ($('terminal-viewport')) $('terminal-viewport').replaceChildren(empty(backendClosed ? reason : '未连接'));
     updateTerminalControls();
   }
   function updateTerminalControls() {
@@ -3857,6 +3994,7 @@
   if (mobileNav.addEventListener) mobileNav.addEventListener('change', () => setSidebarOpen(false));
   setSidebarOpen(false);
   window.addEventListener('hashchange', () => navigate());
+  document.addEventListener('securitypolicyviolation', (event) => { S.cspBlocked = { at: Date.now(), uri: String(event.blockedURI || ''), directive: String(event.effectiveDirective || '') }; });
   window.addEventListener('pagehide', () => { disposeSSH?.(); disposeSSH = null; S.active = false; closeTerminal('页面已关闭。'); });
   window.addEventListener('pageshow', () => { if (!S.active) { S.active = true; bootstrap(); } });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.authenticated) { fetchMetrics(); fetchState(false); } });

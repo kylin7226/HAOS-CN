@@ -61,7 +61,8 @@ HAOS_MANAGER_DEPS_VERSION = 1
 HAOS_MANAGER_DEPS_SOURCE =
 HAOS_MANAGER_DEPS_DEPENDENCIES = \
 	haos-manager-aiohttp \
-	haos-manager-xterm-addon-fit
+	haos-manager-xterm-addon-fit \
+	haos-manager-tweetnacl
 
 define HAOS_MANAGER_DEPS_INSTALL_TARGET_CMDS
 	$(foreach lock,python.lock.json build.lock.json assets.lock.json,\

@@ -821,7 +821,7 @@ vm.runInContext(source.slice(source.indexOf('  const FILE_TRANSFER_LIMIT'), sour
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const source = fs.readFileSync(process.argv[1], 'utf8');
-assert.ok(source.includes("files: ['文件', 'HOST / FILES'"));
+assert.ok(source.includes("files: ['文件', '浏览与编辑宿主配置文件。']"));
 assert.ok(source.includes('files: renderFiles'));
 assert.ok(source.includes('function renderFiles(root)'));
 assert.ok(!/innerHTML|eval\(|document\.write/.test(source.slice(source.indexOf('  const FILE_TRANSFER_LIMIT'), source.indexOf('  function renderOverview('))));

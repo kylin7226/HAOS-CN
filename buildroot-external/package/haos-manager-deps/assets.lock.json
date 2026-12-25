@@ -45,6 +45,24 @@
         "addon-fit.mjs.map": "aa6780e7bd0ab43236bec1dc6f526b33b3cbc8f09ddf0e58df61359568793fa4"
       },
       "runtime_dependencies": ["haos-manager-xterm"]
+    },
+    {
+      "name": "tweetnacl",
+      "package": "haos-manager-tweetnacl",
+      "version": "1.0.3",
+      "url": "https://registry.npmjs.org/tweetnacl/-/tweetnacl-1.0.3.tgz",
+      "filename": "tweetnacl-1.0.3.tgz",
+      "sha256": "5f8dc49cb4483e206ba3ebb22abbccfc0218c59b60fc78cce24197ced5b9e102",
+      "npm_integrity": "sha512-6rt+RN7aOi1nGMyC4Xa5DdYiukl2UWCbcJft7YhxReBGQD7OAM8Pbxw6YMo4r2diNEA8FEmu32YOn9rhaiE5yw==",
+      "license": "Unlicense",
+      "license_files": {
+        "LICENSE": "88d9b4eb60579c191ec391ca04c16130572d7eedc4a86daa58bf28c6e14c9bcd"
+      },
+      "assets": ["nacl-fast.min.js"],
+      "asset_sha256": {
+        "nacl-fast.min.js": "3ec535c004aeeb225785d8e93fb33bf99f52e399bd7dfc01969b5629baea5131"
+      },
+      "runtime_dependencies": []
     }
   ]
 }

@@ -1,0 +1,9 @@
+config BR2_PACKAGE_HAOS_MANAGER_TWEETNACL
+	bool "haos-manager tweetnacl assets"
+	depends on BR2_PACKAGE_HAOS_ROCK5B_MANAGER
+	help
+	  Install the official tweetnacl 1.0.3 browser bundle (Ed25519 key
+	  generation on plain HTTP origins) under
+	  /usr/share/haos-manager/vendor. No CDN or npm is used.
+
+	  https://tweetnacl.js.org/

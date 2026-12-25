@@ -138,10 +138,11 @@ A/B 保护内）。真实 SSH 生产写入与浏览器端密钥生成已接入�
 同样尚未构建镜像或装板验证；swap/数据盘仍仅只读诊断。
 随后又补齐官方 `ha os info` 槽位版本与 `version_pending`、CONFIG USB / `haos-config` 导入冲突提示、
 swap 与数据盘只读显示、`ha mounts/time/resolution info` 只读诊断、总览本地硬盘空间监控、系统风扇
-（`pwm-fan` cooling device `cur_state` 0–6）监控与手动档位、指标与容器字节单位统一换算为 KiB/MiB/GiB、
+（`pwm-fan` cooling device `cur_state` 0–6）监控（2026-12-25 起改为只读，原手动档位写入路径已删除）、
+指标与容器字节单位统一换算为 KiB/MiB/GiB、
 官方修复建议（`ha resolution info` / `healthcheck` / `suggestion apply`）与 Core 检查/Supervisor 修复入口、
 以及直接读取官方 `version_latest` 的 Core / 加载项版本选用；独立容器仍须本地已批准 ARM64 digest，
-不按官方版本自动拉取可变 tag。本轮新增的网络写入、风扇写入、修复建议、官方版本选用与各项只读汇总
+不按官方版本自动拉取可变 tag。本轮新增的网络写入、修复建议、官方版本选用与各项只读汇总
 均仅通过隔离测试与公开 CLI 源码核对，尚未构建镜像或装板验证。
 2026-12-24 参照冬瓜 HAOS 伴侣页面与 SSH 实测，补入 8 项可移植能力（21 个操作）：
 Docker 悬空镜像清理（在用/HA 标签/已批准 digest 保护 + 预览令牌）、Docker 镜像源换源
@@ -179,6 +180,14 @@ Core 真实升级、Supervisor 通道切换、IPv6 写入（会改变板端真�
 仅用本地演示验证。板端管理页面未用浏览器自动化驱动（不把管理凭据交给浏览器自动化），以板端提供的
 `app.js` 与仓库文件一致为准；逐项结果见
 [REVIEW-2026-12-23.md](../../../package/haos-rock5b-manager/REVIEW-2026-12-23.md) §9.5。
+2026-12-25 四项修订（仅本地 fixture 验证，未装板）：终端取消重复输入密码，登录会话 + 明确风险确认后
+一键连接，CSP 显式允许同源 `ws://<Host>`，授权失效、名额上限、容器缺失/未运行/身份未确认、服务不可用等
+拒绝以固定中文原因帧返回浏览器；SSH 页密钥生成改用 tweetnacl-js 1.0.3（新增 `haos-manager-tweetnacl` 包，
+纯 HTTP 可用，不依赖 WebCrypto，OpenSSH 私钥格式不变，指纹由宿主预览显示），结果面板提供复制公钥、
+下载私钥、显示私钥；风扇改为只读监控，删除后端手动写档位接口与界面入口；界面外壳（分组导航、顶栏状态
+胶囊、状态行/折叠面板）及概览、SSH/TTY 页重构，概览数据盘用量改读 `state.disks`，其余页面沿用原布局。
+本地 567 项测试通过（3 项跳过），fixture 浏览器检查覆盖概览/SSH 渲染、密钥生成与 SSH 预览→应用→
+两阶段模拟确认→刷新闭环，无 console 错误。
 文件页提供命名 root（data/overlay/boot 可写，etc/root 只读视图）内的浏览、文本编辑、
 新建/重命名/删除（不递归）、分块上传与流式下载，逐段 `openat`/`O_NOFOLLOW` 拒绝符号链接、
 `..` 与特殊文件，保存用乐观并发校验与原子替换，boot（vfat）写入需额外确认；
@@ -213,11 +222,11 @@ Python 3.12.15/AArch64、全部十个分发包版本、加载路径和原生扩�
 | 功能 | 当前代码能力与未完成边界 |
 | --- | --- |
 | 宿主/网络/逐服务环境 | hostname/timezone/NTP 支持生产写入 `/mnt/overlay` 持久化文件并回读，失败恢复旧文件，NTP 变更重启 `systemd-timesyncd` 失败时回滚；网络 IPv4 通过独立入口经官方 `ha network update` 修改，须预览令牌、显式二次确认、120 秒宿主计时回退和新连接确认，确认令牌随 `network.status` 下发；IPv6 支持 `auto/manual(映射官方 static)/disabled` 与静态地址、前缀、网关、DNS（接口表显示 IPv6 字段，确认结果回读 `readback_ok/mismatches`）；管理器自身配置仍只读并给出原因。NTP 服务重启已在 dev 镜像板端验证；宿主参数实际写入、IPv4/IPv6 网络变更仅隔离测试验证，未装板 |
-| SSH/TTY | 生产后端 `ssh_live.py` 原子写入 `/root/.ssh/authorized_keys`（0600、root:root）并启停官方 Dropbear（固定 22222、仅公钥认证），CONFIG 来源冲突禁写；事务到期 / 重启由 broker 守护回退，trial/final 须从真实新 SSH 连接执行 `haos-manager ssh-confirm`（journal 公钥认证记录核对新连接与指纹，允许 1 秒整秒误差），停用须重新输入管理员密码并撤销全部会话。停用跨重启持久：停用时写入数据分区的 `/mnt/data/haos-manager/ssh-disabled`（根文件系统只读，`/etc` 不可写），官方 `dropbear.service` 的管理器 drop-in 以 `ConditionFileNotEmpty=!` 该标记为开机条件（并要求数据分区先挂载），开机 `haos-manager restore` 对账按已提交状态停止服务并补写标记（仅对经管理器事务明确提交的状态生效；宿主公钥与提交状态不一致则拒绝自动停止）。网页支持浏览器 WebCrypto Ed25519 密钥对生成（私钥仅下载一次、不上传）与 `.pub` 上传。网页终端经 WebSocket 转发 broker PTY：应用层心跳、慢客户端 `pause/resume` 背压、PTY 回收有界、断开后 60 秒内可用一次性票据接回。实机权限与官方导入流程已单独核对；生产写入、新连接确认与重启持久化的板端结果见下文「验证状态」；救援 TTY 保持只读 |
+| SSH/TTY | 生产后端 `ssh_live.py` 原子写入 `/root/.ssh/authorized_keys`（0600、root:root）并启停官方 Dropbear（固定 22222、仅公钥认证），CONFIG 来源冲突禁写；事务到期 / 重启由 broker 守护回退，trial/final 须从真实新 SSH 连接执行 `haos-manager ssh-confirm`（journal 公钥认证记录核对新连接与指纹，允许 1 秒整秒误差），停用须重新输入管理员密码并撤销全部会话。停用跨重启持久：停用时写入数据分区的 `/mnt/data/haos-manager/ssh-disabled`（根文件系统只读，`/etc` 不可写），官方 `dropbear.service` 的管理器 drop-in 以 `ConditionFileNotEmpty=!` 该标记为开机条件（并要求数据分区先挂载），开机 `haos-manager restore` 对账按已提交状态停止服务并补写标记（仅对经管理器事务明确提交的状态生效；宿主公钥与提交状态不一致则拒绝自动停止）。网页支持浏览器端 tweetnacl-js 1.0.3 Ed25519 密钥对生成（纯 HTTP 可用，不依赖 WebCrypto；私钥仅下载一次、不上传，指纹由宿主预览显示）与 `.pub` 上传。网页终端经 WebSocket 转发 broker PTY：应用层心跳、慢客户端 `pause/resume` 背压、PTY 回收有界、断开后 60 秒内可用一次性票据接回。实机权限与官方导入流程已单独核对；生产写入、新连接确认与重启持久化的板端结果见下文「验证状态」；救援 TTY 保持只读 |
 | HA/Core/Supervisor/addon | 经现有公开 CLI，受管对象按官方版本更新；新增 `core.upgrade` 指定 Core 版本升级（目标须高于当前，不提供降级与自动更新锁定——上游 CLI 无锁定项），`supervisor.channels/channel` 读取与切换 Supervisor 自身更新通道（回读不一致恢复原通道），`jobs.status` 读取 Supervisor 后台任务进度，`health.history` 每 5 分钟健康采样历史（最多 128 条）与 `repair.history` 修复审计；Core 更新、宿主 OTA、独立容器重建与 Core 指定版本升级前自动创建仅含 `homeassistant` 配置目录的备份，备份未在 90 秒内出现在备份列表即阻止操作（结果带 `backup_*` 字段，界面不提供跳过）；动作回读无法证明完成则 unknown；Supervisor 非 active 时仍暴露修复/重启入口，Core 可单独启动/重启；容器页提供 `official.versions` 读取官方 `version_latest`，加载项列表、info/status/logs 与 start/stop/restart/update 已接入并脱敏嵌套 options，运行中的受管 addon 容器可直接进入终端并预选；CLI 5.6.0 不提供 addon options 写命令，明确禁用。本轮新增能力仅隔离测试，板端结果见下文 |
 | 独立容器 | 新接管须完整且当前 boot/TTL 有效的受管清单；仅本地已批准 ARM64 digest 的镜像替换，不自动 pull，不支持任意配置/env/端口/卷/设备编辑；失败恢复旧容器，不回退共享数据 |
 | 监控 | rkmon 用户态补丁复用解析器，不调用会写 MPP 的原 Snapshot；CPU/内存/NPU/MPP/RGA/devfreq/温控与网络磁盘计数，缺失保留 N/A；容器资源由双样本固定引擎接口采集；字节单位统一换算为 KiB/MiB/GiB（内存使用量并显示百分比），总览新增 `/mnt/data`、`/mnt/boot`、`/mnt/overlay` 容量/已用/使用率/可用监控，风扇档位与温控设备状态监控；Go 模块测试与离线 AArch64 交叉构建已在本地通过，未在 Buildroot 镜像构建或板端对照 |
-| CPU/风扇/GPU/MPP 参数 | CPU 固定 policy 仅隔离 fixture 支持临时写入/回读/失败恢复，生产后端已禁用（持久恢复与板端验收未完成），网页不暴露生产写入口；风扇经 `pwm-fan` cooling device `cur_state` 0–6 写入并回读、带 revision 校验，重启不保留，温度低于 55 °C 时温控不改写手动档位，超过后温控可能覆盖，设为 0 恢复自动调速；两线风扇无 RPM 读数，PWM 不证明转动。风扇档位写入仅 fixture 验证，未装板；GPU/NPU 调节、MPP interval 与 profiling 仍生产只读 |
+| CPU/风扇/GPU/MPP 参数 | CPU 固定 policy 仅隔离 fixture 支持临时写入/回读/失败恢复，生产后端已禁用（持久恢复与板端验收未完成），网页不暴露生产写入口；风扇（`pwm-fan` cooling device `cur_state` 0–6）由内核温控自动调速，管理器只读监控（2026-12-25 删除手动写档位接口）；两线风扇无 RPM 读数，档位不代表实际转速；GPU/NPU 调节、MPP interval 与 profiling 仍生产只读 |
 | 官方只读汇总与导入冲突 | `ha os info` 槽位版本与 `version_pending`、`ha os config swap info`、`ha os datadisk list`、`ha host disks usage`、`ha mounts info`、`ha time info`、`ha resolution info` 接入 A/B 槽位、总览、诊断页与只读汇总；总览检测 CONFIG USB / `/mnt/boot/CONFIG` / `/mnt/config` 与 `haos-config.service`，提示官方导入会覆盖 `/root/.ssh/authorized_keys` 并与 LiveSSH 冲突。均为只读，仅隔离测试，未装板 |
 | 磁盘清理 | 独立容器删除只针对明确接管且停用的对象，固定 ID/短时 token/执行前重查；`disk.scan` 只读扫描悬空镜像、未被容器引用的镜像与构建缓存（可回收字节、`docker system df` 用量），`disk.prune` 凭扫描 token 经 Docker Engine API 清理并回读释放量（容器使用中、`io.hass.*` 标签、本地已批准 digest、回滚事务中的镜像受保护）；`images.clean` 按 ID 清理已批准镜像，`journal.clean` 按 vacuum 大小/时间清理；HA/卷/boot/OTA/回退资产不删除。`disk.scan/prune` 仅隔离测试，`images.clean`、`journal.clean` 已在 dev 镜像板端验证 |
 | 文件管理 | 命名 root 相对路径，data/overlay/boot 可写、etc/root 只读视图；逐段 `openat`/`O_NOFOLLOW` 拒绝绝对路径/`..`/符号链接/特殊文件/硬链接写，保护 `/mnt/data/haos-manager`；文本编辑 ≤256 KiB（UTF-8），上传/下载 ≤8 MiB、256 KiB 分块 base64，保存/覆盖用 `expected_sha256`(+mtime) 乐观并发与同目录原子替换并清 setuid/setgid，vfat 跳过 fchmod/fchown；删除仅文件或空目录、不递归，boot 写入需确认；文件变更走 broker 同步分支保留冲突原因并审计最终成败，上传 token TTL 120s、全局 2/每会话 1，重启清理残留临时文件。仅隔离临时目录与 fixture 验证；dev 镜像板端已验证只读根列表与 `/mnt/data` 浏览，未验证 overlay 绑定挂载写入、vfat 行为、root broker 写权限与大文件传输性能 |
@@ -275,7 +284,7 @@ A/B 面板另读取 `fw_printenv` 的 `BOOT_ORDER`、`BOOT_A_LEFT`、`BOOT_B_LEF
 降级）。这些读取均为固定 argv 或有界文件读取且失败降级为 N/A，不猜测槽位；操作审计以有界只读尾部（最近 50 条）随快照下发，仅含时间/操作/结果，
 不含任何凭据；总览近期事件复用同一审计来源，不生成虚构记录。
 
-ROOT 终端须重新认证和明确风险确认，授权短时一次性且不出现在 URL 中；授权先本地预留
+ROOT 终端经登录会话和明确风险确认后一键连接（不重复输入密码），授权短时一次性且不出现在 URL 中，拒绝原因以固定中文原因帧返回；授权先本地预留
 一次性票再向 broker 申请，broker 失败时回滚本地票，不残留半签发授权。断线关闭 PTY
 和关联进程组，但不保证收回人为脱离会话的作业。终端拥有真实 root 权限，普通参数
 白名单不能限制其中的任意命令；仅审计会话生命周期，不录制输入输出。
@@ -290,11 +299,11 @@ unsupported/unhealthy；不得关闭或隐藏检测。配置/镜像恢复不回�
 
 ```sh
 PYTHONPATH=buildroot-external/package/haos-rock5b-manager/src \
-  python3 -m haos_manager demo --port 8765 --demo-vendor "$VERIFIED_XTERM_DIR"
+  python3 -m haos_manager demo --port 8765 --demo-vendor "$VERIFIED_VENDOR_DIR"
 ```
 
-`VERIFIED_XTERM_DIR` 指向从固定归档解包并按 `assets.lock.json` 核验的本地 xterm 资源
-目录；已有安装资源时可省略该参数。演示仅监听本机回环，固定数据不是实机监控，
+`VERIFIED_VENDOR_DIR` 指向从固定归档解包并按 `assets.lock.json` 核验的本地前端资源
+目录（含 xterm.js、xterm.css、addon-fit.js 与 nacl-fast.min.js）；已有安装资源时可省略该参数。演示仅监听本机回环，固定数据不是实机监控，
 不接受真实登录凭据、不启动真实 PTY。未初始化/登录场景只展示指引或禁用的演示表单。
 本地浏览器已检查指标/趋势、基础参数及 CPU 临时 fixture 保存、日志过滤/暂停/恢复跟随、
 加载项列表/日志与运行中 addon 的「进入容器」预选、HA/CLI/Supervisor/Docker 独立故障、
@@ -334,8 +343,8 @@ HTTP 演示不等于真实 HTTP/WSS（正式 HTTP 服务已在 dev 镜像板端�
 U-Boot 启动次数与门禁、切换写回读与重启、拒绝不安全切换及前后端合同。全仓 500 项测试通过（3 项跳过）。
 Go 采集器模块测试已本地离线通过，dev 镜像指标接口已板端初步验证；板端采集对照、网络
 及生产 SSH 宿主计时守护与硬件恢复尚未完成或未板端验证。
-SSH 新编辑器与浏览器 WebCrypto 密钥生成已在隔离演示浏览器检查：生成私钥并填入公钥、
-预览差异、应用事务与模拟确认均无 console 错误；生产确认命令、停用密码确认与 CONFIG 冲突
+SSH 页与浏览器端 tweetnacl 密钥生成已在隔离演示浏览器检查：生成密钥对并填入公钥、复制/下载/显示私钥、
+预览差异、应用事务、两阶段模拟确认与刷新均无 console 错误；生产确认命令、停用密码确认与 CONFIG 冲突
 页面的浏览器验收尚未完成。A/B 槽位面板已在隔离演示浏览器检查渲染、刷新与门禁禁用状态，
 真实 RAUC / U-Boot 读取与切换重启未板端验证。
 原有测试覆盖补丁系列及配置符号、媒体包版本与静态

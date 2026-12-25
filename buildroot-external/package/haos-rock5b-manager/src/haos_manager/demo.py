@@ -97,7 +97,7 @@ def serve(port=8765, vendor=None):
                 self.send_header("Content-Length", str(len(content)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+                self.send_header("Content-Security-Policy", f"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws://127.0.0.1:{port}; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
                 for key, value in (extra or {}).items():
                     self.send_header(key, value)
                 self.end_headers()
@@ -159,9 +159,9 @@ def serve(port=8765, vendor=None):
                     else:
                         self.respond(200, {"result": self.dispatch("files.roots", {})})
                 else:
-                    allowed = {"/": "index.html", "/app.js": "app.js", "/keygen.js": "keygen.js", "/style.css": "style.css", "/vendor/xterm.js": "vendor/xterm.js", "/vendor/xterm.css": "vendor/xterm.css", "/vendor/addon-fit.js": "vendor/addon-fit.js"}
+                    allowed = {"/": "index.html", "/app.js": "app.js", "/keygen.js": "keygen.js", "/style.css": "style.css", "/vendor/xterm.js": "vendor/xterm.js", "/vendor/xterm.css": "vendor/xterm.css", "/vendor/addon-fit.js": "vendor/addon-fit.js", "/vendor/nacl-fast.min.js": "vendor/nacl-fast.min.js"}
                     file = assets / allowed[path] if path in allowed else None
-                    if vendor is not None and path in ("/vendor/xterm.js", "/vendor/xterm.css", "/vendor/addon-fit.js"):
+                    if vendor is not None and path in ("/vendor/xterm.js", "/vendor/xterm.css", "/vendor/addon-fit.js", "/vendor/nacl-fast.min.js"):
                         file = Path(vendor) / path.rsplit("/", 1)[1]
                     if not file or not file.is_file():
                         self.respond(404, {"error": "资源不存在"})

@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socket
 import time
@@ -12,12 +13,16 @@ from urllib.parse import urlsplit
 from .auth import Sessions
 from .broker import OPERATIONS
 from .protocol import connect, read_message, rpc, send_message
+from .terminal import TerminalRefused
 
 COOKIE = "haos_manager_session"
 FILE_BODY_LIMIT = 512 * 1024
 TERMINAL_PARK_SECONDS = 60
 TERMINAL_RESUME_WAIT_SECONDS = 10
 TERMINAL_KEEPALIVE_SECONDS = 30
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'{ws}; "
+       "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+SECURITY_HEADERS = {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
 
 
 class AuthenticationRequired(ValueError):
@@ -37,6 +42,14 @@ class WebAPI:
 
     async def call(self, operation, params=None):
         return await rpc(self.broker_path, operation, params)
+
+    def content_security_policy(self, request):
+        # Only some browsers let 'self' cover ws: on the same host, so the WebSocket origin is spelled out.
+        try:
+            host = self.request_origin(request)[len("http://"):]
+        except (ValueError, AttributeError):
+            host = ""
+        return CSP.format(ws=f" ws://{host}" if re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", host) else "")
 
     def request_origin(self, request):
         host = request.host
@@ -256,10 +269,8 @@ class WebAPI:
             "Content-Type": "application/octet-stream",
             "Content-Disposition": f'attachment; filename="{name}"',
             "Content-Length": str(size),
-            "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-            "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "no-referrer",
-            "Cache-Control": "no-store",
+            "Content-Security-Policy": CSP.format(ws=""),
+            **SECURITY_HEADERS,
         })
         await response.prepare(request)
         # Headers are already sent; a mid-stream failure can only truncate the
@@ -299,7 +310,7 @@ class WebAPI:
         # local ticket is rolled back so no half-issued authorization survives.
         ticket = self.sessions.grant(token, data.get("target"))
         try:
-            result = await self.call("terminal.grant", data)
+            result = await self.call("terminal.grant", {"target": data.get("target"), "confirm": True})
         except BaseException:
             self.sessions.tickets.pop(ticket, None)
             raise
@@ -322,16 +333,16 @@ class WebAPI:
             await ws.prepare(request)
             first = await asyncio.wait_for(ws.receive(), 5)
             if first.type != WSMsgType.TEXT:
-                raise ValueError("缺少终端授权")
+                raise TerminalRefused("ticket", "终端授权缺失，请重新连接")
             data = json.loads(first.data)
             if not isinstance(data, dict) or not isinstance(data.get("ticket"), str):
-                raise ValueError("终端授权格式无效")
+                raise TerminalRefused("ticket", "终端授权格式无效，请重新连接")
             ticket = data.get("ticket")
             entry = self.terminal_parked.get(ticket)
             resuming = entry is not None and entry["session"] == token and self.sessions.get(token, touch=False)
             # 接回复用原 PTY 连接并顶替原 WebSocket，不占新的会话名额。
             if not resuming and sum(len(items) for items in self.sockets.values()) - 1 >= 2:
-                raise ValueError("终端会话数量已达上限")
+                raise TerminalRefused("limit", "终端会话数量已达上限，请先关闭其他终端")
             resumed = None
             if resuming:
                 # 浏览器可能在原连接的断开处理完成前就发起接回：最多等待 10 秒让其登记为 parked。
@@ -345,10 +356,18 @@ class WebAPI:
                 reader, writer = resumed["reader"], resumed["writer"]
                 await send_message(writer, {"type": "resume"})
             else:
-                self.sessions.consume(ticket, token)
+                if ticket not in self.terminal_grants:
+                    raise TerminalRefused("ticket", "终端授权已失效，请重新连接")
+                try:
+                    self.sessions.consume(ticket, token)
+                except ValueError as exc:
+                    raise TerminalRefused("ticket", "终端授权已过期或已使用，请重新连接") from exc
                 grant = self.terminal_grants.pop(ticket)
-                reader, writer = await connect(self.broker_path)
-                await send_message(writer, {"operation": "terminal.open", "params": {"ticket": grant["broker"]}})
+                try:
+                    reader, writer = await connect(self.broker_path)
+                    await send_message(writer, {"operation": "terminal.open", "params": {"ticket": grant["broker"]}})
+                except (OSError, ValueError, TimeoutError) as exc:
+                    raise TerminalRefused("unavailable", "维护服务不可用，请稍后重试") from exc
             resume_ticket = secrets.token_urlsafe(32)
             self.terminal_parked[resume_ticket] = {
                 "session": token, "reader": reader, "writer": writer, "expiry": None, "state": "attached"}
@@ -432,8 +451,10 @@ class WebAPI:
             if browser_gone:
                 # 浏览器先断开而 PTY 仍在：保留会话 60 秒，同一登录会话可用 resume 票据接回。
                 parked = await self._park_terminal(resume_ticket)
+        except TerminalRefused as exc:
+            await self._terminal_failure(ws, exc.code, str(exc))
         except (ValueError, KeyError, OSError, TimeoutError, TypeError):
-            await ws.close(code=1008, message=b"terminal authorization or transport failure")
+            await self._terminal_failure(ws, "closed", "终端连接已中断，请重新连接")
         finally:
             self.sockets[token].discard(ws)
             if not self.sockets[token]:
@@ -449,6 +470,15 @@ class WebAPI:
             await ws.close()
         return ws
 
+    @staticmethod
+    async def _terminal_failure(ws, code, message):
+        # A close code alone cannot tell the browser why; the reason frame goes out first.
+        try:
+            await ws.send_json({"error": message, "code": code})
+        except (OSError, ValueError, RuntimeError, TypeError):
+            pass
+        await ws.close(code=1008, message=b"terminal authorization or transport failure")
+
     def application(self):
         from aiohttp import web
 
@@ -461,7 +491,7 @@ class WebAPI:
                 response = web.json_response({"error": "会话无效，请重新登录"}, status=401)
             except (ValueError, OSError, TimeoutError, KeyError, TypeError):
                 response = web.json_response({"error": "请求被拒绝、会话失效或维护服务不可用"}, status=403)
-            response.headers.update({"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
+            response.headers.update({"Content-Security-Policy": self.content_security_policy(request), **SECURITY_HEADERS})
             return response
 
         app = web.Application(middlewares=[boundary], client_max_size=65536)

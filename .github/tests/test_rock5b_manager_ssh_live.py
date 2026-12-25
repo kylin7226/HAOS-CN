@@ -1,8 +1,8 @@
 import asyncio
-import base64
 import copy
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,9 +10,11 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "buildroot-external/package/haos-rock5b-manager/src"
@@ -23,6 +25,34 @@ from haos_manager.host import Rejected
 from haos_manager.ssh import FIXTURE_KEY, FIXTURE_SECOND_KEY
 from haos_manager.ssh_keys import parse_public_key
 from haos_manager.ssh_live import DEFAULT_PORT, JOURNALCTL, SYSTEMCTL, LiveSSH
+
+TWEETNACL_VERSION = "1.0.3"
+TWEETNACL_URL = f"https://registry.npmjs.org/tweetnacl/-/tweetnacl-{TWEETNACL_VERSION}.tgz"
+TWEETNACL_SHA256 = "5f8dc49cb4483e206ba3ebb22abbccfc0218c59b60fc78cce24197ced5b9e102"
+NACL_FAST_MIN_SHA256 = "3ec535c004aeeb225785d8e93fb33bf99f52e399bd7dfc01969b5629baea5131"
+
+
+def tweetnacl_bundle(directory):
+    """The pinned browser bundle, from a local copy or the hash-verified npm tarball."""
+    for candidate in (os.environ.get("HAOS_TWEETNACL_JS"),):
+        if candidate and Path(candidate).is_file():
+            path = Path(candidate)
+            if hashlib.sha256(path.read_bytes()).hexdigest() != NACL_FAST_MIN_SHA256:
+                raise ValueError(f"tweetnacl 浏览器包摘要不符: {path}")
+            return path
+    try:
+        data = urlopen(TWEETNACL_URL, timeout=60).read()
+    except OSError as exc:
+        raise unittest.SkipTest(f"离线环境无法获取 tweetnacl {TWEETNACL_VERSION}: {exc}") from exc
+    if hashlib.sha256(data).hexdigest() != TWEETNACL_SHA256:
+        raise ValueError("tweetnacl 压缩包摘要不符")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        bundle = archive.extractfile("package/nacl-fast.min.js").read()
+    if hashlib.sha256(bundle).hexdigest() != NACL_FAST_MIN_SHA256:
+        raise ValueError("tweetnacl 浏览器包摘要不符")
+    path = Path(directory) / "nacl-fast.min.js"
+    path.write_bytes(bundle)
+    return path
 
 
 class MemoryStore:
@@ -368,25 +398,25 @@ class LiveSSHTests(unittest.TestCase):
         self.assertFalse(recovery["restored"])
 
     def test_keygen_js_produces_openssh_private_key_matching_public_key(self):
+        bundle = tweetnacl_bundle(self.tmp.name)
         runner = (
+            "globalThis.nacl = require(process.argv[3]);"
             "require(process.argv[2]);"
             "HAOSKeyGen.generateEd25519('haos-rock5b-web').then((k) => {"
             "require('fs').writeFileSync(process.argv[1], k.privateKey);"
             "console.log(JSON.stringify(k));"
             "});"
         )
-        output = subprocess.run(["node", "-e", runner, str(Path(self.tmp.name) / "generated.key"), str(ASSETS / "keygen.js")],
+        output = subprocess.run(["node", "-e", runner, str(Path(self.tmp.name) / "generated.key"), str(ASSETS / "keygen.js"), str(bundle)],
                                 capture_output=True, text=True, check=True)
         pair = json.loads(output.stdout.strip())
         private_path = Path(self.tmp.name) / "generated.key"
         private_path.chmod(0o600)
         self.assertIn("-----BEGIN OPENSSH PRIVATE KEY-----", pair["privateKey"])
         self.assertEqual(private_path.read_text(), pair["privateKey"])
+        self.assertEqual(set(pair), {"publicKey", "privateKey", "comment"})
         self.assertTrue(pair["publicKey"].startswith("ssh-ed25519 "))
-        self.assertTrue(pair["fingerprint"].startswith("SHA256:"))
-        blob = base64.b64decode(pair["publicKey"].split()[1])
-        digest = base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
-        self.assertEqual(pair["fingerprint"], "SHA256:" + digest.replace("+", "-").replace("/", "_"))
+        self.assertTrue(pair["publicKey"].endswith(" haos-rock5b-web"))
         ssh_keygen = shutil.which("ssh-keygen")
         if ssh_keygen is not None:
             derived = subprocess.run([ssh_keygen, "-y", "-f", str(private_path)],

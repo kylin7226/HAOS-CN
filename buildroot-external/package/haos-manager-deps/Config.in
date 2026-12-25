@@ -12,9 +12,11 @@ config BR2_PACKAGE_HAOS_MANAGER_DEPS
 	select BR2_PACKAGE_PYTHON3_UNICODEDATA
 	select BR2_PACKAGE_HAOS_MANAGER_AIOHTTP
 	select BR2_PACKAGE_HAOS_MANAGER_XTERM_ADDON_FIT
+	select BR2_PACKAGE_HAOS_MANAGER_TWEETNACL
 	help
 	  Fixed Python 3.12.15 / aiohttp 3.14.5 dependency closure for
-	  the Rock 5B manager, plus local xterm 6.0.0 / addon-fit 0.11.0.
+	  the Rock 5B manager, plus local xterm 6.0.0 / addon-fit 0.11.0
+	  and tweetnacl 1.0.3 browser bundles.
 	  Python wheels live only in /usr/lib/haos-manager-python;
 	  the manager launcher must explicitly add that private path.
 	  No global Python module, manager code or service is replaced.
@@ -32,3 +34,4 @@ source "$BR2_EXTERNAL_HAOS_PATH/package/haos-manager-typing-extensions/Config.in
 source "$BR2_EXTERNAL_HAOS_PATH/package/haos-manager-yarl/Config.in"
 source "$BR2_EXTERNAL_HAOS_PATH/package/haos-manager-xterm/Config.in"
 source "$BR2_EXTERNAL_HAOS_PATH/package/haos-manager-xterm-addon-fit/Config.in"
+source "$BR2_EXTERNAL_HAOS_PATH/package/haos-manager-tweetnacl/Config.in"

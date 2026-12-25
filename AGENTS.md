@@ -10,7 +10,7 @@
   管理器改为首次启动自动初始化（HTTP、全部网卡/IP、端口 58765，默认账号 admin），
   管理设置页可改账号/密码/端口；提供 Supervisor 修复/重启与 Core 启动/重启入口，
   并支持 hostname/timezone/NTP 生产 overlay 写入、回读与失败回滚；新增官方修复建议、
-  本地硬盘空间与风扇监控/手动档位、网络 IPv4 官方修改（120 秒宿主计时回退）、
+  本地硬盘空间与风扇只读监控、网络 IPv4 官方修改（120 秒宿主计时回退）、
   官方 `version_latest` 版本选用及 CONFIG 导入冲突提示，字节单位统一换算为 KiB/MiB/GiB；
   2026-12-24 参照冬瓜 HAOS 伴侣补入镜像清理、镜像源换源（daemon.json bind 挂载持久化 +
   SIGHUP 热加载回滚）、HA 密码重置、Core 安全模式、加载项仓库增删、recorder 保留天数、
@@ -402,6 +402,12 @@ python3 -m unittest discover -s .github/tests -v
 
 ## 当前状态（2026-12-23）
 
+- 2026-12-25 管理器四项修订（本地 fixture 验证，尚未构建镜像或装板）：终端取消重复输入密码，
+  登录会话 + 明确风险确认后一键连接，CSP 显式允许同源 `ws://<Host>`，拒绝原因以固定中文原因帧
+  返回；SSH 页密钥生成改用 tweetnacl-js 1.0.3（新增 `haos-manager-tweetnacl` 包，纯 HTTP 可用），
+  结果面板提供复制公钥/下载私钥/显示私钥；风扇改为只读监控并删除后端手动写档位接口与界面入口；
+  界面外壳及概览、SSH/TTY 页重构（概览数据盘用量改读 `state.disks`，其余页面沿用原布局）。
+  本地 567 项测试通过（3 项跳过）。
 - 2026-12-23 管理器接入生产 SSH 写入与浏览器端密钥生成：`ssh_live.py` 经 root broker 对
   `/root/.ssh/authorized_keys` 原子写入（0600、root:root）并启停官方 Dropbear（端口固定官方
   22222），CONFIG 来源存在或不可确认时禁写；事务到期 / 重启由 broker `_ssh_guard` 自动回退，

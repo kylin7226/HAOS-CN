@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "buildroot-external/package/haos-rock5b-manager/src"
 sys.path.insert(0, str(SOURCE))
 from haos_manager.hardware import Hardware
+from haos_manager.host import Rejected
 from haos_manager.operations import Operations
 
 
@@ -40,7 +41,7 @@ class BoardShapeTests(unittest.IsolatedAsyncioTestCase):
         self.base = Path(self.temporary.name)
         self.ops = Operations(self.base / "prod", fixture=False)
 
-    def test_pwm_fan_without_min_state_is_discovered_and_writable(self):
+    def test_pwm_fan_without_min_state_is_discovered_readonly(self):
         thermal = self.base / "thermal"
         fan = thermal / "cooling_device0"
         fan.mkdir(parents=True)
@@ -56,15 +57,14 @@ class BoardShapeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry["min_state"], 0)
         self.assertEqual(entry["max_state"], 6)
         self.assertEqual(entry["state"], 0)
-        self.assertFalse(entry["readonly"])
-        preview = hardware.preview("fan", {"level": 2})
-        self.assertTrue(preview["ok"])
-        self.assertEqual(preview["revision"], hardware._fan_revision(entry))
-        applied = hardware.apply("fan", {"level": 2}, preview["revision"])
-        self.assertEqual(applied["state"], 2)
-        self.assertEqual((fan / "cur_state").read_text().strip(), "2")
-        with self.assertRaises(Exception):
-            hardware.apply("fan", {"level": 1}, preview["revision"])
+        self.assertTrue(entry["readonly"])
+        self.assertNotIn("persistent", entry)
+        self.assertNotIn("写入", entry["reason"])
+        with self.assertRaises(Rejected):
+            hardware.preview("fan", {"level": 2})
+        with self.assertRaises(Rejected):
+            hardware.apply("fan", {"level": 2}, "unused")
+        self.assertEqual((fan / "cur_state").read_text().strip(), "0")
 
     async def test_network_status_preview_and_rollback_handle_official_shapes(self):
         self.ops._diagnostic_cli = AsyncMock(return_value=OFFICIAL_NETWORK)

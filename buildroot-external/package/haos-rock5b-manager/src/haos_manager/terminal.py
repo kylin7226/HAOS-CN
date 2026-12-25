@@ -12,6 +12,14 @@ import time
 from .protocol import read_message, send_message
 
 
+class TerminalRefused(ValueError):
+    """Fixed operator-facing reason for a refused terminal; never carries tool output."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 class Terminal:
     active = 0
     REAP_SECONDS = 5

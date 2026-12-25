@@ -11,7 +11,7 @@ from .auth import Throttle, private_json, verify_password
 from .files import FILE_MUTATIONS, FILE_OPERATIONS
 from .metrics import Metrics
 from .protocol import MAX_MESSAGE, peer_uid, read_message, send_message
-from .terminal import Terminal
+from .terminal import Terminal, TerminalRefused
 from .tasks import Tasks
 
 OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.images", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "network.status", "network.preview", "network.apply", "network.confirm", "official.versions", "repair.status", "repair.check", "repair.apply", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ssh.confirm_disable", "ssh.purge_keys", "ota.status", "ota.check", "ota.install", "ota.url_install", "backups.list", "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "slots.status", "slots.switch", "diagnostics.read", "manager.credentials", "manager.listener", "images.list", "images.preview", "images.clean", "journal.status", "journal.preview", "journal.clean", "mirrors.status", "mirrors.preview", "mirrors.apply", "auth.list", "auth.reset", "core.safe_restart", "store.list", "store.add", "store.remove", "recorder.status", "recorder.preview", "recorder.apply", "time.sync", "netcheck.run", "supervisor.recover", "disk.scan", "disk.prune", "recorder.maintain", "core.upgrade", "supervisor.channels", "supervisor.channel", "health.history", "repair.history", "jobs.status"))
@@ -157,15 +157,13 @@ class Broker:
                 self.audit("auth.login", True)
             elif operation == "terminal.grant":
                 if params.get("confirm") is not True:
-                    raise ValueError("必须明确确认 ROOT 风险")
-                record = self.credential()
-                await self.authenticate({"username": record["username"], "password": params.get("password")})
+                    raise TerminalRefused("confirm", "必须明确确认 ROOT 风险")
                 self.tickets = {key: val for key, val in self.tickets.items() if val["expires"] > time.monotonic()}
                 if len(self.tickets) >= 8:
-                    raise ValueError("终端授权数量超限")
+                    raise TerminalRefused("limit", "终端授权数量超限，请稍后重试")
                 target = params.get("target")
-                if not isinstance(target, str) or len(target) > 64:
-                    raise ValueError("终端目标无效")
+                if not isinstance(target, str) or not target or len(target) > 64:
+                    raise TerminalRefused("target", "终端目标无效")
                 ticket = secrets.token_urlsafe(32)
                 self.tickets[ticket] = {"target": target, "expires": time.monotonic() + 30}
                 self.audit("terminal.grant", True)
@@ -173,16 +171,20 @@ class Broker:
             elif operation == "terminal.open":
                 grant = self.tickets.pop(params.get("ticket"), None)
                 if not grant or grant["expires"] <= time.monotonic():
-                    raise ValueError("终端授权无效")
+                    raise TerminalRefused("ticket", "终端授权已失效，请重新连接")
                 if grant["target"] == "host":
                     argv = ["/bin/sh", "-l"]
                 else:
                     item = await self.operations.dispatch("container.inspect", {"id": grant["target"]})
-                    if item.get("status") != "running" or item.get("category") not in ("managed", "independent"):
-                        raise ValueError("容器未运行或身份未经确认")
+                    if item.get("ok") is not True:
+                        raise TerminalRefused("container_missing", "容器不存在或信息不可读")
+                    if item.get("status") != "running":
+                        raise TerminalRefused("container_not_running", "容器未运行，请先启动容器")
+                    if item.get("category") not in ("managed", "independent"):
+                        raise TerminalRefused("container_unmanaged", "容器身份未经确认，不允许进入终端")
                     identity = item.get("id")
                     if not isinstance(identity, str) or len(identity) != 64 or any(ch not in "0123456789abcdef" for ch in identity):
-                        raise ValueError("容器身份无效")
+                        raise TerminalRefused("container_identity", "容器身份无效")
                     argv = ["/usr/bin/docker", "exec", "-it", identity, "/bin/sh"]
                 self.audit("terminal.open", True)
                 await Terminal(argv).run(reader, writer)
@@ -221,11 +223,14 @@ class Broker:
             else:
                 raise ValueError("维护动作不受支持")
             await send_message(writer, {"result": result})
-        except (ValueError, OSError, TimeoutError, KeyError, TypeError):
+        except (ValueError, OSError, TimeoutError, KeyError, TypeError) as exc:
             if isinstance(operation, str) and (operation == "auth.login" or operation in OPERATIONS or operation in FILE_OPERATIONS or operation.startswith("terminal.")):
                 self.audit(operation, False)
             try:
-                await send_message(writer, {"error": "动作被拒绝、超时或服务不可用；请核对参数及宿主日志"})
+                if isinstance(exc, TerminalRefused):
+                    await send_message(writer, {"error": str(exc), "code": exc.code})
+                else:
+                    await send_message(writer, {"error": "动作被拒绝、超时或服务不可用；请核对参数及宿主日志"})
             except (OSError, ValueError, TimeoutError):
                 pass
         finally:

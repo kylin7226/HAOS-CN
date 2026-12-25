@@ -3353,7 +3353,7 @@ finally:
                     raise Rejected("changes must be an object")
                 if service == "ssh":
                     return readonly("SSH修改仅通过独立事务接口，不允许普通配置绕过确认与回退")
-                adapter = self.hardware if service in {"cpu", "gpu", "fan", "mpp"} else self.host
+                adapter = self.hardware if service in {"cpu", "gpu", "mpp"} else self.host
                 async with self._config_lock:
                     if operation == "config.preview":
                         return adapter.preview(service, params["changes"])

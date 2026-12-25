@@ -34,6 +34,7 @@ NATIVE_MODULES = {
 VENDOR_ASSETS = {
     "@xterm/xterm": ("6.0.0", "xterm", {"xterm.js", "xterm.mjs", "xterm.js.map", "xterm.mjs.map", "xterm.css"}),
     "@xterm/addon-fit": ("0.11.0", "addon-fit", {"addon-fit.js", "addon-fit.mjs", "addon-fit.js.map", "addon-fit.mjs.map"}),
+    "tweetnacl": ("1.0.3", "tweetnacl", {"nacl-fast.min.js"}),
 }
 
 
