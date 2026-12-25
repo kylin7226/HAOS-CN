@@ -132,10 +132,10 @@ Core 可单独启动/重启；宿主基础参数 hostname/timezone/NTP 可在生
 jobs/supervisor/core/storage）、加载项安装/卸载与版本选择（按 CLI help 探测 `--version`）、
 独立容器已批准镜像选择；OTA 页新增指定 HTTPS 地址安装入口（拒绝私有/回环地址与重定向、
 2 GiB 上限、SHA256 校验后调用 RAUC，不自动重启，绕过标准 stable 索引且共享 boot/SPL/数据不在
-A/B 保护内）。真实 SSH 生产写入与浏览器端密钥生成已接入，但尚未构建镜像或装板验证；
+A/B 保护内）。真实 SSH 生产写入与浏览器端密钥生成已接入，并已分别在 2026-12-25、2026-12-26 板端验证；
 系统页新增 A/B 启动槽位面板（RAUC 状态、U-Boot `BOOT_ORDER` 与剩余启动次数）和一键切换并重启
 （复用 `haos-rock5b-update ready` 门禁，写入 `BOOT_ORDER` 并回读后经公开 HA CLI 重启），
-同样尚未构建镜像或装板验证；swap/数据盘仍仅只读诊断。
+仍仅在隔离演示浏览器检查渲染与门禁禁用状态，未板端验证；swap/数据盘仍仅只读诊断。
 随后又补齐官方 `ha os info` 槽位版本与 `version_pending`、CONFIG USB / `haos-config` 导入冲突提示、
 swap 与数据盘只读显示、`ha mounts/time/resolution info` 只读诊断、总览本地硬盘空间监控、系统风扇
 （`pwm-fan` cooling device `cur_state` 0–6）监控（2026-12-25 起改为只读，原手动档位写入路径已删除）、
@@ -177,7 +177,8 @@ SSH 停用与启用（新连接确认）及其重启持久化、终端心跳/断
 Docker 可回收空间扫描与清理（含已接管停止容器的清理）、部分备份的创建/恢复/删除（恢复后回读 Core 为已运行）、
 Core 指定版本升级的拒绝路径、Supervisor 修复、宿主重启与周期健康采样。未在板端执行：HA 密码重置、
 Core 真实升级、Supervisor 通道切换、IPv6 写入（会改变板端真实账号、版本或网络）；浏览器密钥生成
-仅用本地演示验证。板端管理页面未用浏览器自动化驱动（不把管理凭据交给浏览器自动化），以板端提供的
+当时仅用本地演示验证（2026-12-26 已用板端下发的静态脚本在无头 Chrome 纯 HTTP 下验证，无需登录）。
+板端管理页面未用浏览器自动化驱动（不把管理凭据交给浏览器自动化），以板端提供的
 `app.js` 与仓库文件一致为准；逐项结果见
 [REVIEW-2026-12-23.md](../../../package/haos-rock5b-manager/REVIEW-2026-12-23.md) §9.5。
 2026-12-25 四项修订：终端取消重复输入密码，登录会话 + 明确风险确认后
@@ -195,6 +196,21 @@ CI 运行 `51783452824`）已 URL OTA 装板到 A 槽并 mark-good：板端确�
 终端授权无需密码/confirm 即签发，WS 握手、echo 与断开正常，错误 ticket 返回 `code: ticket`，
 不存在的目标返回 `container_missing` 原因帧。登录后的浏览器交互（密钥生成复制/下载/显示、SSH 确认闭环）
 未在板端用浏览器自动化验证，仍以 fixture 浏览器检查为准。
+2026-12-26 全面测试与板端回归（镜像 `18.5.dev517834528240001`，代码提交 `a004407` 未变）：
+本地 567 项测试通过（3 项跳过）；fixture 浏览器覆盖 11 个页面（1440/800/390 无横向溢出）、
+8 种故障场景与登录/未初始化门禁、外壳交互（顶栏胶囊、导航、任务弹窗、确认弹窗取消、刷新、
+移动端侧栏、注销）、SSH 端口与公钥增删的预览→应用→两阶段模拟确认→回滚、密钥生成复制/显示；
+板端只读回归 42 项接口均返回有效数据（8 路日志、11 段诊断、OTA/SSH/槽位/修复/健康与修复历史/
+任务/通道/网络/镜像/journal/源/账号/仓库/recorder/官方版本/备份/文件/磁盘扫描/指标、
+6 个运行中容器 inspect；`repair.check` 的 `data: {}` 为官方 `ha resolution healthcheck`
+无异常时的正常返回），CPU/GPU/MPP/fan 配置预览按设计返回只读/禁用拒绝（共 46 项探测）；
+板端文件管理写闭环通过（data/overlay 新建/保存/乐观并发冲突/重命名/下载/分块上传/删除/
+确认门禁，只读 root、受保护目录与越权路径拒绝，boot vfat 临时文件确认写入、读取与删除）；
+宿主时区写入往返通过（Asia/Shanghai→UTC→Asia/Shanghai，预览 revision、原子替换
+`/mnt/overlay/etc/localtime`、回读一致、过期 revision 拒绝，符号链接与 `date` 均恢复）；
+板端下发的 `/keygen.js` 与 `/vendor/nacl-fast.min.js` 在无头 Chrome 纯 HTTP
+（`crypto.subtle` 不可用）下生成合法 OpenSSH Ed25519 密钥对（`openssh-key-v1` 魔数与
+`ssh-ed25519` 公钥结构正确，两次生成不重复）。本轮未发现代码缺陷，未产生新的代码提交与镜像。
 文件页提供命名 root（data/overlay/boot 可写，etc/root 只读视图）内的浏览、文本编辑、
 新建/重命名/删除（不递归）、分块上传与流式下载，逐段 `openat`/`O_NOFOLLOW` 拒绝符号链接、
 `..` 与特殊文件，保存用乐观并发校验与原子替换，boot（vfat）写入需额外确认；
@@ -205,7 +221,8 @@ CI 运行 `51783452824`）已 URL OTA 装板到 A 槽并 mark-good：板端确�
 可修改账号/密码（注销全部网页会话）和 HTTP 端口（约 2 秒后重启监听，失败尝试回退旧配置）；
 HTTP 凭据在本地网络明文传输，默认密码应立即修改。2026-12-23 已在 dev 镜像板端验证自动初始化、
 通配监听、默认账号登录与基础状态/指标接口；Supervisor 修复入口已于 2026-12-25 在板端验证，
-设置页账号/密码/端口变更与宿主基础参数实际写入仍仅在隔离测试中验证。
+设置页账号/密码/端口变更与 hostname/NTP 写入仍仅在隔离测试中验证（宿主时区写入已于
+2026-12-26 在板端往返验证）。
 完整 AArch64 打包、私有依赖原生导入与 systemd 启动已由 dev 镜像在板端初步验证；
 板端故障救援、设置页写操作与未列出的维护操作仍未验证。本机没有
 完整 Buildroot/AArch64 交叉环境（Go 1.27.3 已本地核验，仅用于 vendor 摘要生成），
@@ -228,7 +245,7 @@ Python 3.12.15/AArch64、全部十个分发包版本、加载路径和原生扩�
 
 | 功能 | 当前代码能力与未完成边界 |
 | --- | --- |
-| 宿主/网络/逐服务环境 | hostname/timezone/NTP 支持生产写入 `/mnt/overlay` 持久化文件并回读，失败恢复旧文件，NTP 变更重启 `systemd-timesyncd` 失败时回滚；网络 IPv4 通过独立入口经官方 `ha network update` 修改，须预览令牌、显式二次确认、120 秒宿主计时回退和新连接确认，确认令牌随 `network.status` 下发；IPv6 支持 `auto/manual(映射官方 static)/disabled` 与静态地址、前缀、网关、DNS（接口表显示 IPv6 字段，确认结果回读 `readback_ok/mismatches`）；管理器自身配置仍只读并给出原因。NTP 服务重启已在 dev 镜像板端验证；宿主参数实际写入、IPv4/IPv6 网络变更仅隔离测试验证，未装板 |
+| 宿主/网络/逐服务环境 | hostname/timezone/NTP 支持生产写入 `/mnt/overlay` 持久化文件并回读，失败恢复旧文件，NTP 变更重启 `systemd-timesyncd` 失败时回滚；网络 IPv4 通过独立入口经官方 `ha network update` 修改，须预览令牌、显式二次确认、120 秒宿主计时回退和新连接确认，确认令牌随 `network.status` 下发；IPv6 支持 `auto/manual(映射官方 static)/disabled` 与静态地址、前缀、网关、DNS（接口表显示 IPv6 字段，确认结果回读 `readback_ok/mismatches`）；管理器自身配置仍只读并给出原因。NTP 服务重启与宿主时区写入往返已在 dev 镜像板端验证；hostname/NTP 写入、IPv4/IPv6 网络变更仅隔离测试验证，未装板 |
 | SSH/TTY | 生产后端 `ssh_live.py` 原子写入 `/root/.ssh/authorized_keys`（0600、root:root）并启停官方 Dropbear（固定 22222、仅公钥认证），CONFIG 来源冲突禁写；事务到期 / 重启由 broker 守护回退，trial/final 须从真实新 SSH 连接执行 `haos-manager ssh-confirm`（journal 公钥认证记录核对新连接与指纹，允许 1 秒整秒误差），停用须重新输入管理员密码并撤销全部会话。停用跨重启持久：停用时写入数据分区的 `/mnt/data/haos-manager/ssh-disabled`（根文件系统只读，`/etc` 不可写），官方 `dropbear.service` 的管理器 drop-in 以 `ConditionFileNotEmpty=!` 该标记为开机条件（并要求数据分区先挂载），开机 `haos-manager restore` 对账按已提交状态停止服务并补写标记（仅对经管理器事务明确提交的状态生效；宿主公钥与提交状态不一致则拒绝自动停止）。网页支持浏览器端 tweetnacl-js 1.0.3 Ed25519 密钥对生成（纯 HTTP 可用，不依赖 WebCrypto；私钥仅下载一次、不上传，指纹由宿主预览显示）与 `.pub` 上传。网页终端经 WebSocket 转发 broker PTY：应用层心跳、慢客户端 `pause/resume` 背压、PTY 回收有界、断开后 60 秒内可用一次性票据接回。实机权限与官方导入流程已单独核对；生产写入、新连接确认与重启持久化的板端结果见下文「验证状态」；救援 TTY 保持只读 |
 | HA/Core/Supervisor/addon | 经现有公开 CLI，受管对象按官方版本更新；新增 `core.upgrade` 指定 Core 版本升级（目标须高于当前，不提供降级与自动更新锁定——上游 CLI 无锁定项），`supervisor.channels/channel` 读取与切换 Supervisor 自身更新通道（回读不一致恢复原通道），`jobs.status` 读取 Supervisor 后台任务进度，`health.history` 每 5 分钟健康采样历史（最多 128 条）与 `repair.history` 修复审计；Core 更新、宿主 OTA、独立容器重建与 Core 指定版本升级前自动创建仅含 `homeassistant` 配置目录的备份，备份未在 90 秒内出现在备份列表即阻止操作（结果带 `backup_*` 字段，界面不提供跳过）；动作回读无法证明完成则 unknown；Supervisor 非 active 时仍暴露修复/重启入口，Core 可单独启动/重启；容器页提供 `official.versions` 读取官方 `version_latest`，加载项列表、info/status/logs 与 start/stop/restart/update 已接入并脱敏嵌套 options，运行中的受管 addon 容器可直接进入终端并预选；CLI 5.6.0 不提供 addon options 写命令，明确禁用。本轮新增能力仅隔离测试，板端结果见下文 |
 | 独立容器 | 新接管须完整且当前 boot/TTL 有效的受管清单；仅本地已批准 ARM64 digest 的镜像替换，不自动 pull，不支持任意配置/env/端口/卷/设备编辑；失败恢复旧容器，不回退共享数据 |
@@ -236,7 +253,7 @@ Python 3.12.15/AArch64、全部十个分发包版本、加载路径和原生扩�
 | CPU/风扇/GPU/MPP 参数 | CPU 固定 policy 仅隔离 fixture 支持临时写入/回读/失败恢复，生产后端已禁用（持久恢复与板端验收未完成），网页不暴露生产写入口；风扇（`pwm-fan` cooling device `cur_state` 0–6）由内核温控自动调速，管理器只读监控（2026-12-25 删除手动写档位接口）；两线风扇无 RPM 读数，档位不代表实际转速；GPU/NPU 调节、MPP interval 与 profiling 仍生产只读 |
 | 官方只读汇总与导入冲突 | `ha os info` 槽位版本与 `version_pending`、`ha os config swap info`、`ha os datadisk list`、`ha host disks usage`、`ha mounts info`、`ha time info`、`ha resolution info` 接入 A/B 槽位、总览、诊断页与只读汇总；总览检测 CONFIG USB / `/mnt/boot/CONFIG` / `/mnt/config` 与 `haos-config.service`，提示官方导入会覆盖 `/root/.ssh/authorized_keys` 并与 LiveSSH 冲突。均为只读，仅隔离测试，未装板 |
 | 磁盘清理 | 独立容器删除只针对明确接管且停用的对象，固定 ID/短时 token/执行前重查；`disk.scan` 只读扫描悬空镜像、未被容器引用的镜像与构建缓存（可回收字节、`docker system df` 用量），`disk.prune` 凭扫描 token 经 Docker Engine API 清理并回读释放量（容器使用中、`io.hass.*` 标签、本地已批准 digest、回滚事务中的镜像受保护）；`images.clean` 按 ID 清理已批准镜像，`journal.clean` 按 vacuum 大小/时间清理；HA/卷/boot/OTA/回退资产不删除。`disk.scan/prune` 仅隔离测试，`images.clean`、`journal.clean` 已在 dev 镜像板端验证 |
-| 文件管理 | 命名 root 相对路径，data/overlay/boot 可写、etc/root 只读视图；逐段 `openat`/`O_NOFOLLOW` 拒绝绝对路径/`..`/符号链接/特殊文件/硬链接写，保护 `/mnt/data/haos-manager`；文本编辑 ≤256 KiB（UTF-8），上传/下载 ≤8 MiB、256 KiB 分块 base64，保存/覆盖用 `expected_sha256`(+mtime) 乐观并发与同目录原子替换并清 setuid/setgid，vfat 跳过 fchmod/fchown；删除仅文件或空目录、不递归，boot 写入需确认；文件变更走 broker 同步分支保留冲突原因并审计最终成败，上传 token TTL 120s、全局 2/每会话 1，重启清理残留临时文件。仅隔离临时目录与 fixture 验证；dev 镜像板端已验证只读根列表与 `/mnt/data` 浏览，未验证 overlay 绑定挂载写入、vfat 行为、root broker 写权限与大文件传输性能 |
+| 文件管理 | 命名 root 相对路径，data/overlay/boot 可写、etc/root 只读视图；逐段 `openat`/`O_NOFOLLOW` 拒绝绝对路径/`..`/符号链接/特殊文件/硬链接写，保护 `/mnt/data/haos-manager`；文本编辑 ≤256 KiB（UTF-8），上传/下载 ≤8 MiB、256 KiB 分块 base64，保存/覆盖用 `expected_sha256`(+mtime) 乐观并发与同目录原子替换并清 setuid/setgid，vfat 跳过 fchmod/fchown；删除仅文件或空目录、不递归，boot 写入需确认；文件变更走 broker 同步分支保留冲突原因并审计最终成败，上传 token TTL 120s、全局 2/每会话 1，重启清理残留临时文件。仅隔离临时目录与 fixture 验证；dev 镜像板端已验证只读根列表、`/mnt/data` 浏览，以及 2026-12-26 的 data/overlay 写入、boot vfat 临时文件写入删除、root broker 写权限、乐观并发冲突、分块上传（小文件）、只读 root 与受保护目录拒绝闭环；未验证 overlay 绑定挂载（`/etc/default`、`/etc/dropbear`、`/root/.ssh`）的持久写入、vfat 权限/属主细节与大文件传输性能/掉电落盘 |
 
 SSH 的独立编辑器使用指纹增删、一次性预览和分阶段确认；试运行保留旧公钥，
 收口后需新的连接证明。隔离演示中的确认按钮明确为模拟，后台线程独立计时恢复内存状态；
@@ -1104,10 +1121,10 @@ r4 的提交、推送和构建以实际授权与 CI 结果为准，本轮不执�
   成功，板端能看到 stable 候选版本；stable 镜像本身尚未在板端安装。
 - 管理器容器页的加载项列表/受控生命周期/日志、运行中 addon 容器的「进入容器」预选及终端连接；
   目前仅通过隔离 fixture 与本地演示浏览器检查，未在实机 HA/Supervisor 与真实容器上验证。
-- 管理器文件页的浏览/编辑/上传/下载与 mkdir/rename/delete；目前仅通过隔离临时目录、fixture
-  与本地演示验证，未在实机确认 overlay 绑定挂载（`/etc/default`、`/etc/dropbear`、`/root/.ssh`）
-  的持久写入、boot vfat 的权限/属主行为、root broker 的实际写权限、`/etc` 与 `/root` 只读视图
-  范围，以及大文件分块传输的性能与掉电落盘。
+- 管理器文件页的浏览/编辑/上传/下载与 mkdir/rename/delete；2026-12-26 已在板端验证
+  data/overlay 写入、boot vfat 临时文件写入删除、root broker 写权限、乐观并发冲突、
+  只读 root 与受保护目录拒绝；尚未在实机确认 overlay 绑定挂载（`/etc/default`、`/etc/dropbear`、
+  `/root/.ssh`）的持久写入、boot vfat 的权限/属主细节，以及大文件分块传输的性能与掉电落盘。
 - 「刷写」一节中的步骤。
 
 ### 在设备上确认各项功能
