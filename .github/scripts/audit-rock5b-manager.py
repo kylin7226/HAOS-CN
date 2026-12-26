@@ -273,7 +273,7 @@ def audit(target, users_table=None):
         matching_file(package, target, f"src/haos_manager/{name}", f"usr/lib/haos-manager/haos_manager/{name}")
     matching_file(package, target, "sbin/haos-manager", "usr/sbin/haos-manager", executable=True)
     matching_file(package, target, "tmpfiles.d/haos-manager.conf", "usr/lib/tmpfiles.d/haos-manager.conf")
-    for name in ("index.html", "app.js", "keygen.js", "style.css"):
+    for name in ("index.html", "app.js", "keygen.js", "style.css", "favicon.svg"):
         matching_file(package, target, f"assets/{name}", f"usr/share/haos-manager/{name}")
     scripts = file_bytes(package, "assets/app.js").decode()
     keygen = file_bytes(package, "assets/keygen.js").decode()

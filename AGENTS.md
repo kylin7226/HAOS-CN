@@ -40,6 +40,10 @@
   外壳与 SSH 闭环、板端 42 项只读接口回归与 4 项只读配置预览、文件 data/overlay/boot 写闭环、
   宿主时区写入往返、板端下发 keygen.js 在无头 Chrome 纯 HTTP 生成合法 OpenSSH 密钥），未发现
   代码缺陷，未产生新的代码提交与镜像；结果见板级 README「验证状态」。
+  2026-12-26 管理器移动端适配（安全区与 `100dvh`、触控目标、抽屉滚动锁、文件/指标卡片布局、
+  硬件指标与任务弹窗分页、同源 favicon）本地 568 项测试通过（3 项跳过），fixture 浏览器
+  320/390 全页回归无横向溢出、无小于 36px 非复选框控件、无 console 错误；尚未构建镜像或
+  板端验证，见板级 README。
 - 本文件与代码不一致时，以代码和 CI 为准，并顺手修正本文件。
 
 ## 先读什么
@@ -418,6 +422,10 @@ python3 -m unittest discover -s .github/tests -v
   CI 运行 `51783452824`）已 URL OTA 到 A 槽并 mark-good，板端验证静态资源/CSP、风扇只读与
   写接口拒绝、数据盘用量、终端免密授权与 WS 交互及 `ticket`/`container_missing` 原因帧；
   登录后浏览器交互与 SSH 确认闭环仍只在 fixture 浏览器验证。
+- 2026-12-26 管理器移动端适配：触控目标、安全区/`100dvh`、抽屉滚动锁、文件与指标卡片布局、
+  硬件指标 30 条分页、任务弹窗 20 条分页及同源 `/favicon.svg`。本地 568 项测试通过
+  （3 项跳过），fixture 浏览器 320/390 全页回归无横向溢出与 console 错误；尚未构建新镜像，
+  未做板端验证。
 - 2026-12-23 管理器接入生产 SSH 写入与浏览器端密钥生成：`ssh_live.py` 经 root broker 对
   `/root/.ssh/authorized_keys` 原子写入（0600、root:root）并启停官方 Dropbear（端口固定官方
   22222），CONFIG 来源存在或不可确认时禁写；事务到期 / 重启由 broker `_ssh_guard` 自动回退，

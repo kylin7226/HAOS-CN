@@ -1043,7 +1043,7 @@ class ManagerArtifactAuditTests(unittest.TestCase):
             for source in (PACKAGE / "src/haos_manager").glob("*.py"):
                 self.put(package, "src/haos_manager/" + source.name, source.read_bytes())
                 self.put(target, "usr/lib/haos-manager/haos_manager/" + source.name, source.read_bytes())
-            for name in ("index.html", "app.js", "keygen.js", "style.css"):
+            for name in ("index.html", "app.js", "keygen.js", "style.css", "favicon.svg"):
                 data = (PACKAGE / "assets" / name).read_bytes()
                 self.put(package, "assets/" + name, data)
                 self.put(target, "usr/share/haos-manager/" + name, data)
@@ -1491,6 +1491,18 @@ class DemoTests(unittest.TestCase):
 
     def action(self, operation, params):
         return self.request("POST", "/api/action", {"operation": operation, "params": params})
+
+    def test_favicon_asset_served_same_origin(self):
+        client = self.client_type("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            client.request("GET", "/favicon.svg", headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"})
+            response = client.getresponse()
+            body = response.read()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("Content-Type"), "image/svg+xml")
+            self.assertIn(b"<svg", body)
+        finally:
+            client.close()
 
     def test_boundary_and_compact_trend_contract(self):
         self.assertEqual(self.request("GET", "/api/state", headers={"Host": "localhost:8765"})[0], 403)

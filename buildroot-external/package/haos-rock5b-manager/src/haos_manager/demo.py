@@ -159,14 +159,14 @@ def serve(port=8765, vendor=None):
                     else:
                         self.respond(200, {"result": self.dispatch("files.roots", {})})
                 else:
-                    allowed = {"/": "index.html", "/app.js": "app.js", "/keygen.js": "keygen.js", "/style.css": "style.css", "/vendor/xterm.js": "vendor/xterm.js", "/vendor/xterm.css": "vendor/xterm.css", "/vendor/addon-fit.js": "vendor/addon-fit.js", "/vendor/nacl-fast.min.js": "vendor/nacl-fast.min.js"}
+                    allowed = {"/": "index.html", "/app.js": "app.js", "/keygen.js": "keygen.js", "/style.css": "style.css", "/favicon.svg": "favicon.svg", "/vendor/xterm.js": "vendor/xterm.js", "/vendor/xterm.css": "vendor/xterm.css", "/vendor/addon-fit.js": "vendor/addon-fit.js", "/vendor/nacl-fast.min.js": "vendor/nacl-fast.min.js"}
                     file = assets / allowed[path] if path in allowed else None
                     if vendor is not None and path in ("/vendor/xterm.js", "/vendor/xterm.css", "/vendor/addon-fit.js", "/vendor/nacl-fast.min.js"):
                         file = Path(vendor) / path.rsplit("/", 1)[1]
                     if not file or not file.is_file():
                         self.respond(404, {"error": "资源不存在"})
                     else:
-                        mime = "text/html; charset=utf-8" if file.suffix == ".html" else "text/css; charset=utf-8" if file.suffix == ".css" else "application/javascript; charset=utf-8"
+                        mime = "text/html; charset=utf-8" if file.suffix == ".html" else "text/css; charset=utf-8" if file.suffix == ".css" else "image/svg+xml" if file.suffix == ".svg" else "application/javascript; charset=utf-8"
                         self.respond(200, file.read_bytes(), mime)
 
             def do_POST(self):

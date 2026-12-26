@@ -56,7 +56,7 @@
     metrics: null, stateError: '', metricError: '', stateAt: null,
     stateBusy: false, metricsBusy: false, bootstrapBusy: false,
     tasks: [], taskSeq: 0, taskReads: 0, renderSeq: 0, active: true, rollbackTokens: new Map(), rebuildTargets: new Map(),
-    systemTab: '系统信息', hardwareTab: '全部', selectedContainer: '',
+    systemTab: '系统信息', hardwareTab: '全部', hardwareLimit: 30, taskLimit: 20, selectedContainer: '',
     ota: { result: null, at: null, busy: false, reason: '尚未成功读取 OTA 状态或检查更新' },
     slots: { result: null, at: null, busy: false, error: '' },
     network: { result: null, at: null, busy: false, error: '' },
@@ -83,6 +83,7 @@
     const mobile = mobileNav.matches;
     const expanded = mobile && open;
     sidebar.classList.toggle('open', expanded);
+    document.body.classList.toggle('nav-open', expanded);
     toggle.setAttribute('aria-expanded', String(expanded));
     if (mobile) {
       if (expanded) sidebar.removeAttribute('inert'); else sidebar.setAttribute('inert', '');
@@ -193,8 +194,8 @@
     items.forEach(([key, value]) => dl.append(append(node('div'), node('dt', '', key), node('dd', 'mono', text(value)))));
     return dl;
   }
-  function table(headers, rows, caption) {
-    const wrap = node('div', 'table-wrap'); wrap.tabIndex = 0;
+  function table(headers, rows, caption, className = '') {
+    const wrap = node('div', `table-wrap${className ? ` ${className}` : ''}`); wrap.tabIndex = 0;
     wrap.setAttribute('role', 'region'); wrap.setAttribute('aria-label', caption || headers.join('、'));
     const t = node('table');
     if (caption) t.append(node('caption', '', caption));
@@ -203,13 +204,19 @@
     const body = node('tbody');
     rows.forEach((cells) => {
       const row = node('tr');
-      cells.forEach((cell) => row.append(append(node('td'), cell instanceof Node ? cell : node('span', '', text(cell)))));
+      cells.forEach((cell, index) => {
+        const td = node('td');
+        td.dataset.label = headers[index] || '';
+        td.append(cell instanceof Node ? cell : node('span', '', text(cell)));
+        row.append(td);
+      });
       body.append(row);
     });
     t.append(body); wrap.append(t); return wrap;
   }
   function field(label, control, className = '') {
     const div = node('div', `field ${className}`);
+    if (control.type === 'checkbox') div.classList.add('check-field');
     const id = control.id || `field-${++S.renderSeq}`; control.id = id;
     const l = node('label', '', label); l.htmlFor = id;
     return append(div, l, control);
@@ -363,10 +370,11 @@
     if (confirmFocus?.isConnected) confirmFocus.focus();
     resolve?.(accepted);
   }
-  function renderTasks() {
+  function renderTasks(force = false) {
     $('task-count').textContent = String(S.tasks.length);
-    if ($('tasks-list').contains(document.activeElement)) return;
-    const rows = S.tasks.map((t) => {
+    if (!force && $('tasks-list').contains(document.activeElement)) return;
+    const visible = S.tasks.slice(0, S.taskLimit);
+    const rows = visible.map((t) => {
       const item = node('article', 'task-item');
       append(item, append(node('div', 'task-title'), node('strong', '', t.title), statusBadge(t.status)), node('p', 'small muted', `${time(t.at)} · ${t.operation}`), link('返回对应工作区', t.page));
       const details = node('details');
@@ -378,6 +386,14 @@
       }
       return item;
     });
+    if (S.tasks.length > visible.length) {
+      const remaining = S.tasks.length - visible.length;
+      rows.push(append(node('div', 'task-more'), button(`显示更多（还有 ${remaining} 条）`, () => {
+        S.taskLimit += 20; renderTasks(true);
+        const more = $('tasks-list').querySelector('.task-more button');
+        (more || $('tasks-close')).focus();
+      })));
+    }
     $('tasks-list').replaceChildren(...(rows.length ? rows : [empty('尚无任务。保留执行中的任务及最近响应，不是完整宿主审计。')]));
   }
 
@@ -435,7 +451,7 @@
       t.status = 'unknown'; t.result = { status: 'unknown', reason: '会话失效不代表任务取消；重新登录后核对宿主任务。' };
       settleTask(t, t.result);
     });
-    S.tasks = []; S.taskSeq = 0; S.taskReads = 0;
+    S.tasks = []; S.taskSeq = 0; S.taskReads = 0; S.taskLimit = 20; S.hardwareLimit = 30;
     S.state = null; S.stateAt = null; S.stateError = ''; S.stateBusy = false;
     S.metrics = null; S.metricError = ''; S.metricsBusy = false;
     S.selectedContainer = '';
@@ -986,7 +1002,7 @@
         }
         return [nameCell, typeLabel, e.type === 'dir' ? '—' : bytesLabel(e.size), time(typeof e.mtime_ns === 'number' ? e.mtime_ns / 1e9 : null), append(node('div', 'row-actions'), actions)];
       });
-      listing.append(table(['名称', '类型', '大小', '修改时间', '操作'], rows, '目录条目；符号链接与特殊文件不可编辑'));
+      listing.append(table(['名称', '类型', '大小', '修改时间', '操作'], rows, '目录条目；符号链接与特殊文件不可编辑', 'files-table'));
       if (f.nextCursor !== null) listing.append(button('加载更多', () => filesList(f.nextCursor, true), '', f.busy));
     }
     root.append(listing);
@@ -2383,9 +2399,14 @@
       root.append(note(kind === 'gpu' ? '频率、温度和整设备负载口径分开；Panthor 进程 profiling 尚未接入，不自动开启统计，也不把进程忙时相加冒充整卡利用率。' : '各 Core ID 独立展示；真实 0% 是空闲，缺核是 N/A。最忙核心只比较有效已报告核心，不是整体利用率。'));
     }
     const p = panel('设备指标 · 数字与来源');
-    const wrap = table(['指标 / 设备', '值 / 单位', '状态 / 原因', '来源', '采样时间'], [], '同一宿主快照；N/A 不等于 0，频率与吞吐不推算利用率');
+    const wrap = table(['指标 / 设备', '值 / 单位', '状态 / 原因', '来源', '采样时间'], [], '同一宿主快照；N/A 不等于 0，频率与吞吐不推算利用率', 'metric-table');
     const body = wrap.querySelector('tbody'); body.id = 'metric-table-body';
-    renderMetricRows(body); p.append(wrap); root.append(p);
+    const more = node('div', 'metric-more'); more.id = 'metric-more';
+    append(more, node('span', 'small muted'),
+      button('再显示 30 条', () => { S.hardwareLimit += 30; renderMetricRows(body); }),
+      button('显示全部', () => { S.hardwareLimit = (S.metrics?.metrics.filter(hardwareMatches) || []).length; renderMetricRows(body); }));
+    p.append(wrap, more);
+    renderMetricRows(body); root.append(p);
     const info = obj(S.metrics?.info);
     // Collector (rkmon-export) only maps node id -> driver name / thermal type; it never reports driver versions,
     // so no version column is rendered.
@@ -2417,7 +2438,7 @@
   }
   function renderHardware(root) {
     const labels = ['全部', 'CPU', 'GPU', 'NPU', 'MPP / VPU', 'RGA', '温控'];
-    root.append(tabs(labels, S.hardwareTab, (tab) => { S.hardwareTab = tab; renderPage(); }));
+    root.append(tabs(labels, S.hardwareTab, (tab) => { S.hardwareTab = tab; S.hardwareLimit = 30; renderPage(); }));
     const readings = node('div'); readings.id = 'hardware-readings'; renderHardwareReadings(readings); root.append(readings);
     const devices = panel('参数设备与组件身份'); const hardware = S.state?.hardware;
     const entries = Array.isArray(hardware) ? hardware : [];
@@ -2489,14 +2510,27 @@
     p.append(form); syncPolicy(); return p;
   }
   function renderMetricRows(body) {
+    const labels = ['指标 / 设备', '值 / 单位', '状态 / 原因', '来源', '采样时间'];
     const metrics = S.metrics?.metrics.filter(hardwareMatches) || [];
-    const rows = metrics.map((m) => {
+    const shown = metrics.slice(0, S.hardwareLimit);
+    const rows = shown.map((m) => {
       const reason = metricReason(m); const reading = metricReading(m); const row = node('tr');
-      [append(node('div'), node('span', '', metricTitle(m)), node('span', 'mono', m.id), node('span', 'muted mono', text(m.device, '设备未提供'))), `${reason ? 'N/A' : `${number(reading.value)}${reading.unit ? ` ${reading.unit}` : ''}`}`, reason || '有效采样', text(m.source, 'N/A · 来源未提供'), time(S.metrics.sample_time)].forEach((v) => row.append(append(node('td'), v instanceof Node ? v : node('span', '', v))));
+      [append(node('div'), node('span', '', metricTitle(m)), node('span', 'mono', m.id), node('span', 'muted mono', text(m.device, '设备未提供'))), `${reason ? 'N/A' : `${number(reading.value)}${reading.unit ? ` ${reading.unit}` : ''}`}`, reason || '有效采样', text(m.source, 'N/A · 来源未提供'), time(S.metrics.sample_time)].forEach((v, index) => {
+        const td = node('td'); td.dataset.label = labels[index] || '';
+        td.append(v instanceof Node ? v : node('span', '', v)); row.append(td);
+      });
       return row;
     });
     if (!rows.length) { const row = node('tr'); const cell = node('td', '', `N/A · ${metricReason(null)}`); cell.colSpan = 5; row.append(cell); rows.push(row); }
     body.replaceChildren(...rows);
+    const more = body.closest('.panel')?.querySelector('.metric-more');
+    if (more) {
+      more.hidden = shown.length >= metrics.length;
+      const status = more.querySelector('span'); if (status) status.textContent = `显示 ${shown.length} / ${metrics.length} 条`;
+      const [next, all] = [...more.querySelectorAll('button')];
+      if (next) next.hidden = shown.length >= metrics.length;
+      if (all) all.hidden = shown.length >= metrics.length;
+    }
   }
 
   function containerClass(c) {
