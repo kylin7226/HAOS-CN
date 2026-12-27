@@ -4,9 +4,9 @@
 必须遵守的规则、改完如何验证，以及已经踩过的坑。技术细节不在这里展开，见
 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
-- 本文件最后核对：2026-12-27，实机为 `rock5b-manager` 分支的 dev 镜像
-  `18.5.dev520945582370001`（A 槽，2026-12-27 URL OTA，已 mark-good；B 槽保留
-  `18.5.dev518975954430001`）；
+- 本文件最后核对：2026-12-28，实机为 `rock5b-manager` 分支的 dev 镜像
+  `18.5.dev521311882630001`（B 槽，2026-12-28 URL OTA，已 mark-good；A 槽保留
+  `18.5.dev520945582370001`）；
   `rock5b-port` 的 r4（18.5.0.4，仅 ELD 提示限速）已由 CI 构建并进入 stable 索引
   （板端升级页可见该候选版本），尚未装板；构建、签名和发布结果以对应 CI 为准。管理器外挂在 `rock5b-manager` 分支；
   管理器改为首次启动自动初始化（HTTP、全部网卡/IP、端口 58765，默认账号 admin），
@@ -51,7 +51,8 @@
   独立 `/terminal` 页面、复制/粘贴面板、移动端快捷键栏、字号、全屏、自动重连、正确 shell 环境；
   CSP 放开 xterm 所需内联样式，演示/未登录不加载 xterm 资源）本地 571 项测试通过（3 项跳过），
   fixture 浏览器完成管理器/独立页/移动端/多窗口/复制/重连/演示与未登录闭环，无 console 与 CSP 异常；
-  尚未构建镜像或板端验证，见板级 README。
+  已由 dev 镜像 `18.5.dev520945582370001` 构建装板并完成终端板端验证，见板级 README。
+  2026-12-28 P0/P1 SSH 停用确认加固（120 秒预览、页面不回显原始确认码、停用后撤销全部会话、TTY 标注当前控制台）与跨页交互修复（总览首次加载读取按钮死锁、网络静态 IPv4 填址后预览按钮不恢复），对齐后端 `log_sources` 为 8 个并新增 `USER-GUIDE.md` 使用手册；提交 `5eb8d5b`、CI `52131188263` 构建为 dev 镜像 `18.5.dev521311882630001`（bundle SHA256 `ad25e6ce4e442a9c0a43765abcd6c12613875e1cd5b0157cfef2220e9fa0f201`），本地 572 项测试通过（3 项跳过），演示/生产 mock 与浏览器 11 页逐项核对通过。板端首次 URL OTA 写入 B 槽后连续 3 次启动失败并回退 A 槽（备份 `pre-ota.url_install-20261227-171413`，slug `34fc2fa9`）；经 SSH 复核 B 槽 kernel/rootfs 完整后重新 URL OTA 安装（备份 `pre-ota.url_install-20261227-173634`，slug `97b82b52`）并重启，B 槽成功启动新镜像且 mark-good（`BOOT_ORDER=B A`、`BOOT_A_LEFT=3`、`BOOT_B_LEFT=3`，A 槽保留 `18.5.dev520945582370001`）；板端 API（8 来源日志、`log_sources` 8 项、`active_console=ttyS2`、SSH 22222、50 条审计）与桌面/390/320 浏览器 11 页回归无异常。
 - 本文件与代码不一致时，以代码和 CI 为准，并顺手修正本文件。
 
 ## 先读什么

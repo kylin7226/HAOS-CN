@@ -246,6 +246,20 @@ SSH/NTP 正常，6 个容器运行。板端验证通过：终端静态资源 200
 双窗口双向广播、390/320 移动端无溢出且控件 ≥36px，无 console/CSP/未预期日志异常（仅故意触发的
 上限 400 日志）。HTTP 页面无法通过 Clipboard API 回读剪贴板，剪贴板内容已在 localhost 安全上下文
 验证，板端验证选区高亮、回退复制状态与无异常。
+2026-12-28 P0/P1 SSH 停用确认加固（120 秒预览有效期、页面不回显原始确认码而提供复制确认命令、
+确认码丢失提示、停用成功后撤销全部会话、TTY 当前控制台列）与跨页交互修复（总览首次加载读取按钮
+死锁、网络静态 IPv4 填址后预览按钮不恢复启用），后端 `settings_snapshot()` 对齐 8 个日志来源，
+并新增 `USER-GUIDE.md` 逐页使用手册；提交 `5eb8d5b`、CI `52131188263` 构建为 dev 镜像
+`18.5.dev521311882630001`（bundle SHA256
+`ad25e6ce4e442a9c0a43765abcd6c12613875e1cd5b0157cfef2220e9fa0f201`），本地 572 项测试通过
+（3 项跳过），演示/生产 mock 与浏览器 11 页逐项核对通过。板端首次 URL OTA 写入 B 槽后连续
+3 次启动失败并回退 A 槽（操作前自动备份 `pre-ota.url_install-20261227-171413`，slug `34fc2fa9`）；
+经 SSH 复核 B 槽 kernel/rootfs 完整、分区 PARTUUID 与 `/etc` 一致后，重新 URL OTA 安装
+（备份 `pre-ota.url_install-20261227-173634`，slug `97b82b52`）并重启，B 槽成功启动新镜像并
+mark-good（`BOOT_ORDER=B A`、`BOOT_A_LEFT=3`、`BOOT_B_LEFT=3`，A 槽保留 `18.5.dev520945582370001`）。
+板端回归通过：`settings.log_sources` 8 项、TTY `active_console=ttyS2`、SSH 只读端口 `22222（固定）`、
+50 条审计、8 来源日志与 11 个诊断分区、总览读取按钮首屏可用、网络静态 IPv4 填址后预览可用
+（仅预览未应用），桌面 1280×900 与 390/320 移动端 11 页无横向溢出、无 console/异常/HTTP 错误。
 文件页提供命名 root（data/overlay/boot 可写，etc/root 只读视图）内的浏览、文本编辑、
 新建/重命名/删除（不递归）、分块上传与流式下载，逐段 `openat`/`O_NOFOLLOW` 拒绝符号链接、
 `..` 与特殊文件，保存用乐观并发校验与原子替换，boot（vfat）写入需额外确认；
