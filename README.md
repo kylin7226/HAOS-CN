@@ -95,6 +95,53 @@ Thank you for your attention and support! If you have any questions, feel free t
 
 Thank you again for your understanding and support! 🙏
 
+## 🖥️ Radxa Rock 5B (RK3588)
+
+The Rock 5B port is developed on the `rock5b-port` branch; the optional host manager
+add-on lives on `rock5b-manager`. Images are published under
+[Releases](https://github.com/kylin7226/HAOS-CN/releases) (`rock5b-dev` is the
+development channel, `rock5b-stable` the stable one). The port overview, build
+instructions, flashing steps and current verification status are documented in the
+[Rock 5B port notes](buildroot-external/board/radxa/rock5b/README.md) (Chinese).
+
+> The device currently runs stable r3 (18.5.0.3), verified by a cold-boot check: jq regex
+> support, `/version` returning 200, `haos-rock5b-update` ready and slot mark-good all
+> passed. r4 on `rock5b-port` (an ELD message rate-limit) is source-only and not built or
+> flashed; real-device OTA upgrade/rollback remains unverified. Media evidence comes from
+> r2: host FFmpeg 8.1.3 passed 28 hardware paths / 72 checks covering H.264/HEVC at three
+> resolutions, RGA scaling and MJPEG; four VP9/AV1 8/10-bit samples passed 32 more checks,
+> but AV1 10-bit looped input hit an MPP assertion and the r3 AV1/decoder boundary fixes
+> have not been re-verified on hardware. GPU rendering, AFBC, high-resolution 10-bit,
+> concurrency, long-run stability and real-device OTA/rollback remain unverified. The media
+> refresh and scoped kernel RGA backport were built and released in r2; signing runs on a
+> separate runner with build-specific rolling-release assets/checksums and has run in CI.
+> The fork is not connected to Supervisor's OS update index. The optional host manager
+> add-on is packaged only when `BR2_PACKAGE_HAOS_ROCK5B_MANAGER=y`; its dev image is built
+> by `rock5b-manager-build` and has not been verified on hardware. On first boot the manager
+> initializes automatically: it listens on all interfaces/IPs over HTTP port 58765 with default
+> account `admin` and default password `HaosP@ssw0rd`; the settings page can change account,
+> password and port, and an existing v1 listener config migrates to wildcard HTTP while keeping
+> its port and account. HTTP credentials are for trusted local networks only and the default
+> password should be changed immediately; auto-init and settings changes are verified only in
+> isolated tests, not on hardware. Its container page provides
+> add-on listing, controlled start/stop/restart/update/logs via the official HA CLI, add-on
+> install/uninstall and version selection, and an "enter container" shortcut to the terminal for
+> running managed add-on containers. It also provides backup/restore, host reboot/shutdown,
+> Docker/SSH/NTP service control, read-only public CLI diagnostics, approved-image selection for
+> independent containers, and HTTPS-URL OTA installation (public HTTPS only, no redirects, 2 GiB
+> limit, SHA256 verified, RAUC install without automatic reboot; it bypasses the standard stable
+> OTA index and shared boot/SPL/data are not A/B protected). Real Dropbear/authorized_keys SSH
+> writes remain disabled and read-only; network writes and swap/boot-slot/data-disk views remain
+> read-only diagnostics. All new manager features are verified only in isolated tests. Its files
+> page provides browsing, text editing, create/rename/delete (no recursion), chunked upload and
+> streaming download inside named roots (data/overlay/boot writable, etc/root read-only views),
+> with symlink/`..`/special-file rejection, optimistic-concurrency atomic saves and extra
+> confirmation for boot (vfat) writes; this is verified only in isolated fixtures/temp dirs, not
+> on hardware. See the port notes for
+> pinned versions and the 1080p/2K/4K30 validation matrix.
+
+---
+
 ## 🖥️ Device Adaptation Contributions Welcome
 
 🎉 Thank you for your willingness to contribute device adaptations to HAOS! To ensure user safety and system stability, all submitted code will be carefully reviewed. Thank you for your cooperation.

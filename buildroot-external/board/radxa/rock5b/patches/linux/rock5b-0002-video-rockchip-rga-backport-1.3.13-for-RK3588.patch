@@ -1,0 +1,239 @@
+Subject: [PATCH] video: rockchip: rga: backport 1.3.13 CSC fixes for RK3588
+
+Apply the relevant official RGA 1.3.12/1.3.13 fixes on top of the
+unmodified 109-patch RK3588 mainline forward-port, not a BSP replacement.
+Mask signed CSC coefficients before packing clip fields, restore default
+clipping for non-full-CSC jobs, and distinguish 21-bit and 23-bit offsets.
+Synchronize the driver version macros and the version ioctl at 1.3.13.
+
+Keep the official bit 17 register-layout capability, but do not enable it
+in any hardware table. RK3588 retains its 8-bit CSC register layout and
+21-bit offsets. No RK3538, RK3572, CFA or other new chip support is added.
+Preserve the forward-port's USERPTR, fence, feature-superset and mainline
+compatibility hardening, including the RGA3 BT.709-limit CSC exception.
+Unsigned masks avoid signed left-shift overflow when packing clip minima.
+
+Sources (rockchip-linux/kernel):
+https://github.com/rockchip-linux/kernel/commit/488af9c8a1951a475feb9d204f44363beb045f72
+https://github.com/rockchip-linux/kernel/commit/29075a4ec006b51d33c05a3ac66d3449a3d9a842
+https://github.com/rockchip-linux/kernel/commit/9bf9dbb3e6146f43ae38432861d5de9dabeab180
+
+This is a scoped backport for Linux 6.18.58; kernel cross-build and board
+validation remain pending. Userspace librga and NPU are unchanged.
+---
+diff --git a/drivers/video/rockchip/rga3/include/rga.h b/drivers/video/rockchip/rga3/include/rga.h
+--- a/drivers/video/rockchip/rga3/include/rga.h
++++ b/drivers/video/rockchip/rga3/include/rga.h
+@@ -176,6 +176,8 @@
+ 	RGA_PRE_INTR			= 0x1 << 12,
+ 	RGA_FULL_CSC			= 0x1 << 13,
+ 	RGA_GAUSS			= 0x1 << 14,
++	/* Register layout capability; not enabled on RK3588. */
++	RGA_FULL_CSC_10BIT		= 0x1 << 17,
+ };
+ 
+ enum rga_surf_format {
+diff --git a/drivers/video/rockchip/rga3/include/rga2_reg_info.h b/drivers/video/rockchip/rga3/include/rga2_reg_info.h
+--- a/drivers/video/rockchip/rga3/include/rga2_reg_info.h
++++ b/drivers/video/rockchip/rga3/include/rga2_reg_info.h
+@@ -246,6 +246,25 @@
+ #define s_RGA2_WRITE_LINE_SW_INTR_LINE_WR_START(x)	((x & 0x1fff) << 0)
+ #define s_RGA2_WRITE_LINE_SW_INTR_LINE_WR_STEP(x)	((x & 0x1fff) << 16)
+ 
++/* Full CSC coefficients share registers with clipping limits. */
++#define m_RGA2_FULL_CSC_COEF				0x1fffU
++#define m_RGA2_FULL_CSC_CLIP_MAX			(0xffU << 16)
++#define m_RGA2_FULL_CSC_CLIP_MIN			(0xffU << 24)
++/* The 10-bit layout uses separate registers for max and min. */
++#define m_RGA2_FULL_CSC_10BIT_CLIP			(0x3ffU << 16)
++
++#define s_RGA2_FULL_CSC_COEF(x)				((x) & m_RGA2_FULL_CSC_COEF)
++#define s_RGA2_FULL_CSC_CLIP_MAX(x)			(((x) & 0xffU) << 16)
++#define s_RGA2_FULL_CSC_CLIP_MIN(x)			(((x) & 0xffU) << 24)
++#define s_RGA2_FULL_CSC_10BIT_CLIP(x)			(((x) & 0x3ffU) << 16)
++
++/* Keep the RK3588/8-bit offset at 21 bits; only the 10-bit layout uses 23. */
++#define m_RGA2_FULL_CSC_OFFSET				0x1fffffU
++#define m_RGA2_FULL_CSC_OFFSET_10BIT			0x7fffffU
++
++#define s_RGA2_FULL_CSC_OFFSET(x)			((x) & m_RGA2_FULL_CSC_OFFSET)
++#define s_RGA2_FULL_CSC_OFFSET_10BIT(x)			((x) & m_RGA2_FULL_CSC_OFFSET_10BIT)
++
+ /* RGA BACKDOOR0 */
+ #define m_RGA2_HSDBIL_VSP_FIX_DIS			(0x1 << 0)
+ #define m_RGA2_HSP_LEFT_COPY_DIS			(0x1 << 1)
+diff --git a/drivers/video/rockchip/rga3/include/rga_drv.h b/drivers/video/rockchip/rga3/include/rga_drv.h
+--- a/drivers/video/rockchip/rga3/include/rga_drv.h
++++ b/drivers/video/rockchip/rga3/include/rga_drv.h
+@@ -89,12 +89,12 @@
+ #define STR_HELPER(x) #x
+ #define STR(x) STR_HELPER(x)
+ 
+-#define DRIVER_MAJOR_VERISON		1
++#define DRIVER_MAJOR_VERSION		1
+ #define DRIVER_MINOR_VERSION		3
+-#define DRIVER_REVISION_VERSION		11
++#define DRIVER_REVISION_VERSION		13
+ #define DRIVER_PATCH_VERSION
+ 
+-#define DRIVER_VERSION (STR(DRIVER_MAJOR_VERISON) "." STR(DRIVER_MINOR_VERSION) \
++#define DRIVER_VERSION (STR(DRIVER_MAJOR_VERSION) "." STR(DRIVER_MINOR_VERSION) \
+ 			"." STR(DRIVER_REVISION_VERSION) STR(DRIVER_PATCH_VERSION))
+ 
+ /* time limit */
+diff --git a/drivers/video/rockchip/rga3/rga2_reg_info.c b/drivers/video/rockchip/rga3/rga2_reg_info.c
+--- a/drivers/video/rockchip/rga3/rga2_reg_info.c
++++ b/drivers/video/rockchip/rga3/rga2_reg_info.c
+@@ -3190,28 +3190,97 @@
+ 
+ static void rga2_set_reg_full_csc(struct rga_job *job, struct rga_scheduler_t *scheduler)
+ {
+-	/* full csc coefficient */
+-	/* Y coefficient */
+-	rga_write(job->full_csc.coe_y.r_v |
+-		  (job->full_csc_clip.y.max << 16) | (job->full_csc_clip.y.min << 24),
+-		  RGA2_DST_CSC_00, scheduler);
+-	rga_write(job->full_csc.coe_y.g_y |
+-		  (job->full_csc_clip.uv.max << 16) | (job->full_csc_clip.uv.min << 24),
+-		  RGA2_DST_CSC_01, scheduler);
+-	rga_write(job->full_csc.coe_y.b_u, RGA2_DST_CSC_02, scheduler);
+-	rga_write(job->full_csc.coe_y.off, RGA2_DST_CSC_OFF0, scheduler);
+-
+-	/* U coefficient */
+-	rga_write(job->full_csc.coe_u.r_v, RGA2_DST_CSC_10, scheduler);
+-	rga_write(job->full_csc.coe_u.g_y, RGA2_DST_CSC_11, scheduler);
+-	rga_write(job->full_csc.coe_u.b_u, RGA2_DST_CSC_12, scheduler);
+-	rga_write(job->full_csc.coe_u.off, RGA2_DST_CSC_OFF1, scheduler);
+-
+-	/* V coefficient */
+-	rga_write(job->full_csc.coe_v.r_v, RGA2_DST_CSC_20, scheduler);
+-	rga_write(job->full_csc.coe_v.g_y, RGA2_DST_CSC_21, scheduler);
+-	rga_write(job->full_csc.coe_v.b_u, RGA2_DST_CSC_22, scheduler);
+-	rga_write(job->full_csc.coe_v.off, RGA2_DST_CSC_OFF2, scheduler);
++	/* Mask signed coefficients before combining them with clipping limits. */
++	if (scheduler->data->feature & RGA_FULL_CSC_10BIT) {
++		/* Y coefficient */
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_y.r_v) |
++			  s_RGA2_FULL_CSC_10BIT_CLIP(job->full_csc_clip.y.max),
++			  RGA2_DST_CSC_00, scheduler);
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_y.g_y) |
++			  s_RGA2_FULL_CSC_10BIT_CLIP(job->full_csc_clip.y.min),
++			  RGA2_DST_CSC_01, scheduler);
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_y.b_u),
++			  RGA2_DST_CSC_02, scheduler);
++		rga_write(s_RGA2_FULL_CSC_OFFSET_10BIT(job->full_csc.coe_y.off),
++			  RGA2_DST_CSC_OFF0, scheduler);
++
++		/* U coefficient */
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_u.r_v) |
++			  s_RGA2_FULL_CSC_10BIT_CLIP(job->full_csc_clip.uv.max),
++			  RGA2_DST_CSC_10, scheduler);
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_u.g_y) |
++			  s_RGA2_FULL_CSC_10BIT_CLIP(job->full_csc_clip.uv.min),
++			  RGA2_DST_CSC_11, scheduler);
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_u.b_u),
++			  RGA2_DST_CSC_12, scheduler);
++		rga_write(s_RGA2_FULL_CSC_OFFSET_10BIT(job->full_csc.coe_u.off),
++			  RGA2_DST_CSC_OFF1, scheduler);
++
++		/* V coefficient */
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_v.r_v),
++			  RGA2_DST_CSC_20, scheduler);
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_v.g_y),
++			  RGA2_DST_CSC_21, scheduler);
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_v.b_u),
++			  RGA2_DST_CSC_22, scheduler);
++		rga_write(s_RGA2_FULL_CSC_OFFSET_10BIT(job->full_csc.coe_v.off),
++			  RGA2_DST_CSC_OFF2, scheduler);
++	} else {
++		/* Y coefficient */
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_y.r_v) |
++			  s_RGA2_FULL_CSC_CLIP_MAX(job->full_csc_clip.y.max) |
++			  s_RGA2_FULL_CSC_CLIP_MIN(job->full_csc_clip.y.min),
++			  RGA2_DST_CSC_00, scheduler);
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_y.g_y) |
++			  s_RGA2_FULL_CSC_CLIP_MAX(job->full_csc_clip.uv.max) |
++			  s_RGA2_FULL_CSC_CLIP_MIN(job->full_csc_clip.uv.min),
++			  RGA2_DST_CSC_01, scheduler);
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_y.b_u),
++			  RGA2_DST_CSC_02, scheduler);
++		rga_write(s_RGA2_FULL_CSC_OFFSET(job->full_csc.coe_y.off),
++			  RGA2_DST_CSC_OFF0, scheduler);
++
++		/* U coefficient */
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_u.r_v),
++			  RGA2_DST_CSC_10, scheduler);
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_u.g_y),
++			  RGA2_DST_CSC_11, scheduler);
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_u.b_u),
++			  RGA2_DST_CSC_12, scheduler);
++		rga_write(s_RGA2_FULL_CSC_OFFSET(job->full_csc.coe_u.off),
++			  RGA2_DST_CSC_OFF1, scheduler);
++
++		/* V coefficient */
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_v.r_v),
++			  RGA2_DST_CSC_20, scheduler);
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_v.g_y),
++			  RGA2_DST_CSC_21, scheduler);
++		rga_write(s_RGA2_FULL_CSC_COEF(job->full_csc.coe_v.b_u),
++			  RGA2_DST_CSC_22, scheduler);
++		rga_write(s_RGA2_FULL_CSC_OFFSET(job->full_csc.coe_v.off),
++			  RGA2_DST_CSC_OFF2, scheduler);
++	}
++}
++
++static void rga2_set_reg_default_full_csc(struct rga_scheduler_t *scheduler)
++{
++	/* Restore clipping when a non-full-CSC job follows a full-CSC job. */
++	if (scheduler->data->feature & RGA_FULL_CSC_10BIT) {
++		/* Y range */
++		rga_write(s_RGA2_FULL_CSC_10BIT_CLIP(0x3ff), RGA2_DST_CSC_00, scheduler);
++		rga_write(s_RGA2_FULL_CSC_10BIT_CLIP(0), RGA2_DST_CSC_01, scheduler);
++
++		/* UV range */
++		rga_write(s_RGA2_FULL_CSC_10BIT_CLIP(0x3ff), RGA2_DST_CSC_10, scheduler);
++		rga_write(s_RGA2_FULL_CSC_10BIT_CLIP(0), RGA2_DST_CSC_11, scheduler);
++	} else {
++		/* Y range */
++		rga_write(s_RGA2_FULL_CSC_CLIP_MAX(0xff) | s_RGA2_FULL_CSC_CLIP_MIN(0),
++			  RGA2_DST_CSC_00, scheduler);
++		/* UV range */
++		rga_write(s_RGA2_FULL_CSC_CLIP_MAX(0xff) | s_RGA2_FULL_CSC_CLIP_MIN(0),
++			  RGA2_DST_CSC_01, scheduler);
++	}
+ }
+ 
+ static int rga2_set_reg(struct rga_job *job, struct rga_scheduler_t *scheduler)
+@@ -3275,6 +3344,8 @@
+ 
+ 	if (job->full_csc.flag)
+ 		rga2_set_reg_full_csc(job, scheduler);
++	else
++		rga2_set_reg_default_full_csc(scheduler);
+ 
+ 	/* All CMD finish int */
+ 	rga_write(rga_read(RGA2_INT, scheduler) |
+diff --git a/drivers/video/rockchip/rga3/rga_drv.c b/drivers/video/rockchip/rga3/rga_drv.c
+--- a/drivers/video/rockchip/rga3/rga_drv.c
++++ b/drivers/video/rockchip/rga3/rga_drv.c
+@@ -1210,7 +1210,7 @@
+ 
+ 	case RGA_IOC_GET_DRVIER_VERSION:
+ 		/* Driver version */
+-		driver_version.major = DRIVER_MAJOR_VERISON;
++		driver_version.major = DRIVER_MAJOR_VERSION;
+ 		driver_version.minor = DRIVER_MINOR_VERSION;
+ 		driver_version.revision = DRIVER_REVISION_VERSION;
+ 		strncpy((char *)driver_version.str, DRIVER_VERSION, sizeof(driver_version.str));
+diff --git a/drivers/video/rockchip/rga3/rga_policy.c b/drivers/video/rockchip/rga3/rga_policy.c
+--- a/drivers/video/rockchip/rga3/rga_policy.c
++++ b/drivers/video/rockchip/rga3/rga_policy.c
+@@ -87,7 +87,7 @@
+ 	}
+ 
+ 	if ((rga_base->full_csc.flag & 0x1) &&
+-	    !(data->feature & RGA_FULL_CSC)) {
++	    !(data->feature & (RGA_FULL_CSC | RGA_FULL_CSC_10BIT))) {
+ 		/*
+ 		 * RGA2E requires FULL_CSC to execute R2Y BT.709-limit_range,
+ 		 * while RGA3 can directly support this CSC mode.

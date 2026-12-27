@@ -119,6 +119,38 @@
 
 感谢您的理解与支持！ 🙏
 
+## 🖥️ Radxa Rock 5B (RK3588)
+
+Rock 5B 的适配在分支 `rock5b-port` 上开发，可选宿主管理界面在 `rock5b-manager`
+分支，镜像发布在 [Releases](https://github.com/kylin7226/HAOS-CN/releases)
+（`rock5b-dev` 为开发版，`rock5b-stable` 为稳定版）。适配内容、构建方法、刷写步骤
+和当前验证状态见 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
+
+> 实机当前为正式 r3（18.5.0.3），已完成断电冷启动复核：jq 正则恢复、`/version` 返回 200、
+> `haos-rock5b-update` ready、槽位 mark-good；`rock5b-port` 的 r4（ELD 提示限速）源码尚未
+> 构建装板，实机 OTA 升级/回滚仍未验证。媒体实测证据来自 r2：宿主 FFmpeg 8.1.3 的
+> H.264/HEVC 三分辨率编解码、RGA 缩放和 MJPEG 共 28 条硬件链路、72 项检查通过；四个
+> VP9/AV1 8/10bit 小样本另通过 32 项检查，但 AV1 10bit 循环输入曾出现 MPP 断言，r3 的
+> AV1/解码边界修复尚未实机复验。GPU 渲染、AFBC、高分辨率 10bit、并发、长稳及实机
+> OTA/回滚仍未验证。媒体升级与内核 RGA 定向回移已随 r2 构建发布；签名使用独立 runner，
+> 滚动发布使用每次构建独立的资产和校验清单，CI 已实际运行；fork 尚未接入 Supervisor 的
+> OS 自动更新索引。可选宿主管理器外挂仅在选中 `BR2_PACKAGE_HAOS_ROCK5B_MANAGER` 时打包，
+> dev 镜像由 `rock5b-manager-build` 构建，尚未板端验证。管理器首次启动自动初始化：监听全部
+> 网卡和 IP、HTTP 端口 58765，默认账号 `admin`、默认密码 `HaosP@ssw0rd`；登录后可在「管理设置」
+> 页修改账号、密码和端口，旧 v1 监听配置会自动迁移为通配 HTTP 并保留端口与账号。HTTP 凭据
+> 仅在可信本地网络使用，默认密码应立即修改；自动初始化与设置页变更目前仅在隔离测试中验证，
+> 未板端验证。容器页提供加载项列表、经官方 HA CLI 的受控启停/重启/更新/日志入口，以及运行中
+> 受管 addon 容器进入终端的快捷入口；另提供备份/恢复、宿主重启/关机、Docker/SSH/NTP 服务控制、
+> 公开 HA CLI 只读诊断、独立容器已批准镜像选择，以及指定 HTTPS 地址 OTA（仅公网 HTTPS、拒绝重定向、
+> 2 GiB 上限、SHA256 校验后 RAUC 安装且不自动重启；绕过标准 stable 索引，共享 boot/SPL/数据不在
+> A/B 保护内）。真实 Dropbear/authorized_keys SSH 写入仍禁用并保持只读；网络写入及 swap/启动槽/
+> 数据盘仍为只读诊断。上述新增能力仅在隔离测试验证。文件页在命名 root（data/overlay/boot 可写，etc/root 只读视图）
+> 内提供浏览、文本编辑、新建/重命名/删除（不递归）、分块上传与流式下载，拒绝符号链接/`..`/
+> 特殊文件，保存采用乐观并发原子替换，boot（vfat）写入需额外确认；目前仅在隔离 fixture/临时
+> 目录验证，未板端验证。固定版本及必验的 1080p/2K/4K30 矩阵见板级说明，请谨慎使用。
+
+---
+
 ## 🖥️ 欢迎参与机型适配
 
 🎉 首先，衷心感谢您愿意为 HAOS 贡献机型适配！为确保用户使用安全及系统稳定性，我们将对提交的代码进行严格审核，敬请理解。

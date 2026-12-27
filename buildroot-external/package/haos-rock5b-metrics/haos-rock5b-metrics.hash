@@ -1,0 +1,12 @@
+# Locally calculated from the approved upstream commit's LICENSE.
+sha256  72220557e65a39a15d0b8c39431b109a4fbe8642ea6097dc66ddf12562718ffd  LICENSE
+
+# Normalized vendored archive generated locally on 2026-12-09 with Go 1.27.3
+# (official sha256 65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40)
+# and support/download/go-post-process + helpers byte-identical to the fixed
+# Buildroot commit 5c344b3789e3f6d620cf11ffab60e522a875cc79. Two independent
+# runs produced the same sha256. Do not substitute the raw GitHub source hash
+# and do not skip hash checks.
+sha256  2da1707dfa2a7d766d9b1aeaf29f384e726fb6778eac055c69740634385317ea  haos-rock5b-metrics-c131d5526dc2f55218656bc6bad8715be3e4bb62-go2.tar.gz
+# For provenance only, raw codeload archive SHA256 (NOT a Buildroot hash):
+# abf20109570b2cbfcbc302c1378f3d5ec8c84e44ee4338c8792c61581b038bef

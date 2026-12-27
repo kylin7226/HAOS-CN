@@ -1,0 +1,795 @@
+name: Rock 5B image build
+
+# Full builds require persistent signing secrets; earlier stages need no private repository.
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: 'Build stage'
+        required: true
+        type: choice
+        default: config
+        options:
+          - config
+          - packages
+          - kernel
+          - full
+      upstream_ref:
+        description: 'Upstream ref (empty = latest stable for stable channel, 18.5 for dev)'
+        required: false
+        type: string
+      channel:
+        description: 'Release channel (stable always builds the full image)'
+        type: choice
+        default: dev
+        options: [dev, stable]
+  workflow_call:
+    inputs:
+      stage:
+        type: string
+        default: full
+      upstream_ref:
+        type: string
+        default: ''
+      channel:
+        type: string
+        default: stable
+      overlay_ref:
+        type: string
+        required: true
+    secrets:
+      RAUC_CERTIFICATE:
+        required: true
+      RAUC_PRIVATE_KEY:
+        required: true
+  push:
+    branches: [rock5b-port]
+    paths:
+      - 'buildroot-external/**'
+      - '.github/workflows/rock5b-image-build.yml'
+      - '.github/scripts/**'
+      - '.github/tests/**'
+
+concurrency:
+  group: rock5b-image-${{ (inputs.channel == 'stable' || (github.event_name == 'push' && (contains(join(github.event.commits.*.message, '\n'), '[release:stable]') || contains(github.event.head_commit.message, '[release:stable]')))) && 'stable' || github.ref }}
+  cancel-in-progress: ${{ !(inputs.channel == 'stable' || (github.event_name == 'push' && (contains(join(github.event.commits.*.message, '\n'), '[release:stable]') || contains(github.event.head_commit.message, '[release:stable]')))) }}
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: https://github.com/home-assistant/operating-system.git
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.stable.outputs.build || steps.selection.outputs.build }}
+      channel: ${{ steps.selection.outputs.channel }}
+      stage: ${{ steps.selection.outputs.stage }}
+      upstream_ref: ${{ steps.stable.outputs.upstream_ref || steps.selection.outputs.upstream_ref }}
+      upstream_sha: ${{ steps.stable.outputs.upstream_sha }}
+      release_tag: ${{ steps.stable.outputs.release_tag }}
+      distribution_version: ${{ steps.stable.outputs.distribution_version }}
+      revision: ${{ steps.stable.outputs.revision }}
+      overlay_sha: ${{ steps.selection.outputs.overlay_sha }}
+    steps:
+      - name: Checkout build scripts
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.overlay_ref || github.sha }}
+
+      - name: Select build channel
+        id: selection
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_STAGE: ${{ inputs.stage }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_MESSAGE: ${{ github.event.head_commit.message }}
+          COMMITS: ${{ toJSON(github.event.commits) }}
+        run: |
+          set -euo pipefail
+          # A push carries every commit of the push in github.event.commits, so a stage
+          # marker is honoured even when the head commit is an unrelated follow-up.
+          messages="${HEAD_MESSAGE:-}"
+          if [ "${EVENT_NAME}" = push ] && [ "${COMMITS}" != null ]; then
+            messages="$(jq -j '.[]?.message // "", "\n"' <<<"${COMMITS}")${messages}"
+          fi
+          CHANNEL="${INPUT_CHANNEL:-$(grep -qiF '[release:stable]' <<<"${messages}" && echo stable || echo dev)}"
+          STAGE="${INPUT_STAGE}"
+          if [ -z "${STAGE}" ]; then
+            STAGE=config
+            for s in packages kernel full; do
+              if grep -qF -- "[stage:${s}]" <<<"${messages}" \
+                 || { [ "${s}" = full ] && grep -qF '[full]' <<<"${messages}"; }; then
+                STAGE="${s}"
+              fi
+            done
+          fi
+          case "${CHANNEL}" in
+            stable)
+              STAGE=full
+              if [ -z "${UPSTREAM_REF}" ] && [[ "${messages}" =~ \[upstream:([0-9]+\.[0-9]+(\.[0-9]+)?)\] ]]; then
+                UPSTREAM_REF="${BASH_REMATCH[1]}"
+              fi
+              ;;
+            dev) UPSTREAM_REF="${UPSTREAM_REF:-18.5}" ;;
+            *) echo '::error::Unknown release channel'; exit 1 ;;
+          esac
+          case "${STAGE}" in
+            config|packages|kernel|full) ;;
+            *) echo '::error::Unknown build stage'; exit 1 ;;
+          esac
+          [[ "${UPSTREAM_REF}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ || -z "${UPSTREAM_REF}" ]] || {
+            echo '::error::Invalid upstream ref'; exit 1;
+          }
+          {
+            echo "channel=${CHANNEL}"
+            echo "stage=${STAGE}"
+            echo "upstream_ref=${UPSTREAM_REF}"
+            echo "overlay_sha=$(git rev-parse HEAD)"
+            [ "${CHANNEL}" != dev ] || echo 'build=true'
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Resolve official release and skip completed builds
+        id: stable
+        if: steps.selection.outputs.channel == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REF: ${{ steps.selection.outputs.upstream_ref }}
+        run: python3 .github/scripts/resolve-rock5b-release.py
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    name: Rock 5B ${{ needs.prepare.outputs.channel }} ${{ needs.prepare.outputs.upstream_ref }} (${{ needs.prepare.outputs.stage }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    outputs:
+      history_prefix: ${{ steps.version.outputs.history_prefix }}
+      image_basename: ${{ steps.images.outputs.image_basename }}
+    env:
+      STAGE: ${{ needs.prepare.outputs.stage }}
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      UPSTREAM_REF: ${{ needs.prepare.outputs.upstream_ref }}
+      UPSTREAM_SHA: ${{ needs.prepare.outputs.upstream_sha }}
+      OVERLAY_SHA: ${{ needs.prepare.outputs.overlay_sha }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+      DISTRIBUTION_VERSION: ${{ needs.prepare.outputs.distribution_version }}
+      ROCK5B_REVISION: ${{ needs.prepare.outputs.revision }}
+    steps:
+      - name: Checkout HAOS-CN
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.OVERLAY_SHA }}
+
+      # The manager add-on targets the board's Python 3.12 and uses asyncio.timeout
+      # (3.11+); the ubuntu-22.04 system python3 is 3.10 and cannot run its tests.
+      - name: Set up Python for regression
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.15'
+
+      # The job log is only readable when signed in; annotations are public, so failing
+      # tests (name and first traceback lines) are repeated there.
+      - name: Run local regression checks
+        run: |
+          set -o pipefail
+          status=0
+          python3 -m unittest discover -s .github/tests -v 2>&1 | tee /tmp/unittest.log || status=$?
+          if [ "$status" -ne 0 ]; then
+            awk '
+              /^(FAIL|ERROR): / {
+                if (block && shown <= 8) print block
+                block = "::error title=unittest::" $0; shown++; lines = 0; next
+              }
+              /^=+$/ { if (block && shown <= 8) print block; block = ""; next }
+              /^-+$/ { next }
+              block && lines < 12 { gsub(/%/, "%25"); block = block "%0A" $0; lines++ }
+              END { if (block && shown <= 8) print block }
+            ' /tmp/unittest.log
+            grep -E '^(FAILED|OK) ' /tmp/unittest.log | tail -n 1 | sed 's/^/::error title=unittest summary::/'
+            exit "$status"
+          fi
+
+      - name: Free up disk space
+        run: |
+          set -euo pipefail
+          df -h
+          # The full stage assembles the rootfs plus a ~2 GB disk image and its xz on
+          # top of the whole Buildroot output tree -- the peak-disk stage -- so reclaim
+          # as much as possible. None of these are used by the containerised HAOS
+          # build. Swap is deliberately left enabled: disabling it to reclaim
+          # /swapfile would risk OOM during the multi-hour build.
+          sudo rm -rf /usr/local/lib/android/sdk /opt/hostedtoolcache/CodeQL \
+            /usr/share/dotnet /usr/local/share/boost
+          sudo mkdir -p /mnt/cache /mnt/output
+          owner="$(stat -c '%U:%G' "${GITHUB_WORKSPACE}")"
+          sudo chown -R "${owner}" /mnt/cache /mnt/output
+          df -h
+
+      - name: Assemble the build tree
+        run: |
+          set -euo pipefail
+          # Upstream provides the buildroot submodule, scripts/, ota/, meta and the
+          # upstream packages; this fork overlays its buildroot-external on top,
+          # exactly like HAOS-CN's Builder.yml does (cp -r buildroot-external ...).
+          git clone --quiet --depth 1 --branch "${UPSTREAM_REF}" "${UPSTREAM_REPO}" os-up
+          if [ "${CHANNEL}" = stable ] && [ "$(git -C os-up rev-parse HEAD)" != "${UPSTREAM_SHA}" ]; then
+            echo '::error::Upstream release tag moved after detection; refusing to build'; exit 1
+          fi
+          git -C os-up submodule update --init --depth 1
+          cp -a buildroot-external/. os-up/buildroot-external/
+          if [ "${CHANNEL}" = stable ]; then
+            python3 .github/scripts/sync-rock5b-upstream.py os-up
+          fi
+          for f in external.desc external.mk Config.in scripts/post-image.sh \
+                   configs/rock5b_defconfig kernel/v6.18.y/kernel-arm64-rockchip.config \
+                   board/radxa/rock5b/meta Dockerfile; do
+            test -f "os-up/buildroot-external/${f}" 2>/dev/null || test -f "os-up/${f}" || {
+              echo "::error::build tree is missing ${f}"; exit 1; }
+          done
+          echo "BUILD_TREE=${GITHUB_WORKSPACE}/os-up" >> "${GITHUB_ENV}"
+
+      - name: Set image version and release tags
+        id: version
+        run: |
+          set -euo pipefail
+          cd "${BUILD_TREE}"
+          if [ "${CHANNEL}" = stable ]; then
+            git show HEAD:buildroot-external/meta > buildroot-external/meta
+            . buildroot-external/meta
+            version="${VERSION_MAJOR}.${VERSION_MINOR}${VERSION_SUFFIX:+.${VERSION_SUFFIX}}"
+            if [ "${version}" != "${UPSTREAM_REF}" ]; then
+              echo '::error::Official release metadata does not match its tag'; exit 1
+            fi
+            suffix="${VERSION_SUFFIX:-0}.${ROCK5B_REVISION}"
+            test "${VERSION_MAJOR}.${VERSION_MINOR}.${suffix}" = "${DISTRIBUTION_VERSION}"
+            sed -i -E "s/(^VERSION_SUFFIX=\").*(\"$)/\1${suffix}\2/" buildroot-external/meta
+          else
+            version_dev="dev${GITHUB_RUN_ID}$(printf '%04d' "${GITHUB_RUN_ATTEMPT}")"
+            sed -i -E "s/(^VERSION_SUFFIX=\").*(\"$)/\1${version_dev}\2/" buildroot-external/meta
+          fi
+          history_prefix="v$(date --utc +'%Y.%m.%d')-rock5b.${GITHUB_RUN_ID}"
+          echo "history_prefix=${history_prefix}" >> "${GITHUB_OUTPUT}"
+          grep '^VERSION' buildroot-external/meta
+
+      - name: Prepare certificate-only unsigned build
+        if: env.STAGE == 'full'
+        env:
+          RAUC_CERTIFICATE: ${{ secrets.RAUC_CERTIFICATE }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/prepare-rauc-signing.sh --certificate-only "${BUILD_TREE}"
+          python3 .github/scripts/prepare-rock5b-unsigned-build.py "${BUILD_TREE}"
+
+      - name: Build the haos-builder container image
+        run: |
+          set -euo pipefail
+          cd "${BUILD_TREE}"
+          docker build -t haos-builder:local . > /tmp/docker-build.log 2>&1 || {
+            echo "::error::haos-builder image build failed:"; tail -n 40 /tmp/docker-build.log; exit 1; }
+          tail -n 5 /tmp/docker-build.log
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: /mnt/cache/cc
+          key: haos-cc-rock5b
+          restore-keys: haos-cc-rock5b-
+
+      - name: Generate build config (make rock5b_defconfig)
+        run: |
+          set -euo pipefail
+          docker run --rm --privileged \
+            -e BUILDER_UID="$(id -u)" -e BUILDER_GID="$(id -g)" \
+            -v "${BUILD_TREE}:/build" -v /mnt/cache:/cache -v /mnt/output:/build/output \
+            haos-builder:local make rock5b_defconfig
+          test -f /mnt/output/.config
+
+      - name: Verify real Buildroot tempio source rules
+        if: env.STAGE != 'config'
+        run: |
+          set -euo pipefail
+          docker run --rm --privileged \
+            -e BUILDER_UID="$(id -u)" -e BUILDER_GID="$(id -g)" \
+            -v "${BUILD_TREE}:/build" -v /mnt/cache:/cache -v /mnt/output:/build/output \
+            -v "${GITHUB_WORKSPACE}/.github/scripts:/checks:ro" \
+            haos-builder:local python3 /checks/verify-rock5b-tempio.py /build /build/output host-tempio-source \
+            2>&1 | tee /tmp/tempio-rules.log
+
+      - name: Audit the resolved Buildroot config
+        run: |
+          set -uo pipefail
+          cfg=/mnt/output/.config
+          fail=0
+          echo "--- board / image plumbing ---"
+          for s in BR2_aarch64 BR2_LINUX_KERNEL BR2_PACKAGE_HOST_GENIMAGE BR2_TARGET_UBOOT \
+                   BR2_PACKAGE_ROCKCHIP_BLOBS BR2_PACKAGE_HASSIO BR2_PACKAGE_OS_AGENT \
+                   BR2_PACKAGE_RAUC BR2_PACKAGE_RAUC_DBUS BR2_PACKAGE_RAUC_JSON \
+                   BR2_PACKAGE_UTIL_LINUX_BINARIES BR2_PACKAGE_JQ BR2_PACKAGE_ONIGURUMA BR2_PACKAGE_LIBCURL_CURL \
+                   BR2_PACKAGE_CA_CERTIFICATES BR2_PACKAGE_PYTHON3; do
+            grep -q "^${s}=y$" "${cfg}" || { echo "::error::${s} is not enabled ($(grep "^${s}=" "${cfg}" || echo unset))"; fail=1; }
+          done
+          if grep -q '^BR2_PACKAGE_LIBRKNNRT=y$' "${cfg}"; then
+            echo "::error::Host librknnrt must remain optional; containers provide the runtime"
+            fail=1
+          fi
+          echo "--- RK3588 media/AI packages ---"
+          for s in BR2_PACKAGE_RKNPU BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF \
+                   BR2_PACKAGE_LINUX_FIRMWARE_RTL_8169 BR2_LINUX_KERNEL \
+                   BR2_PACKAGE_ROCKCHIP_MPP BR2_PACKAGE_LIBRGA BR2_PACKAGE_FFMPEG_ROCKCHIP \
+                   BR2_INSTALL_LIBSTDCPP BR2_TOOLCHAIN_HAS_THREADS BR2_TOOLCHAIN_USES_GLIBC \
+                   BR2_PACKAGE_LIBDRM BR2_PACKAGE_ZLIB; do
+            grep -q "^${s}=y$" "${cfg}" || {
+              echo "::error::Required Rock 5B configuration ${s} was dropped"; fail=1; }
+          done
+          if grep -q '^BR2_PACKAGE_FFMPEG=y$' "${cfg}"; then
+            echo '::error::Buildroot FFmpeg conflicts with ffmpeg-rockchip'; fail=1
+          fi
+          echo "--- known-unavailable HAOS-CN symbols (private packages, tolerated) ---"
+          for s in BR2_PACKAGE_RTL8821CU; do
+            grep -q "^${s}=y$" "${cfg}" || echo "::warning::${s}=y is requested by rock5b_defconfig but not set (private HAOS-CN package, absent from this self-contained tree)"
+          done
+          echo "--- kernel config chain ---"
+          grep -E '^BR2_LINUX_KERNEL_(CUSTOM_VERSION_VALUE|CUSTOM_CONFIG_FILE|CONFIG_FRAGMENT_FILES|INTREE_DTS_NAME)=' "${cfg}" || true
+          grep -q '^BR2_LINUX_KERNEL_INTREE_DTS_NAME="rockchip/rk3588-rock-5b"$' "${cfg}" || {
+            echo "::error::kernel DTB name is not rockchip/rk3588-rock-5b"; fail=1; }
+          exit "${fail}"
+
+      - name: Build stage '${{ env.STAGE }}'
+        if: env.STAGE != 'config'
+        run: |
+          set +e
+          : > /tmp/build.log
+          case "${STAGE}" in
+            # Cumulative: each stage re-lists the prior stages' targets so Buildroot
+            # rebuilds them ccache-warm (only /mnt/cache/cc persists between runs, not
+            # the output/ stamps). The kernel stage is the first to compile the
+            # mandatory out-of-tree rknpu.ko against the image kernel.
+            packages) targets="rockchip-mpp librga ffmpeg-rockchip hassio host-tempio os-agent" ;;
+            kernel)   targets="rockchip-mpp librga ffmpeg-rockchip hassio host-tempio os-agent linux rknpu" ;;
+            full)     targets="" ;;
+            *) echo "::error::unknown stage '${STAGE}'"; exit 1 ;;
+          esac
+          echo "stage=${STAGE} make targets: ${targets:-<all>}"
+          # shellcheck disable=SC2086
+          docker run --rm --privileged \
+            -e BUILDER_UID="$(id -u)" -e BUILDER_GID="$(id -g)" \
+            -v "${BUILD_TREE}:/build" -v /mnt/cache:/cache -v /mnt/output:/build/output \
+            haos-builder:local bash -c "cd /build &&
+              make HOST_TEMPIO_GO_ENV='GOPROXY=https://proxy.golang.org' host-tempio-source &&
+              HAOS_DEFER_RAUC_SIGNING=1 make HOST_TEMPIO_GO_ENV='GOPROXY=https://proxy.golang.org' ${targets}" 2>&1 | tee -a /tmp/build.log
+          rc=${PIPESTATUS[0]}
+          if [ "${rc}" -ne 0 ]; then
+            echo "::error::Buildroot build FAILED at stage '${STAGE}' (rc=${rc}). The failing package and its real output are re-emitted below and kept in the build-log artifact."
+            # Parallel `make` interleaves a concurrent package's wget progress
+            # ("12345K .... 98% 109M") right before the dying package's error, so a
+            # raw 90-line window is pure download noise. Two-step instead:
+            #   1. Name the failing package from the "*** [output/build/<pkg>/.stamp_*] Error N"
+            #      target line (Buildroot's pkg-generic stamps carry the package dir).
+            #   2. Show that package's own output: every log line mentioning its build
+            #      dir, with download-progress lines stripped.
+            failpkg=$(grep -oE 'output/build/[A-Za-z0-9_.+-]+/\.stamp_[A-Za-z_]+' /tmp/build.log | tail -n 1)
+            if [ -n "${failpkg}" ]; then
+              pkgdir=$(echo "${failpkg}" | sed -E 's#output/build/([^/]+)/.*#\1#')
+              echo "::error::Failing package: ${pkgdir} (target ${failpkg})"
+              echo "===== lines mentioning ${pkgdir} (progress noise stripped) ====="
+              grep -F "${pkgdir}" /tmp/build.log \
+                | grep -vE '[0-9]+K \.+|[0-9]+% +[0-9.]+[KMG]' \
+                | tail -n 80 | while IFS= read -r l; do echo "::error::${l}"; done
+            fi
+            # The pkgdir grep above misses root-cause lines that do not name the
+            # build dir (e.g. "cp: cannot stat '/cache/dl/librknnrt.so'", wget
+            # failures, "No space left on device", hash mismatches). The job log and
+            # the build-log artifact both require auth to read on this fork, so
+            # re-emit the real error lines as public annotations too.
+            echo "===== real error lines (public, keyword-matched) ====="
+            grep -vE '[0-9]+K \.+|[0-9]+% +[0-9.]+[KMG]' /tmp/build.log \
+              | grep -iE 'cannot stat|No such file|No space left|wget:|ERROR:|[Hh]ash|checksum|Permission denied|tar:|Error [0-9]|\*\*\*|fatal|[Ff]ailed' \
+              | tail -n 40 | while IFS= read -r l; do echo "::error::${l}"; done
+            # Always also show the make error lines and a noise-stripped tail so the
+            # actual compiler/linker failure is visible even if the stamp grep misses.
+            echo "===== make error lines ====="
+            grep -nE '\*\*\* \[|make(\[[0-9]+\])?: \*\*\*|Error [0-9]+$' /tmp/build.log \
+              | grep -vE '[0-9]+K \.+|[0-9]+% +[0-9.]+[KMG]' | tail -n 20
+            echo "===== build.log tail (noise-stripped, 120 lines) ====="
+            grep -vE '[0-9]+K \.+|[0-9]+% +[0-9.]+[KMG]' /tmp/build.log | tail -n 120
+            exit 1
+          fi
+          echo "Stage '${STAGE}' finished OK"
+
+      - name: Audit media libraries and codec components
+        if: env.STAGE != 'config'
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/audit-rock5b-media.py /mnt/output | tee /tmp/media-audit.json
+
+      - name: Assert stage artifacts
+        if: env.STAGE != 'config'
+        run: |
+          set -uo pipefail
+          fail=0
+          want_kernel=0; want_img=0
+          case "${STAGE}" in
+            kernel|full) want_kernel=1 ;;
+          esac
+          [ "${STAGE}" = full ] && want_img=1
+          if [ "${want_kernel}" = 1 ]; then
+            for f in /mnt/output/build/linux-*/arch/arm64/boot/Image \
+                     /mnt/output/build/linux-*/arch/arm64/boot/dts/rockchip/rk3588-rock-5b.dtb; do
+              ls -la ${f} 2>/dev/null || { echo "::error::missing kernel artifact: ${f}"; fail=1; }
+            done
+            # The kernel-side pieces the port must ship: vendor MPP/RGA/IEP2/AV1 built in,
+            # Panthor GPU driver (a module), pwm-fan + thermal, and Rocket kept off for rknpu.
+            kcfg=$(echo /mnt/output/build/linux-*/.config | awk '{print $1}')
+            for s in CONFIG_ROCKCHIP_MPP_SERVICE CONFIG_ROCKCHIP_MPP_RKVENC2 \
+                     CONFIG_ROCKCHIP_MPP_RKVDEC2 CONFIG_ROCKCHIP_MPP_IEP2 \
+                     CONFIG_ROCKCHIP_MPP_AV1DEC CONFIG_ROCKCHIP_MULTI_RGA \
+                     CONFIG_DRM_PANTHOR CONFIG_PWM_ROCKCHIP CONFIG_SENSORS_PWM_FAN \
+                     CONFIG_ROCKCHIP_THERMAL CONFIG_MODULES CONFIG_MFD_RK8XX_SPI \
+                     CONFIG_DRM_DW_HDMI_QP CONFIG_ROCKCHIP_DW_HDMI_QP \
+                     CONFIG_PHY_ROCKCHIP_SAMSUNG_HDPTX CONFIG_PHY_ROCKCHIP_USBDP \
+                     CONFIG_TYPEC_TCPM CONFIG_TYPEC_FUSB302; do
+              if [ "${s}" = CONFIG_DRM_PANTHOR ]; then
+                grep -q "^${s}=m$" "${kcfg}" || { echo "::error::kernel ${s} must be a module to load rootfs firmware"; fail=1; }
+              else
+                grep -q "^${s}=y$" "${kcfg}" || { echo "::error::kernel ${s} is not =y in the image build"; fail=1; }
+              fi
+            done
+            # Panthor is a module so that it probes after the root fs (and with it the
+            # Mali CSF firmware) is available; a module missing from the image leaves
+            # the GPU dead exactly like the built-in form did.
+            if grep -q "^CONFIG_DRM_PANTHOR=m$" "${kcfg}"; then
+              if ! module=$(find /mnt/output/target/lib/modules -type f -name 'panthor.ko*' -print -quit) \
+                 || [ -z "${module}" ]; then
+                echo "::error::panthor.ko was not installed into the target rootfs"; fail=1
+              fi
+            fi
+            grep -qE '^CONFIG_DRM_ACCEL_ROCKET=(y|m)$' "${kcfg}" && {
+              echo "::error::CONFIG_DRM_ACCEL_ROCKET is enabled in the image kernel; it would bind the rknn-core DT nodes instead of rknpu.ko"; fail=1; }
+            echo "--- rknpu.ko (out-of-tree NPU module) ---"
+            ls -la /mnt/output/build/rknpu-*/rknpu.ko 2>/dev/null \
+              || { echo "::error::rknpu.ko was not built"; fail=1; }
+            if ! module=$(find /mnt/output/target/lib/modules -type f -name 'rknpu.ko*' -print -quit) || [ -z "${module}" ]; then
+              echo "::error::rknpu.ko was not installed into the target rootfs"
+              fail=1
+            fi
+          fi
+          if [ "${want_img}" = 1 ]; then
+            for f in sbin/haos-rock5b-update sbin/haos-supervisor \
+                     lib/haos-rock5b-update/ota.jq lib/haos-rock5b-update/bootstrap.py \
+                     lib/haos-rock5b-update/runtime.py lib/haos-rock5b-update/server.py \
+                     lib/haos-rock5b-update/supervisor-run \
+                     lib/systemd/system/haos-rock5b-ota.service \
+                     lib/systemd/system/haos-rock5b-update.service \
+                     lib/systemd/system/haos-rock5b-update.timer; do
+              test -s "/mnt/output/target/usr/${f}" || {
+                echo "::error::Missing Rock 5B host OTA file: ${f}"; fail=1; }
+              cmp -s "buildroot-external/board/radxa/rock5b/rootfs-overlay/usr/${f}" "/mnt/output/target/usr/${f}" || {
+                echo "::error::Rock 5B host OTA file differs from the reviewed overlay: ${f}"; fail=1; }
+            done
+            for f in bin/python3 sbin/haos-rock5b-update sbin/haos-supervisor \
+                     lib/haos-rock5b-update/supervisor-run; do
+              test -x "/mnt/output/target/usr/${f}" || {
+                echo "::error::Rock 5B host OTA executable is missing: ${f}"; fail=1; }
+            done
+            test "$(readlink /mnt/output/target/usr/lib/systemd/system/multi-user.target.wants/haos-rock5b-ota.service)" = ../haos-rock5b-ota.service || {
+              echo '::error::Rock 5B verified OS update service is not enabled'; fail=1; }
+            python3 .github/scripts/audit-rock5b-manager.py /mnt/output/target /mnt/output/build/buildroot-fs/full_users_table.txt || {
+              echo '::error::Rock 5B host manager rootfs gate failed'; fail=1; }
+            test -x /mnt/output/target/usr/bin/flock || {
+              echo '::error::flock is missing for host OTA locking'; fail=1; }
+            test -x /mnt/output/target/usr/sbin/fw_printenv || test -x /mnt/output/target/usr/bin/fw_printenv || {
+              echo '::error::fw_printenv is missing for U-Boot boot confirmation'; fail=1; }
+            test "$(readlink /mnt/output/target/usr/lib/systemd/system/timers.target.wants/haos-rock5b-update.timer)" = ../haos-rock5b-update.timer || {
+              echo '::error::Rock 5B update check timer is not enabled'; fail=1; }
+            if ! firmware=$(find /mnt/output/target -path '*/firmware/arm/mali/arch*/mali_csffw.bin' -type f -print -quit) || [ -z "${firmware}" ]; then
+              echo "::error::Panthor CSF firmware is missing from the rootfs"
+              fail=1
+            fi
+            if ! firmware=$(find /mnt/output/target -path '*/firmware/rtl_nic/rtl8125b-2.fw' -type f -print -quit) || [ -z "${firmware}" ]; then
+              echo "::error::Realtek rtl8125b-2.fw NIC firmware is missing from the rootfs"
+              fail=1
+            fi
+            ls -la /mnt/output/images/ || true
+            compgen -G '/mnt/output/images/haos_rock5b-*.img.xz' > /dev/null \
+              || { echo "::error::no Rock 5B disk image was produced"; fail=1; }
+            for f in manifest.raucm hook spl.img boot.vfat kernel.img rootfs.img; do
+              test -s "/mnt/output/images/rauc-payload/${f}" \
+                || { echo "::error::missing unsigned OTA payload: ${f}"; fail=1; }
+            done
+            for f in rauc-keyring.pem rauc-intermediate.pem; do
+              test -s "/mnt/output/images/${f}" \
+                || { echo "::error::missing public OTA certificate: ${f}"; fail=1; }
+            done
+            if compgen -G '/mnt/output/images/*.raucb' > /dev/null; then
+              echo '::error::The unsigned builder must not create signed OTA bundles'; fail=1
+            fi
+          fi
+          exit "${fail}"
+
+      - name: Audit console launcher
+        if: env.STAGE == 'full'
+        run: |
+          set -euo pipefail
+          source=buildroot-external/rootfs-overlay/usr/sbin/haos-cli
+          target=/mnt/output/target/usr/sbin/haos-cli
+          test -x "${source}" || { echo '::error::Console launcher source is not executable'; exit 1; }
+          test -x "${target}" || { echo '::error::Console launcher target is missing or not executable'; exit 1; }
+          cmp -s "${source}" "${target}" || {
+            echo '::error::Console launcher differs from the reviewed source'; exit 1; }
+
+      - name: Audit host OTA jq regex dependency
+        if: env.STAGE == 'full'
+        run: |
+          set -euo pipefail
+          jq=/mnt/output/target/usr/bin/jq
+          test -x "${jq}" || { echo '::error::Host OTA jq executable is missing'; exit 1; }
+          elfs=("${jq}")
+          for library in /mnt/output/target/usr/lib/libjq.so.*; do
+            test ! -f "${library}" || elfs+=("${library}")
+          done
+          dependency=$(readelf -d "${elfs[@]}" | grep -o 'libonig\.so\.[^]]*' | sort -u) || {
+            echo '::error::Host OTA jq lacks the Oniguruma regex dependency'; exit 1; }
+          library="/mnt/output/target/usr/lib/${dependency}"
+          test -s "${library}" || { echo '::error::Host OTA Oniguruma library is missing'; exit 1; }
+          readelf -d "${library}" | grep -Fq "Library soname: [${dependency}]" || {
+            echo '::error::Host OTA Oniguruma ELF library is invalid'; exit 1; }
+
+      - name: Check Linux kernel config
+        if: env.STAGE == 'full'
+        run: |
+          set +e
+          docker run --rm --privileged \
+            -e BUILDER_UID="$(id -u)" -e BUILDER_GID="$(id -g)" \
+            -v "${BUILD_TREE}:/build" -v /mnt/cache:/cache -v /mnt/output:/build/output \
+            haos-builder:local \
+            make BR2_CHECK_DOTCONFIG_OPTS="--github-format --strip-path-prefix=/build/" \
+              linux-check-dotconfig 2>&1 | tee /tmp/dotconfig.log
+          rc=${PIPESTATUS[0]}
+          # check-dotconfig.py only emits ::warning:: lines, so a non-zero rc here is
+          # a real problem (unreadable fragment/config), not a config diff.
+          if [ "${rc}" -ne 0 ]; then
+            echo "::error::linux-check-dotconfig failed with rc=${rc}"
+            exit 1
+          fi
+
+      - name: Record unsigned image provenance
+        id: images
+        if: env.STAGE == 'full'
+        run: |
+          set -euo pipefail
+          cd /mnt/output/images/
+          shopt -s nullglob
+          images=(haos_rock5b-*.img.xz)
+          test "${#images[@]}" = 1
+          test -s "${images[0]}"
+          basename="${images[0]%.img.xz}"
+          [[ "${basename}" =~ ^haos_rock5b-[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+          if [ "${CHANNEL}" = stable ]; then
+            test "${basename}" = "haos_rock5b-${DISTRIBUTION_VERSION}"
+          fi
+          echo "image_basename=${basename}" >> "${GITHUB_OUTPUT}"
+          {
+            printf 'overlay_commit=%s\nupstream_ref=%s\n' "${OVERLAY_SHA}" "${UPSTREAM_REF}"
+            printf 'channel=%s\ndistribution_version=%s\nrevision=%s\n' \
+              "${CHANNEL}" "${basename#haos_rock5b-}" "${ROCK5B_REVISION}"
+            grep -E '^BR2_(LINUX_KERNEL|TARGET_UBOOT)_CUSTOM_VERSION_VALUE=' /mnt/output/.config
+            printf 'upstream_commit=%s\n' "$(git -C "${BUILD_TREE}" rev-parse HEAD)"
+            printf 'buildroot_commit=%s\n' "$(git -C "${BUILD_TREE}/buildroot" rev-parse HEAD)"
+            printf 'run_id=%s\nrun_attempt=%s\n' "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}"
+            python3 -c 'import json; d=json.load(open("/tmp/media-audit.json")); print("\n".join(f"{k}_build={v}" for k,v in d["builds"].items())); print("\n".join(f"{k}_api={v}" for k,v in d["pkg_config_versions"].items()))'
+            openssl x509 -in "${BUILD_TREE}/cert.pem" -noout -sha256 -fingerprint -enddate
+          } > build-info.txt
+
+      - name: Upload unsigned signing payload
+        if: env.STAGE == 'full'
+        uses: actions/upload-artifact@v7
+        with:
+          name: rock5b-unsigned
+          path: |
+            /mnt/output/images/haos_rock5b-*.img.xz
+            /mnt/output/images/rauc-payload/manifest.raucm
+            /mnt/output/images/rauc-payload/hook
+            /mnt/output/images/rauc-payload/spl.img
+            /mnt/output/images/rauc-payload/boot.vfat
+            /mnt/output/images/rauc-payload/kernel.img
+            /mnt/output/images/rauc-payload/rootfs.img
+            /mnt/output/images/rauc-keyring.pem
+            /mnt/output/images/rauc-intermediate.pem
+            /mnt/output/images/build-info.txt
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Save ccache
+        if: always() && env.STAGE != 'config'
+        uses: actions/cache/save@v6
+        with:
+          path: /mnt/cache/cc
+          key: haos-cc-rock5b-${{ github.run_id }}
+
+      - name: Upload build logs (for debugging)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rock5b-image-logs
+          path: |
+            /mnt/output/.config
+            /tmp/build.log
+            /tmp/tempio-rules.log
+            /tmp/dotconfig.log
+            /tmp/media-audit.json
+            /tmp/docker-build.log
+            /mnt/output/build/linux-*/.config
+            /mnt/output/build/uboot-*/.config
+            /mnt/output/images/build-info.txt
+          retention-days: 7
+          if-no-files-found: ignore
+
+  sign-and-publish:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.build == 'true' && needs.prepare.outputs.stage == 'full'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      CHANNEL: ${{ needs.prepare.outputs.channel }}
+      UPSTREAM_REF: ${{ needs.prepare.outputs.upstream_ref }}
+      OVERLAY_SHA: ${{ needs.prepare.outputs.overlay_sha }}
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+      DISTRIBUTION_VERSION: ${{ needs.prepare.outputs.distribution_version }}
+      ROCK5B_REVISION: ${{ needs.prepare.outputs.revision }}
+      HISTORY_TAG: ${{ format('{0}.{1}', needs.build.outputs.history_prefix, github.run_attempt) }}
+      IMAGE_BASENAME: ${{ needs.build.outputs.image_basename }}
+      IMAGES: rock5b-images
+    steps:
+      - name: Checkout reviewed signing scripts
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.OVERLAY_SHA }}
+          persist-credentials: false
+
+      - name: Install distribution signing tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y rauc squashfs-tools
+          rauc --version
+
+      - name: Download unsigned signing payload
+        uses: actions/download-artifact@v8
+        with:
+          name: rock5b-unsigned
+          path: ${{ env.IMAGES }}
+
+      - name: Check versioned release without overwriting retained assets
+        id: publication
+        if: env.CHANNEL == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/resolve-rock5b-release.py --publish-check
+
+      - name: Sign and verify the OTA bundle
+        env:
+          RAUC_CERTIFICATE: ${{ secrets.RAUC_CERTIFICATE }}
+          RAUC_PRIVATE_KEY: ${{ secrets.RAUC_PRIVATE_KEY }}
+        run: |
+          bash .github/scripts/sign-rock5b-bundle.sh "${IMAGES}" "${IMAGE_BASENAME}"
+
+      - name: Prepare matching release checksums
+        id: assets
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "${CHANNEL}" = stable ]; then
+            . buildroot-external/board/radxa/rock5b/meta
+            args=(--upstream-ref "${UPSTREAM_REF}" --revision "${ROCK5B_REVISION}" \
+                  --minimum-version "${ROCK5B_OTA_MIN_VERSION}")
+          fi
+          python3 .github/scripts/prepare-rock5b-release.py "${IMAGES}" "${IMAGE_BASENAME}" \
+            "${GITHUB_RUN_ID}" "${GITHUB_RUN_ATTEMPT}" "${args[@]}"
+          (cd "${IMAGES}" && sha256sum -c SHA256SUMS.rock5b)
+          (cd "${IMAGES}/channel" && sha256sum -c "SHA256SUMS.rock5b.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}")
+
+      - name: Preserve a historical release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.HISTORY_TAG }}
+          target_commitish: ${{ env.OVERLAY_SHA }}
+          name: Rock 5B ${{ env.HISTORY_TAG }}
+          body: |
+            Historical Rock 5B ${{ env.CHANNEL }} build from `${{ env.OVERLAY_SHA }}` against HAOS `${{ env.UPSTREAM_REF }}`.
+            OTA requires compatible `haos-rock5b` and trust in the signing certificate recorded in `build-info.txt`.
+            HA's OS update button and `ha os update` use the guarded Rock 5B stable channel via an unofficial persistent startup extension and private Unix socket.
+            Core, Supervisor and add-ons retain official update routes. Older r1 devices require deliberate first migration.
+          prerelease: true
+          overwrite_files: false
+          fail_on_unmatched_files: true
+          files: |
+            ${{ env.IMAGES }}/${{ env.IMAGE_BASENAME }}.img.xz
+            ${{ env.IMAGES }}/${{ env.IMAGE_BASENAME }}.raucb
+            ${{ env.IMAGES }}/SHA256SUMS.rock5b
+            ${{ env.IMAGES }}/build-info.txt
+            ${{ env.CHANNEL == 'stable' && format('{0}/rock5b-ota.json', env.IMAGES) || '' }}
+
+      - name: Publish the image to the channel release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rock5b-${{ env.CHANNEL }}
+          target_commitish: ${{ env.OVERLAY_SHA }}
+          name: Rock 5B (RK3588) ${{ env.CHANNEL }} images
+          body: |
+            Community Rock 5B ${{ env.CHANNEL }} images based on HAOS `${{ env.UPSTREAM_REF }}`,
+            built from overlay commit `${{ env.OVERLAY_SHA }}`.
+            This is an unofficial board port, not an official Home Assistant OS board release.
+
+            Current build `${{ github.run_id }}.${{ github.run_attempt }}`:
+            - `${{ steps.assets.outputs.channel_image }}` — disk image for flashing.
+            - `${{ steps.assets.outputs.channel_bundle }}` — signed OTA bundle for devices
+              trusting the persistent certificate with compatible `haos-rock5b`.
+            - `${{ steps.assets.outputs.channel_info }}` — source revisions and signing provenance.
+            - `${{ steps.assets.outputs.channel_sums }}` — checksums for these three files only.
+            Older assets are retained and are not covered by this build's checksum manifest.
+            Historical build: `${{ env.HISTORY_TAG }}`. Earlier temporary signing keys require
+            a deliberate trust migration or a fresh installation.
+            HA's OS update button, `ha os update` and Supervisor's OS API accept only verified Rock 5B stable releases.
+            This uses an unofficial persistent startup extension and private Unix socket; incompatible Supervisor installation contracts refuse unguarded startup.
+            Core, Supervisor and add-ons retain official update routes. Older r1 devices require deliberate first migration.
+            Installation does not reboot automatically; shared boot/DTB/SPL are not protected by full A/B rollback.
+          prerelease: ${{ env.CHANNEL != 'stable' }}
+          make_latest: false
+          overwrite_files: false
+          fail_on_unmatched_files: true
+          files: |
+            ${{ env.IMAGES }}/channel/${{ steps.assets.outputs.channel_image }}
+            ${{ env.IMAGES }}/channel/${{ steps.assets.outputs.channel_bundle }}
+            ${{ env.IMAGES }}/channel/${{ steps.assets.outputs.channel_info }}
+            ${{ env.IMAGES }}/channel/${{ steps.assets.outputs.channel_sums }}
+
+      - name: Publish the versioned stable release
+        if: env.CHANNEL == 'stable' && steps.publication.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ env.OVERLAY_SHA }}
+          name: Rock 5B - HAOS ${{ env.UPSTREAM_REF }} r${{ env.ROCK5B_REVISION }}
+          body: |
+            Community Rock 5B host OS `${{ env.DISTRIBUTION_VERSION }}` based on official HAOS `${{ env.UPSTREAM_REF }}`.
+            Distribution revision: `r${{ env.ROCK5B_REVISION }}`; `rock5b-ota.json` is the host-only OTA index.
+            Overlay commit: `${{ env.OVERLAY_SHA }}`. Historical build: `${{ env.HISTORY_TAG }}`.
+            This is an unofficial board port; hardware validation is separate from CI build checks.
+            The `.img.xz` is for flashing; the `.raucb` is for devices trusting the configured
+            persistent signing certificate with RAUC compatible `haos-rock5b`.
+            See `SHA256SUMS.rock5b` and `build-info.txt` for checksums and source/signing provenance.
+            HA's OS update button, `ha os update` and Supervisor's OS API accept only verified Rock 5B stable releases.
+            This uses an unofficial persistent startup extension and private Unix socket; incompatible Supervisor installation contracts refuse unguarded startup.
+            Core, Supervisor and add-ons retain official update routes. Older r1 devices require deliberate first migration.
+            Installation does not reboot automatically; shared boot/DTB/SPL are not protected by full A/B rollback.
+          prerelease: false
+          make_latest: true
+          overwrite_files: false
+          fail_on_unmatched_files: true
+          files: |
+            ${{ env.IMAGES }}/${{ env.IMAGE_BASENAME }}.img.xz
+            ${{ env.IMAGES }}/${{ env.IMAGE_BASENAME }}.raucb
+            ${{ env.IMAGES }}/SHA256SUMS.rock5b
+            ${{ env.IMAGES }}/build-info.txt
+            ${{ env.CHANNEL == 'stable' && format('{0}/rock5b-ota.json', env.IMAGES) || '' }}
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: haos_rock5b-image
+          path: |
+            ${{ env.IMAGES }}/${{ env.IMAGE_BASENAME }}.img.xz
+            ${{ env.IMAGES }}/${{ env.IMAGE_BASENAME }}.raucb
+            ${{ env.IMAGES }}/SHA256SUMS.rock5b
+            ${{ env.IMAGES }}/build-info.txt
+            ${{ env.CHANNEL == 'stable' && format('{0}/rock5b-ota.json', env.IMAGES) || '' }}
+          retention-days: 7
+          if-no-files-found: error

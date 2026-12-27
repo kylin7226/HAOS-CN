@@ -1,0 +1,4 @@
+# Exact release sdist downloaded; SHA256 agrees with the fixed Buildroot hash.
+sha256  c3f9d0113123803ccadfdf3f0faa505bc78e6a72d1cc4806cbd719826e943558  aiohappyeyeballs-2.6.1.tar.gz
+# License read and hashed from that sdist.
+sha256  3b2f81fe21d181c499c59a256c8e1968455d6689d269aa85373bfb6af41da3bf  LICENSE

@@ -1,0 +1,14 @@
+[Unit]
+Description=Docker daemon persistent configuration
+Requires=mnt-overlay.mount haos-manager-docker-conf.service
+After=mnt-overlay.mount haos-manager-docker-conf.service
+Before=docker.service
+
+[Mount]
+What=/mnt/overlay/etc/docker/daemon.json
+Where=/etc/docker/daemon.json
+Type=none
+Options=bind
+
+[Install]
+WantedBy=haos-bind.target

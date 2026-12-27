@@ -1,0 +1,158 @@
+From: HAOS-CN Rock 5B maintainers
+Subject: [PATCH] video: rockchip: rga: preflight shared DMA32 staging on the map core
+
+Apply after rk3588-fwport-0001..0109 and rock5b-0002. Keep RGA 1.3.13.
+
+RGA2-only DMA-BUF jobs currently attempt an exporter map on the 32-bit
+core first. A high 1 MiB system-heap SG entry exceeds SWIOTLB's per-map
+limit, so even successful subsequent staging starts with a map -EIO.
+Increasing the pool does not fix the per-segment limit.
+
+DMA-BUF exposes no generic unmapped exporter SG query. First obtain a
+legal attachment/map on the existing compatible IOMMU map core. Retain
+that mapping only when its complete original page ranges establish the
+existing high-memory shared-stage policy. These ranges classify the
+origin; they do not predict RGA2 DMA addresses or use IOMMU IOVAs as
+physical addresses. Do not modify exporter SG tables or private data.
+
+Low memory and unknown/non-page tables still take the ordinary RGA2
+map path, after releasing the probe. If the probe cannot map, still try
+the ordinary path. Preserve the exact -EIO fallback and all mapper
+errors for unknown or genuinely failing mappings. Low-address direct
+buffers remain zero-copy, with an extra temporary IOMMU probe.
+
+Leave scheduler selection, forced cores, every-high-DMA-BUF staging,
+job-shared aliases, copyback success gates, budgets and owner/request
+checks unchanged. This remains CPU-assisted DMA32 staging, not zero-copy
+for high RGA2 buffers. Cross compilation and on-device validation are
+still required; host tests cannot establish IRQ/reset quiescence.
+
+---
+diff --git a/drivers/video/rockchip/rga3/rga_mm.c b/drivers/video/rockchip/rga3/rga_mm.c
+--- a/drivers/video/rockchip/rga3/rga_mm.c
++++ b/drivers/video/rockchip/rga3/rga_mm.c
+@@ -795,6 +795,84 @@
+ 	}
+ }
+ 
++/* Mapped original pages classify staging, never the RGA2 DMA addresses. */
++static bool rga_mm_rga2_preflight_stage(struct rga_dma_buffer *buffer)
++{
++	struct sg_table *sgt = buffer->sgt;
++	struct scatterlist *sg;
++	size_t covered = 0;
++	phys_addr_t start;
++	bool high = false;
++	int i;
++
++	if (!buffer->dma_buf || !buffer->size || !sgt || !sgt->sgl ||
++	    !sgt->orig_nents)
++		return false;
++
++	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
++		if (!sg_page(sg) || !sg->length || sg_dma_is_bus_address(sg) ||
++		    check_add_overflow(covered, (size_t)sg->length, &covered))
++			return false;
++
++		start = sg_phys(sg);
++		/* Match RGA_MEM_UNDER_4G admission, without wrapping the end. */
++		if (start > U32_MAX || sg->length > U32_MAX - start)
++			high = true;
++	}
++
++	return high && covered >= buffer->dma_buf->size;
++}
++
++static int
++rga_mm_map_dma_buffer_for_core(struct rga_external_buffer *external_buffer,
++			       struct rga_dma_buffer *buffer,
++			       struct rga_scheduler_t *scheduler,
++			       struct device *map_dev, bool *incompatible)
++{
++	struct rga_scheduler_t *fallback_scheduler;
++	struct rga_dma_buffer probe = { 0 };
++	struct device *fallback_dev;
++	int ret;
++
++	fallback_scheduler =
++		rga_drvdata->scheduler[rga_drvdata->map_scheduler_index];
++	fallback_dev = fallback_scheduler && fallback_scheduler->iommu_info ?
++		fallback_scheduler->iommu_info->default_dev :
++		fallback_scheduler ? fallback_scheduler->dev : NULL;
++
++	/* Probe through an IOMMU; unknown origins keep the normal RGA2 map path. */
++	if (scheduler->data->mmu == RGA_MMU && fallback_scheduler &&
++	    fallback_scheduler->data->mmu == RGA_IOMMU &&
++	    fallback_scheduler->iommu_info && fallback_dev &&
++	    fallback_dev != map_dev) {
++		ret = rga_mm_map_external_dma_buffer(external_buffer, &probe,
++						     fallback_scheduler,
++						     fallback_dev);
++		if (!ret) {
++			if (rga_mm_rga2_preflight_stage(&probe)) {
++				*buffer = probe;
++				*incompatible = true;
++				return 0;
++			}
++			rga_dma_unmap_buf(&probe);
++		}
++	}
++
++	ret = rga_mm_map_external_dma_buffer(external_buffer, buffer,
++					     scheduler, map_dev);
++	/* Keep the exact -EIO fallback and its original mapper diagnostics. */
++	if (ret == -EIO && scheduler->data->mmu == RGA_MMU &&
++	    fallback_scheduler && fallback_dev && fallback_dev != map_dev) {
++		ret = rga_mm_map_external_dma_buffer(external_buffer, buffer,
++						     fallback_scheduler,
++						     fallback_dev);
++		if (!ret)
++			*incompatible = true;
++	}
++
++	return ret;
++}
++
+ static int rga_mm_map_dma_buffer(struct rga_external_buffer *external_buffer,
+ 				 struct rga_internal_buffer *internal_buffer,
+ 				 struct rga_job *job)
+@@ -806,8 +884,6 @@
+ 	phys_addr_t phys_addr = 0;
+ 	struct rga_dma_buffer *buffer;
+ 	struct device *map_dev;
+-	struct device *fallback_dev;
+-	struct rga_scheduler_t *fallback_scheduler;
+ 	struct rga_scheduler_t *scheduler;
+ 
+ 	scheduler = job ? job->scheduler :
+@@ -841,28 +917,8 @@
+ 	 * and not IOMMU for devices without iommu_info ptr.
+ 	 */
+ 	map_dev = scheduler->iommu_info ? scheduler->iommu_info->default_dev : scheduler->dev;
+-	ret = rga_mm_map_external_dma_buffer(external_buffer, buffer,
+-					     scheduler, map_dev);
+-	if (ret == -EIO && scheduler->data->mmu == RGA_MMU) {
+-		/*
+-		 * The exporter can reject a large high-memory SG entry before
+-		 * SWIOTLB can map it for RGA2. Keep a normal attachment alive on
+-		 * the IOMMU-backed map core so the per-job staging path can copy
+-		 * the DMA-BUF without repeating the doomed RGA2 attachment.
+-		 */
+-		fallback_scheduler =
+-			rga_drvdata->scheduler[rga_drvdata->map_scheduler_index];
+-		fallback_dev = fallback_scheduler && fallback_scheduler->iommu_info ?
+-			fallback_scheduler->iommu_info->default_dev :
+-			fallback_scheduler ? fallback_scheduler->dev : NULL;
+-		if (fallback_scheduler && fallback_dev && fallback_dev != map_dev) {
+-			ret = rga_mm_map_external_dma_buffer(external_buffer, buffer,
+-							     fallback_scheduler,
+-							     fallback_dev);
+-			if (!ret)
+-				rga2_dma_incompatible = true;
+-		}
+-	}
++	ret = rga_mm_map_dma_buffer_for_core(external_buffer, buffer, scheduler,
++					      map_dev, &rga2_dma_incompatible);
+ 	if (ret < 0) {
+ 		rga_err("%s core[%d] map dma buffer error!\n",
+ 			__func__, scheduler->core);

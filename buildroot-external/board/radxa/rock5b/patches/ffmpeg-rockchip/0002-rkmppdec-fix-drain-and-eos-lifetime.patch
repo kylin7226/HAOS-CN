@@ -1,0 +1,973 @@
+From: HAOS Rock 5B maintainers
+Subject: [PATCH 2/2] rkmppdec: finish on actual EOS and bound drain progress
+
+Fixed source: nyanmisaka/ffmpeg-rockchip
+3214b34b1ab3deebe0ffe071b8441943c2474798 (RELEASE 8.1.3).
+Archive SHA256: f604c630c28daf71a6b1b772905e4ab7203fc701a4251f9d912b2a8b1640fa86.
+MPP contract: rockchip-linux/mpp 9b56348cc61393c84662e6d6dd78feae67773a36,
+mpi_decode_put_packet -> mpp_put_packet: MPP_ERR_BUFFER_FULL is retryable;
+other put failures are real errors. MPP reserves an EOS input task, but the
+wrapper must still handle rejection rather than spin forever.
+
+Selectively backport the EOS/discard and last_pts behavior from ysp commits
+6cf02ab253b6db79d1076f796489402571d69cd3 (0028) and
+b59509b6099053caab777e70db901ad6f449b1b4 (0009), not their different baseline.
+Keep EOS pending until accepted, alternate put/get under backpressure, and
+report ten empty 100ms polls as AVERROR_EXTERNAL instead of EOF or EAGAIN.
+Drained discard/errinfo/info-change frames do not terminate output; remember
+EOS even on the last data frame. MJPEG has no EOS output, so count its 1:1
+pending frames. Flush/close release pending AVPackets after reset/destroy,
+reset timestamps and isolate a failed void flush until a successful reset.
+
+This is a FFmpeg boundary repair, NOT a proven root cause of the AV1 MPP slot
+assertion (original loop log exit 0 / 180 frames; single-run 82 MD5 matched
+frames; no caller stack). No codec list, encoder or hardware changes.
+
+Complete affected functions are retained as patch context for offline
+actual-function ASan/UBSan tests through pinned decode.c/avcodec.c public
+wrappers. FF_CODEC_CB_TYPE_RECEIVE_FRAME does not automatically turn drain
+EAGAIN into BUG, but avcodec.h promises no public EAGAIN after NULL input;
+the legacy decode callback has a different contract. Never use a manual
+callback-retry driver to hide that distinction.
+
+diff --git a/libavcodec/rkmppdec.c b/libavcodec/rkmppdec.c
+--- a/libavcodec/rkmppdec.c
++++ b/libavcodec/rkmppdec.c
+@@ -84,142 +84,147 @@
+     case MPP_FMT_YUV420SP_10BIT:    return AV_PIX_FMT_NV15;
+     case MPP_FMT_YUV422SP:          return AV_PIX_FMT_NV16;
+     case MPP_FMT_YUV422SP_10BIT:    return AV_PIX_FMT_NV20;
+     case MPP_FMT_YUV444SP:          return AV_PIX_FMT_NV24;
+     default:                        return AV_PIX_FMT_NONE;
+     }
+ }
+ 
+ static int get_afbc_byte_stride(const AVPixFmtDescriptor *desc,
+                                 int *stride, int reverse)
+ {
+     if (!desc || !stride || *stride <= 0)
+         return AVERROR(EINVAL);
+ 
+     if (desc->nb_components == 1 ||
+         (desc->flags & AV_PIX_FMT_FLAG_RGB) ||
+         (!(desc->flags & AV_PIX_FMT_FLAG_RGB) &&
+          !(desc->flags & AV_PIX_FMT_FLAG_PLANAR)))
+         return 0;
+ 
+     if (desc->log2_chroma_w == 1 && desc->log2_chroma_h == 1)
+         *stride = reverse ? (*stride * 2 / 3) : (*stride * 3 / 2);
+     else if (desc->log2_chroma_w == 1 && !desc->log2_chroma_h)
+         *stride = reverse ? (*stride / 2) : (*stride * 2);
+     else if (!desc->log2_chroma_w && !desc->log2_chroma_h)
+         *stride = reverse ? (*stride / 3) : (*stride * 3);
+     else
+         return AVERROR(EINVAL);
+ 
+     return (*stride > 0) ? 0 : AVERROR(EINVAL);
+ }
+ 
+ static void read_soc_name(AVCodecContext *avctx, char *name, int size)
+ {
+     const char *dt_path = "/proc/device-tree/compatible";
+     int fd = open(dt_path, O_RDONLY);
+ 
+     if (fd < 0) {
+         av_log(avctx, AV_LOG_VERBOSE, "Unable to open '%s' for reading SoC name\n", dt_path);
+     } else {
+         ssize_t soc_name_len = 0;
+ 
+         snprintf(name, size - 1, "unknown");
+         soc_name_len = read(fd, name, size - 1);
+         if (soc_name_len > 0) {
+             name[soc_name_len] = '\0';
+             /* replacing the termination character to space */
+             for (char *ptr = name;; ptr = name) {
+                 ptr += av_strnlen(name, size);
+                 if (ptr >= name + soc_name_len - 1)
+                     break;
+                 *ptr = ' ';
+             }
+ 
+             av_log(avctx, AV_LOG_VERBOSE, "Found SoC name from device-tree: '%s'\n", name);
+         }
+ 
+         close(fd);
+     }
+ }
+ 
+ static av_cold int rkmpp_decode_close(AVCodecContext *avctx)
+ {
+     RKMPPDecContext *r = avctx->priv_data;
+ 
++    if (r->mctx) {
++        if (r->mapi)
++            r->mapi->reset(r->mctx);
++        mpp_destroy(r->mctx);
++        r->mctx = NULL;
++    }
++    r->mapi = NULL;
++    av_packet_unref(&r->last_pkt);
+     r->last_pts = AV_NOPTS_VALUE;
+     r->eof = 0;
+     r->draining = 0;
++    r->eos_pending = 0;
++    r->frames_pending = 0;
++    r->reset_failed = 0;
+     r->info_change = 0;
+     r->got_frame = 0;
+     r->use_rfbc = 0;
+-
+-    if (r->mapi) {
+-        r->mapi->reset(r->mctx);
+-        mpp_destroy(r->mctx);
+-        r->mctx = NULL;
+-    }
+     if (r->buf_group &&
+         r->buf_mode == RKMPP_DEC_PURE_EXTERNAL) {
+         mpp_buffer_group_put(r->buf_group);
+         r->buf_group = NULL;
+     }
+     if (r->buf_group_misc) {
+         mpp_buffer_group_put(r->buf_group_misc);
+         r->buf_group_misc = NULL;
+     }
+ 
+     if (r->hwframe)
+         av_buffer_unref(&r->hwframe);
+     if (r->hwdevice)
+         av_buffer_unref(&r->hwdevice);
+ 
+     return 0;
+ }
+ 
+ static av_cold int rkmpp_decode_init(AVCodecContext *avctx)
+ {
+     RKMPPDecContext *r = avctx->priv_data;
+     MppCodingType coding_type = MPP_VIDEO_CodingUnused;
+     const char *opts_env = NULL;
+     char soc_name[MAX_SOC_NAME_LENGTH];
+     int ret, is_fmt_supported = 0;
+     enum AVPixelFormat pix_fmts[3] = { AV_PIX_FMT_DRM_PRIME,
+                                        AV_PIX_FMT_NV12,
+                                        AV_PIX_FMT_NONE };
+ 
+     opts_env = getenv("FFMPEG_RKMPP_DEC_OPT");
+     if (opts_env && av_set_options_string(r, opts_env, "=", " ") <= 0)
+         av_log(avctx, AV_LOG_WARNING, "Unable to set decoder options from env\n");
+ 
+     switch (avctx->pix_fmt) {
+     case AV_PIX_FMT_YUV420P:
+     case AV_PIX_FMT_YUVJ420P:
+         pix_fmts[1] = AV_PIX_FMT_NV12;
+         is_fmt_supported = 1;
+         break;
+     case AV_PIX_FMT_YUV420P10:
+         pix_fmts[1] = AV_PIX_FMT_NV15;
+         is_fmt_supported =
+             avctx->codec_id == AV_CODEC_ID_H264 ||
+             avctx->codec_id == AV_CODEC_ID_HEVC ||
+             avctx->codec_id == AV_CODEC_ID_VP9 ||
+             avctx->codec_id == AV_CODEC_ID_AV1;
+         break;
+     case AV_PIX_FMT_YUV422P:
+     case AV_PIX_FMT_YUVJ422P:
+         pix_fmts[1] = AV_PIX_FMT_NV16;
+         is_fmt_supported =
+             avctx->codec_id == AV_CODEC_ID_H264 ||
+             avctx->codec_id == AV_CODEC_ID_MJPEG;
+         break;
+     case AV_PIX_FMT_YUV422P10:
+         pix_fmts[1] = AV_PIX_FMT_NV20;
+         is_fmt_supported =
+             avctx->codec_id == AV_CODEC_ID_H264;
+         break;
+     case AV_PIX_FMT_YUV444P:
+     case AV_PIX_FMT_YUVJ444P:
+         pix_fmts[1] = AV_PIX_FMT_NV24;
+         is_fmt_supported =
+             avctx->codec_id == AV_CODEC_ID_HEVC ||
+             avctx->codec_id == AV_CODEC_ID_MJPEG;
+@@ -680,587 +685,622 @@
+     frame->pts    = MPP_PTS_TO_PTS(mpp_frame_get_pts(mpp_frame), avctx->pkt_timebase);
+ 
+     mpp_frame_mode = mpp_frame_get_mode(mpp_frame);
+     if ((mpp_frame_mode & MPP_FRAME_FLAG_FIELD_ORDER_MASK) == MPP_FRAME_FLAG_DEINTERLACED)
+         frame->flags |= AV_FRAME_FLAG_INTERLACED;
+     if ((mpp_frame_mode & MPP_FRAME_FLAG_FIELD_ORDER_MASK) == MPP_FRAME_FLAG_TOP_FIRST)
+         frame->flags |= AV_FRAME_FLAG_TOP_FIELD_FIRST;
+ 
+     if (avctx->codec_id == AV_CODEC_ID_MPEG1VIDEO ||
+         avctx->codec_id == AV_CODEC_ID_MPEG2VIDEO) {
+         MppFrameRational sar = mpp_frame_get_sar(mpp_frame);
+         frame->sample_aspect_ratio = av_div_q((AVRational) { sar.num, sar.den },
+                                               (AVRational) { frame->width, frame->height });
+     }
+ 
+     if ((avctx->codec_id == AV_CODEC_ID_HEVC ||
+          avctx->codec_id == AV_CODEC_ID_AV1) &&
+         (frame->color_trc == AVCOL_TRC_SMPTE2084 ||
+          frame->color_trc == AVCOL_TRC_ARIB_STD_B67)) {
+         ret = rkmpp_export_mastering_display(avctx, frame, mpp_frame_get_mastering_display(mpp_frame));
+         if (ret < 0)
+             return ret;
+         ret = rkmpp_export_content_light(avctx, frame, mpp_frame_get_content_light(mpp_frame));
+         if (ret < 0)
+             return ret;
+     }
+ 
+     return 0;
+ }
+ 
+ static void rkmpp_export_avctx_color_props(AVCodecContext *avctx, MppFrame mpp_frame)
+ {
+     int val;
+ 
+     if (!avctx || !mpp_frame)
+         return;
+ 
+     if (avctx->color_primaries == AVCOL_PRI_RESERVED0)
+         avctx->color_primaries = AVCOL_PRI_UNSPECIFIED;
+     if ((val = mpp_frame_get_color_primaries(mpp_frame)) &&
+         val != MPP_FRAME_PRI_RESERVED0 &&
+         val != MPP_FRAME_PRI_UNSPECIFIED)
+         avctx->color_primaries = val;
+ 
+     if (avctx->color_trc == AVCOL_TRC_RESERVED0)
+         avctx->color_trc = AVCOL_TRC_UNSPECIFIED;
+     if ((val = mpp_frame_get_color_trc(mpp_frame)) &&
+         val != MPP_FRAME_TRC_RESERVED0 &&
+         val != MPP_FRAME_TRC_UNSPECIFIED)
+         avctx->color_trc = val;
+ 
+     if (avctx->colorspace == AVCOL_SPC_RESERVED)
+         avctx->colorspace = AVCOL_SPC_UNSPECIFIED;
+     if ((val = mpp_frame_get_colorspace(mpp_frame)) &&
+         val != MPP_FRAME_SPC_RESERVED &&
+         val != MPP_FRAME_SPC_UNSPECIFIED)
+         avctx->colorspace = val;
+ 
+     if ((val = mpp_frame_get_color_range(mpp_frame)) > MPP_FRAME_RANGE_UNSPECIFIED)
+         avctx->color_range = val;
+ 
+     if ((val = mpp_frame_get_chroma_location(mpp_frame)) > MPP_CHROMA_LOC_UNSPECIFIED)
+         avctx->chroma_sample_location = val;
+ }
+ 
+-static int rkmpp_mjpeg_get_frame(AVCodecContext *avctx, MppFrame *mpp_frame_out, int timeout)
++static int rkmpp_mjpeg_get_frame(AVCodecContext *avctx, MppFrame *mpp_frame_out)
+ {
+     RKMPPDecContext *r = avctx->priv_data;
+     MppPacket mpp_pkt = NULL;
+     MppFrame mpp_frame = NULL;
+     MppMeta frame_meta = NULL;
+     int ret;
+ 
+     if ((ret = r->mapi->decode_get_frame(r->mctx, &mpp_frame)) != MPP_OK)
+-        return timeout == MPP_TIMEOUT_BLOCK ? ret : MPP_ERR_TIMEOUT;
++        return ret; /* Do not disguise a real decoder failure as queue timeout. */
+ 
+     if (mpp_frame) {
+         frame_meta = mpp_frame_get_meta(mpp_frame);
+         if (frame_meta &&
+             (ret = mpp_meta_get_packet(frame_meta, KEY_INPUT_PACKET, &mpp_pkt)) == MPP_OK) {
+             if (mpp_pkt)
+                 mpp_packet_deinit(&mpp_pkt);
+         }
+     }
+ 
+     *mpp_frame_out = mpp_frame;
+     return MPP_OK;
+ }
+ 
+ static int rkmpp_get_frame(AVCodecContext *avctx, AVFrame *frame, int timeout)
+ {
+     RKMPPDecContext *r = avctx->priv_data;
+     MppFrame mpp_frame = NULL;
+-    int ret;
++    int ret, skipped = 0;
++
++retry:
++    /* Bound malformed output too; discarded frames are not an EOS signal. */
++    if (skipped++ >= 1024)
++        return AVERROR_EXTERNAL;
+ 
+     /* should not provide any frame after EOS */
+     if (r->eof)
+         return AVERROR_EOF;
+ 
+     if (avctx->codec_id == AV_CODEC_ID_MJPEG)
+         timeout = FFMAX(timeout, MPP_TIMEOUT_NON_BLOCK);
+ 
+     if ((ret = r->mapi->control(r->mctx, MPP_SET_OUTPUT_TIMEOUT, (MppParam)&timeout)) != MPP_OK) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to set output timeout: %d\n", ret);
+         return AVERROR_EXTERNAL;
+     }
+ 
+     if (avctx->codec_id == AV_CODEC_ID_MJPEG)
+-        ret = rkmpp_mjpeg_get_frame(avctx, &mpp_frame, timeout);
++        ret = rkmpp_mjpeg_get_frame(avctx, &mpp_frame);
+     else
+         ret = r->mapi->decode_get_frame(r->mctx, &mpp_frame);
+ 
+     if (ret != MPP_OK) {
+         if (timeout == MPP_TIMEOUT_NON_BLOCK) {
+             av_log(avctx, AV_LOG_ERROR, "Failed to get frame (non-block): %d\n", ret);
+             return AVERROR_EXTERNAL;
+         }
+         if (timeout != MPP_TIMEOUT_NON_BLOCK && ret != MPP_NOK && ret != MPP_ERR_TIMEOUT) {
+             av_log(avctx, AV_LOG_ERROR, "Failed to get frame (timeout: %d): %d\n", timeout, ret);
+             return AVERROR_EXTERNAL;
+         }
+     }
+ 
+     if (!mpp_frame) {
+         if (timeout != MPP_TIMEOUT_NON_BLOCK)
+             av_log(avctx, AV_LOG_DEBUG, "Timeout getting decoded frame\n");
+         return AVERROR(EAGAIN);
+     }
++    if (avctx->codec_id == AV_CODEC_ID_MJPEG && r->frames_pending > 0)
++        r->frames_pending--;
+     if (mpp_frame_get_eos(mpp_frame)) {
+         av_log(avctx, AV_LOG_DEBUG, "Received a 'EOS' frame\n");
++        /* EOS is only signalled once, including when it carries the last frame. */
++        r->eof = 1;
+         /* EOS frame may contain valid data */
+         if (!mpp_frame_get_buffer(mpp_frame)) {
+-            r->eof = 1;
+             ret = AVERROR_EOF;
+             goto exit;
+         }
+     }
+     if (mpp_frame_get_discard(mpp_frame)) {
+         av_log(avctx, AV_LOG_DEBUG, "Received a 'discard' frame\n");
+         ret = AVERROR(EAGAIN);
+         goto exit;
+     }
+     if (ret = mpp_frame_get_errinfo(mpp_frame)) {
+-        int ignore_err = (avctx->codec_id != AV_CODEC_ID_MJPEG) ||
+-                         (avctx->err_recognition & AV_EF_IGNORE_ERR);
++        int ignore_err = !(avctx->err_recognition & AV_EF_EXPLODE) &&
++                         ((avctx->codec_id != AV_CODEC_ID_MJPEG) ||
++                          (avctx->err_recognition & AV_EF_IGNORE_ERR));
+         int log_level = ignore_err ? AV_LOG_DEBUG : AV_LOG_ERROR;
+ 
+         av_log(avctx, log_level, "Received a 'errinfo' frame: %d\n", ret);
+         if (avctx->codec_id == AV_CODEC_ID_MJPEG)
+             av_log(avctx, log_level, "The YCbCr format may not be supported. Supported: "
+                    "YUV420(2*2:1*1:1*1) | YUV422(2*1:1*1:1*1) | YUV444(1*1:1*1:1*1)\n");
+-        if (!ignore_err)
+-            r->eof = 1; /* bail out from the loop */
+-        ret = AVERROR(EAGAIN);
++        /* A damaged frame is not EOS, even when strict errors are propagated. */
++        ret = ignore_err ? AVERROR(EAGAIN) : AVERROR_INVALIDDATA;
+         goto exit;
+     }
+ 
+     if (r->info_change = mpp_frame_get_info_change(mpp_frame) ||
+         (avctx->codec_id == AV_CODEC_ID_MJPEG && !r->buf_group)) {
+         char *opts = NULL;
+         int fast_parse = r->fast_parse;
+         int mpp_frame_mode = mpp_frame_get_mode(mpp_frame);
+         const MppFrameFormat mpp_fmt = mpp_frame_get_fmt(mpp_frame);
+         enum AVPixelFormat pix_fmts[3] = { AV_PIX_FMT_DRM_PRIME,
+                                            AV_PIX_FMT_NONE,
+                                            AV_PIX_FMT_NONE };
+ 
+         av_log(avctx, AV_LOG_VERBOSE, "Noticed an info change\n");
+ 
+         if (r->afbc && !(mpp_fmt & MPP_FRAME_FBC_MASK)) {
+             av_log(avctx, AV_LOG_VERBOSE, "AFBC is requested but not supported\n");
+             r->afbc = 0;
+         }
+ 
+         pix_fmts[1] = rkmpp_get_av_format(mpp_fmt & MPP_FRAME_FMT_MASK);
+ 
+         if (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME)
+             avctx->sw_pix_fmt = pix_fmts[1];
+         else {
+             if ((ret = ff_get_format(avctx, pix_fmts)) < 0)
+                 goto exit;
+             avctx->pix_fmt = ret;
+         }
+ 
+         avctx->width        = mpp_frame_get_width(mpp_frame);
+         avctx->height       = mpp_frame_get_height(mpp_frame);
+         avctx->coded_width  = FFALIGN(avctx->width,  64);
+         avctx->coded_height = FFALIGN(avctx->height, 64);
+         rkmpp_export_avctx_color_props(avctx, mpp_frame);
+ 
+         if (av_opt_serialize(r, 0, 0, &opts, '=', ' ') >= 0)
+             av_log(avctx, AV_LOG_VERBOSE, "Decoder options: %s\n", opts);
+         if (opts)
+             av_freep(&opts);
+ 
+         av_log(avctx, AV_LOG_VERBOSE, "Configured with size: %dx%d | pix_fmt: %s | sw_pix_fmt: %s\n",
+                avctx->width, avctx->height,
+                av_get_pix_fmt_name(avctx->pix_fmt),
+                av_get_pix_fmt_name(avctx->sw_pix_fmt));
+ 
+         if ((ret = rkmpp_set_buffer_group(avctx, pix_fmts[1], avctx->width, avctx->height)) < 0)
+             goto exit;
+ 
+         /* Disable fast parsing for the interlaced video */
+         if (((mpp_frame_mode & MPP_FRAME_FLAG_FIELD_ORDER_MASK) == MPP_FRAME_FLAG_DEINTERLACED ||
+              (mpp_frame_mode & MPP_FRAME_FLAG_FIELD_ORDER_MASK) == MPP_FRAME_FLAG_TOP_FIRST) && fast_parse) {
+             av_log(avctx, AV_LOG_VERBOSE, "Fast parsing is disabled for the interlaced video\n");
+             fast_parse = 0;
+         }
+         if ((ret = r->mapi->control(r->mctx, MPP_DEC_SET_PARSER_FAST_MODE, &fast_parse)) != MPP_OK) {
+             av_log(avctx, AV_LOG_ERROR, "Failed to set parser fast mode: %d\n", ret);
+             ret = AVERROR_EXTERNAL;
+             goto exit;
+         }
+ 
+         if ((ret = r->mapi->control(r->mctx, MPP_DEC_SET_INFO_CHANGE_READY, NULL)) != MPP_OK) {
+             av_log(avctx, AV_LOG_ERROR, "Failed to set info change ready: %d\n", ret);
+             ret = AVERROR_EXTERNAL;
+             goto exit;
+         }
+ 
+         /* there's no real info change, export the frame directly */
+         if (avctx->codec_id == AV_CODEC_ID_MJPEG)
+             goto export;
+ 
+         /* no more new pkts after EOS, retry to get frame */
+-        if (r->draining) {
++        if (r->draining || r->eos_pending) {
+             mpp_frame_deinit(&mpp_frame);
+-            return rkmpp_get_frame(avctx, frame, MPP_TIMEOUT_MAX);
++            goto retry;
+         }
+         ret = AVERROR(EAGAIN);
+         goto exit;
+     } else {
+ export:
+         av_log(avctx, AV_LOG_DEBUG, "Received a frame\n");
+         r->got_frame = 1;
+ 
+         switch (avctx->pix_fmt) {
+         case AV_PIX_FMT_DRM_PRIME:
+             {
+                 if ((ret = rkmpp_export_frame(avctx, frame, mpp_frame)) < 0)
+                     goto exit;
+                 return 0;
+             }
+             break;
+         case AV_PIX_FMT_NV12:
+         case AV_PIX_FMT_NV16:
+         case AV_PIX_FMT_NV24:
+         case AV_PIX_FMT_NV15:
+         case AV_PIX_FMT_NV20:
+             {
+                 AVFrame *tmp_frame = av_frame_alloc();
+                 if (!tmp_frame) {
+                     ret = AVERROR(ENOMEM);
+                     goto exit;
+                 }
+                 if ((ret = rkmpp_export_frame(avctx, tmp_frame, mpp_frame)) < 0)
+                     goto exit;
+ 
+                 if ((ret = ff_get_buffer(avctx, frame, 0)) < 0) {
+                     av_log(avctx, AV_LOG_ERROR, "ff_get_buffer failed: %d\n", ret);
+                     av_frame_free(&tmp_frame);
+                     goto exit;
+                 }
+                 if ((ret = av_hwframe_transfer_data(frame, tmp_frame, 0)) < 0) {
+                     av_log(avctx, AV_LOG_ERROR, "av_hwframe_transfer_data failed: %d\n", ret);
+                     av_frame_free(&tmp_frame);
+                     goto exit;
+                 }
+                 if ((ret = av_frame_copy_props(frame, tmp_frame)) < 0) {
+                     av_log(avctx, AV_LOG_ERROR, "av_frame_copy_props failed: %d\n", ret);
+                     av_frame_free(&tmp_frame);
+                     goto exit;
+                 }
+                 av_frame_free(&tmp_frame);
+                 return 0;
+             }
+             break;
+         default:
+             {
+                 ret = AVERROR_BUG;
+                 goto exit;
+             }
+             break;
+         }
+     }
+ 
+ exit:
+     if (mpp_frame)
+         mpp_frame_deinit(&mpp_frame);
++    if (ret == AVERROR(EAGAIN)) {
++        if (r->eof)
++            return AVERROR_EOF;
++        if (r->draining || r->eos_pending)
++            goto retry;
++    }
+     return ret;
+ }
+ 
+ static int rkmpp_send_eos(AVCodecContext *avctx)
+ {
+     RKMPPDecContext *r = avctx->priv_data;
+     MppPacket mpp_pkt = NULL;
+     int ret;
+ 
+     /* unlike other video codecs, MJPEG decoder's I/O is 1-in-1-out,
+      * there's no need to send EOS and drain internally enqueued frames */
+     if (avctx->codec_id == AV_CODEC_ID_MJPEG) {
+         r->draining = 1;
+         return 0;
+     }
+ 
+     if ((ret = mpp_packet_init(&mpp_pkt, NULL, 0)) != MPP_OK) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to init 'EOS' packet: %d\n", ret);
+         return AVERROR_EXTERNAL;
+     }
+     mpp_packet_set_eos(mpp_pkt);
+ 
+-    do {
+-        ret = r->mapi->decode_put_packet(r->mctx, mpp_pkt);
+-    } while (ret != MPP_OK);
++    /* Drain output before retrying a full input queue; keep EOS pending. */
++    ret = r->mapi->decode_put_packet(r->mctx, mpp_pkt);
++    mpp_packet_deinit(&mpp_pkt);
++    if (ret == MPP_ERR_BUFFER_FULL)
++        return AVERROR(EAGAIN);
++    if (ret != MPP_OK) {
++        av_log(avctx, AV_LOG_ERROR, "Failed to submit EOS packet: %d\n", ret);
++        return AVERROR_EXTERNAL;
++    }
+ 
+     r->draining = 1;
+-
+-    mpp_packet_deinit(&mpp_pkt);
+     return 0;
+ }
+ 
+ static int rkmpp_mjpeg_put_packet(AVCodecContext *avctx, MppPacket mpp_pkt_with_buf)
+ {
+     RKMPPDecContext *r = avctx->priv_data;
+     MppBufferGroup buf_group = r->buf_group ? r->buf_group : r->buf_group_misc;
+     MppBuffer mpp_buf = NULL;
+     MppFrame mpp_frame = NULL;
+     MppMeta pkt_meta = NULL;
+     size_t buf_sz = FFALIGN(avctx->width, 16) * FFALIGN(avctx->height, 16) << 2;
+     int ret;
+ 
+     av_assert0(buf_group);
+ 
+     if ((ret = mpp_frame_init(&mpp_frame)) != MPP_OK) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to init MPP frame: %d\n", ret);
+         ret = MPP_ERR_UNKNOW;
+         goto fail;
+     }
+     if ((ret = mpp_buffer_get(buf_group, &mpp_buf, buf_sz)) != MPP_OK) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to get buffer for frame: %d\n", ret);
+         ret = MPP_ERR_UNKNOW;
+         goto fail;
+     }
+     if (!mpp_buf) {
+         ret = MPP_ERR_UNKNOW;
+         goto fail;
+     }
+     mpp_frame_set_buffer(mpp_frame, mpp_buf);
+     mpp_buffer_put(mpp_buf);
+ 
+     pkt_meta = mpp_packet_get_meta(mpp_pkt_with_buf);
+     if (!pkt_meta || !mpp_packet_has_meta(mpp_pkt_with_buf)) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to get packet meta\n");
+         ret = MPP_ERR_UNKNOW;
+         goto fail;
+     }
+     if ((ret = mpp_meta_set_frame(pkt_meta, KEY_OUTPUT_FRAME, mpp_frame)) != MPP_OK) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to set the key output frame\n");
+         ret = MPP_ERR_UNKNOW;
+         goto fail;
+     }
+ 
+     if ((ret = r->mapi->decode_put_packet(r->mctx, mpp_pkt_with_buf)) != MPP_OK) {
+         av_log(avctx, AV_LOG_TRACE, "Failed to put packet: %d\n", ret);
+         goto fail;
+     }
+ 
+     return MPP_OK;
+ 
+ fail:
+     if (mpp_frame)
+         mpp_frame_deinit(&mpp_frame);
+     return ret;
+ }
+ 
+ static int rkmpp_send_packet(AVCodecContext *avctx, AVPacket *pkt)
+ {
+     RKMPPDecContext *r = avctx->priv_data;
+     MppPacket mpp_pkt = NULL;
+     int64_t mpp_pkt_pts = PTS_TO_MPP_PTS(pkt->pts, avctx->pkt_timebase);
+-    int64_t last_pts = r->last_pts;
++    int64_t last_pts = r->last_pts == AV_NOPTS_VALUE ? 0 : r->last_pts;
+     int ret;
+ 
+     /* avoid sending new data after EOS */
+-    if (r->draining)
+-        return AVERROR(EOF);
++    if (r->draining || r->eos_pending || r->eof)
++        return AVERROR_EOF;
+ 
+     /* do not skip non-key pkt until got any frame */
+     if (r->got_frame &&
+         avctx->skip_frame == AVDISCARD_NONKEY &&
+         !(pkt->flags & AV_PKT_FLAG_KEY)) {
+         av_log(avctx, AV_LOG_TRACE, "Skip packet without key flag "
+                "at pts %"PRId64"\n", pkt->pts);
+         return 0;
+     }
+ 
+     /* make up some pts if it's not available from pkt */
+     if (pkt->pts == AV_NOPTS_VALUE) {
+         int64_t pts_diff = 1;
+         AVRational framerate = { avctx->framerate.num,
+                                  avctx->framerate.den };
+ 
+         if (avctx->pkt_timebase.num && avctx->pkt_timebase.den) {
+             if (!(framerate.num && framerate.den)) {
+                 framerate.num = 25;
+                 framerate.den = 1;
+             }
+             pts_diff = (avctx->pkt_timebase.den * framerate.den) /
+                        (avctx->pkt_timebase.num * framerate.num);
+         }
+         last_pts += pts_diff;
+ 
+         mpp_pkt_pts = PTS_TO_MPP_PTS(last_pts, avctx->pkt_timebase);
+     }
+ 
+     if (avctx->codec_id == AV_CODEC_ID_MJPEG) {
+         MppBuffer mpp_buf = NULL;
+ 
+         av_assert0(r->buf_group_misc);
+ 
+         /* the input slot of the MJPEG decoder must be a DRM/DMA buffer,
+          * so borrow some from the frame buffer to write the pkt data */
+         if ((ret = mpp_buffer_get(r->buf_group_misc, &mpp_buf, pkt->size)) != MPP_OK) {
+             av_log(avctx, AV_LOG_ERROR, "Failed to get buffer for packet: %d\n", ret);
+             return AVERROR_EXTERNAL;
+         }
+         if (!mpp_buf)
+             return AVERROR(ENOMEM);
+ 
+         if ((ret = mpp_buffer_write(mpp_buf, 0, pkt->data, pkt->size)) != MPP_OK) {
+             av_log(avctx, AV_LOG_ERROR, "Failed to write buffer: %d\n", ret);
+             mpp_buffer_put(mpp_buf);
+             return AVERROR_EXTERNAL;
+         }
+         if ((ret = mpp_buffer_sync_partial_end(mpp_buf, 0, pkt->size)) != MPP_OK)
+             av_log(avctx, AV_LOG_DEBUG, "Failed to sync buffer write: %d\n", ret);
+ 
+         if ((ret = mpp_packet_init_with_buffer(&mpp_pkt, mpp_buf)) != MPP_OK) {
+             av_log(avctx, AV_LOG_ERROR, "Failed to init packet with buffer: %d\n", ret);
+             mpp_buffer_put(mpp_buf);
+             return AVERROR_EXTERNAL;
+         }
+         mpp_buffer_put(mpp_buf);
+         mpp_packet_set_pts(mpp_pkt, mpp_pkt_pts);
+ 
+         ret = rkmpp_mjpeg_put_packet(avctx, mpp_pkt);
+         if (ret == MPP_ERR_UNKNOW) {
+             if (mpp_pkt)
+                 mpp_packet_deinit(&mpp_pkt);
+             return AVERROR_EXTERNAL;
+         }
+     } else {
+         if ((ret = mpp_packet_init(&mpp_pkt, pkt->data, pkt->size)) != MPP_OK) {
+             av_log(avctx, AV_LOG_ERROR, "Failed to init packet: %d\n", ret);
+             return AVERROR_EXTERNAL;
+         }
+         mpp_packet_set_pts(mpp_pkt, mpp_pkt_pts);
+ 
+         ret = r->mapi->decode_put_packet(r->mctx, mpp_pkt);
+     }
+ 
+     if (ret != MPP_OK) {
+-        av_log(avctx, AV_LOG_TRACE, "Decoder buffer is full\n");
+         if (mpp_pkt)
+             mpp_packet_deinit(&mpp_pkt);
+-        return AVERROR(EAGAIN);
+-    }
++        if (ret == MPP_ERR_BUFFER_FULL)
++            return AVERROR(EAGAIN);
++        av_log(avctx, AV_LOG_ERROR, "Failed to put packet: %d\n", ret);
++        return AVERROR_EXTERNAL;
++    }
++    if (avctx->codec_id == AV_CODEC_ID_MJPEG)
++        r->frames_pending++;
+     /* update the last pts */
+     r->last_pts = pkt->pts == AV_NOPTS_VALUE ? last_pts : pkt->pts;
+ 
+     av_log(avctx, AV_LOG_DEBUG, "Wrote %d bytes to decoder\n", pkt->size);
+ 
+     if (mpp_pkt && avctx->codec_id != AV_CODEC_ID_MJPEG)
+         mpp_packet_deinit(&mpp_pkt);
+     return 0;
+ }
+ 
+ static int rkmpp_decode_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+ {
+     RKMPPDecContext *r = avctx->priv_data;
+     AVPacket *pkt = &r->last_pkt;
+-    int ret;
+-
+-    if (r->info_change && !r->buf_group)
+-        return AVERROR_EOF;
+-
+-    /* no more frames after EOS */
++    int ret, stalled = 0;
++
++    if (r->reset_failed || (r->info_change && !r->buf_group))
++        return AVERROR_EXTERNAL;
++
++    /* no more frames after the actual MPP EOS */
+     if (r->eof)
+         return AVERROR_EOF;
+ 
+-    /* drain remain frames */
+-    if (r->draining) {
+-        ret = rkmpp_get_frame(avctx, frame, MPP_TIMEOUT_BLOCK);
+-        goto exit;
+-    }
+-
+     while (1) {
++        if (r->eos_pending) {
++            ret = rkmpp_send_eos(avctx);
++            if (ret == AVERROR(EAGAIN))
++                goto wait;
++            if (ret < 0)
++                return ret;
++            r->eos_pending = 0;
++            stalled = 0;
++        }
++        if (r->draining) {
++            /* MJPEG is one-in/one-out and never emits an EOS frame. */
++            if (avctx->codec_id == AV_CODEC_ID_MJPEG && !r->frames_pending) {
++                r->eof = 1;
++                return AVERROR_EOF;
++            }
++            goto wait;
++        }
++
+         if (!pkt->size) {
+             ret = ff_decode_get_packet(avctx, pkt);
+             if (ret == AVERROR_EOF) {
+                 av_log(avctx, AV_LOG_DEBUG, "Decoder is at EOF\n");
+-                /* send EOS and start draining */
+-                rkmpp_send_eos(avctx);
+-                ret = rkmpp_get_frame(avctx, frame, MPP_TIMEOUT_BLOCK);
+-                goto exit;
++                r->eos_pending = 1;
++                continue;
+             } else if (ret == AVERROR(EAGAIN)) {
+-                /* not blocking so that we can feed data ASAP */
+-                ret = rkmpp_get_frame(avctx, frame, MPP_TIMEOUT_NON_BLOCK);
+-                goto exit;
++                /* Only a request for new input may escape as public EAGAIN. */
++                return rkmpp_get_frame(avctx, frame, MPP_TIMEOUT_NON_BLOCK);
+             } else if (ret < 0) {
+                 av_log(avctx, AV_LOG_ERROR, "Decoder failed to get packet: %d\n", ret);
+-                goto exit;
++                return ret;
+             }
+-        } else {
+-            /* send pending data to decoder */
+-            ret = rkmpp_send_packet(avctx, pkt);
+-            if (ret == AVERROR(EAGAIN)) {
+-                /* some streams might need more packets to start returning frames */
+-                ret = rkmpp_get_frame(avctx, frame, 100);
+-                if (ret != AVERROR(EAGAIN))
+-                    goto exit;
+-            } else if (ret < 0) {
+-                av_log(avctx, AV_LOG_ERROR, "Decoder failed to send packet: %d\n", ret);
+-                goto exit;
+-            } else {
+-                av_packet_unref(pkt);
+-                pkt->size = 0;
+-            }
+-        }
+-    }
+-
+-exit:
+-    if (r->draining &&
+-        ret == AVERROR(EAGAIN))
+-        ret = AVERROR_EOF;
+-    return ret;
++        }
++
++        ret = rkmpp_send_packet(avctx, pkt);
++        if (ret == AVERROR(EAGAIN))
++            goto wait;
++        if (ret < 0) {
++            av_log(avctx, AV_LOG_ERROR, "Decoder failed to send packet: %d\n", ret);
++            return ret;
++        }
++        av_packet_unref(pkt);
++        stalled = 0;
++        continue;
++
++wait:
++        /* Drain cannot return EAGAIN; ten empty polls are an error, not EOF. */
++        ret = rkmpp_get_frame(avctx, frame, 100);
++        if (ret != AVERROR(EAGAIN))
++            return ret;
++        if (++stalled >= 10) {
++            av_log(avctx, AV_LOG_ERROR, "Decoder made no progress while waiting for output\n");
++            return AVERROR_EXTERNAL;
++        }
++    }
+ }
+ 
+ static av_cold void rkmpp_decode_flush(AVCodecContext *avctx)
+ {
+     RKMPPDecContext *r = avctx->priv_data;
+     int ret;
+ 
+     av_log(avctx, AV_LOG_DEBUG, "Decoder flushing\n");
+ 
+-    if ((ret = r->mapi->reset(r->mctx)) == MPP_OK) {
+-        r->eof = 0;
+-        r->draining = 0;
+-        r->info_change = 0;
+-        r->got_frame = 0;
+-
+-        av_packet_unref(&r->last_pkt);
+-    } else
++    ret = r->mapi->reset(r->mctx);
++    /* Failed void flush must release input without exposing stale output. */
++    av_packet_unref(&r->last_pkt);
++    r->last_pts = AV_NOPTS_VALUE;
++    r->eof = 0;
++    r->draining = 0;
++    r->eos_pending = 0;
++    r->frames_pending = 0;
++    r->info_change = 0;
++    r->got_frame = 0;
++    r->reset_failed = ret != MPP_OK;
++    if (r->reset_failed)
+         av_log(avctx, AV_LOG_ERROR, "Failed to reset MPP context: %d\n", ret);
+ }
+ 
+ #if CONFIG_H263_RKMPP_DECODER
+ DEFINE_RKMPP_DECODER(h263, H263, NULL)
+ #endif
+ #if CONFIG_H264_RKMPP_DECODER
+ DEFINE_RKMPP_DECODER(h264, H264, "h264_mp4toannexb")
+ #endif
+ #if CONFIG_HEVC_RKMPP_DECODER
+ DEFINE_RKMPP_DECODER(hevc, HEVC, "hevc_mp4toannexb")
+ #endif
+ #if CONFIG_VP8_RKMPP_DECODER
+ DEFINE_RKMPP_DECODER(vp8, VP8, NULL)
+ #endif
+ #if CONFIG_VP9_RKMPP_DECODER
+ DEFINE_RKMPP_DECODER(vp9, VP9, NULL)
+ #endif
+ #if CONFIG_AV1_RKMPP_DECODER
+ DEFINE_RKMPP_DECODER(av1, AV1, NULL)
+ #endif
+ #if CONFIG_MPEG1_RKMPP_DECODER
+ DEFINE_RKMPP_DECODER(mpeg1, MPEG1VIDEO, NULL)
+ #endif
+ #if CONFIG_MPEG2_RKMPP_DECODER
+ DEFINE_RKMPP_DECODER(mpeg2, MPEG2VIDEO, NULL)
+ #endif
+ #if CONFIG_MPEG4_RKMPP_DECODER
+ DEFINE_RKMPP_DECODER(mpeg4, MPEG4, "dump_extra,mpeg4_unpack_bframes")
+ #endif
+ #if CONFIG_MJPEG_RKMPP_DECODER
+ DEFINE_RKMPP_DECODER(mjpeg, MJPEG, NULL)
+ #endif
+diff --git a/libavcodec/rkmppdec.h b/libavcodec/rkmppdec.h
+--- a/libavcodec/rkmppdec.h
++++ b/libavcodec/rkmppdec.h
+@@ -23,80 +23,83 @@
+ /**
+  * @file
+  * Rockchip MPP (Media Process Platform) video decoder
+  */
+ 
+ #ifndef AVCODEC_RKMPPDEC_H
+ #define AVCODEC_RKMPPDEC_H
+ 
+ #include <rockchip/rk_mpi.h>
+ 
+ #include "codec_internal.h"
+ #include "decode.h"
+ #include "hwconfig.h"
+ #include "internal.h"
+ 
+ #include "libavutil/avassert.h"
+ #include "libavutil/avstring.h"
+ #include "libavutil/hwcontext_rkmpp.h"
+ #include "libavutil/mastering_display_metadata.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/pixdesc.h"
+ 
+ #define MAX_SOC_NAME_LENGTH 128
+ 
+ typedef struct RKMPPDecContext {
+     const AVClass *class;
+ 
+     MppApi        *mapi;
+     MppCtx         mctx;
+     MppBufferGroup buf_group;
+     MppBufferGroup buf_group_misc;
+ 
+     AVBufferRef   *hwdevice;
+     AVBufferRef   *hwframe;
+ 
+     int64_t        last_pts;
+     AVPacket       last_pkt;
+     int            eof;
+     int            draining;
++    int            eos_pending;
++    int            frames_pending; /* MJPEG has no EOS output, one frame per packet */
++    int            reset_failed;
+     int            info_change;
+     int            got_frame;
+     int            use_rfbc;
+ 
+     int            deint;
+     int            afbc;
+     int            fast_parse;
+     int            buf_mode;
+ } RKMPPDecContext;
+ 
+ enum {
+     RKMPP_DEC_AFBC_OFF    = 0,
+     RKMPP_DEC_AFBC_ON     = 1,
+     RKMPP_DEC_AFBC_ON_RGA = 2,
+ };
+ 
+ enum {
+     RKMPP_DEC_HALF_INTERNAL = 0,
+     RKMPP_DEC_PURE_EXTERNAL = 1,
+ };
+ 
+ static const AVRational mpp_tb = { 1, 1000000 };
+ 
+ #define PTS_TO_MPP_PTS(pts, pts_tb) ((pts_tb.num && pts_tb.den) ? \
+     av_rescale_q(pts, pts_tb, mpp_tb) : pts)
+ 
+ #define MPP_PTS_TO_PTS(mpp_pts, pts_tb) ((pts_tb.num && pts_tb.den) ? \
+     av_rescale_q(mpp_pts, mpp_tb, pts_tb) : mpp_pts)
+ 
+ #define OFFSET(x) offsetof(RKMPPDecContext, x)
+ #define VD (AV_OPT_FLAG_DECODING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
+ 
+ static const AVOption options[] = {
+     { "deint",      "Enable IEP (Image Enhancement Processor) for de-interlacing", OFFSET(deint), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
+     { "afbc",       "Enable AFBC (Arm Frame Buffer Compression) to save bandwidth", OFFSET(afbc), AV_OPT_TYPE_INT, { .i64 = RKMPP_DEC_AFBC_OFF }, 0, 2, VD, .unit = "afbc" },
+         { "off",    "Disable AFBC support",                    0, AV_OPT_TYPE_CONST, { .i64 = RKMPP_DEC_AFBC_OFF    }, 0, 0, VD, .unit = "afbc" },
+         { "on",     "Enable AFBC support",                     0, AV_OPT_TYPE_CONST, { .i64 = RKMPP_DEC_AFBC_ON     }, 0, 0, VD, .unit = "afbc" },
+         { "rga",    "Enable AFBC if capable RGA is available", 0, AV_OPT_TYPE_CONST, { .i64 = RKMPP_DEC_AFBC_ON_RGA }, 0, 0, VD, .unit = "afbc" },
+     { "fast_parse", "Enable fast parsing to improve decoding parallelism", OFFSET(fast_parse), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
+     { "buf_mode",   "Set the buffer mode for MPP decoder", OFFSET(buf_mode), AV_OPT_TYPE_INT, { .i64 = RKMPP_DEC_HALF_INTERNAL }, 0, 1, VD, .unit = "buf_mode" },

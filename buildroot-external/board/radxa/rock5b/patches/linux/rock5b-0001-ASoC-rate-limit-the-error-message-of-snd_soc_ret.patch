@@ -1,0 +1,55 @@
+From ace51f9c4066012a39eff9ff30fad28bf63eb820 Mon Sep 17 00:00:00 2001
+From: kylin7226 <kylin7226@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 22:09:04 +0800
+Subject: [PATCH] ASoC: rate-limit the error message of snd_soc_ret()
+
+Every ASoC operation error is printed by snd_soc_ret(), including the
+ones a userspace client can trigger in a tight loop. On Rock 5B the
+dw-hdmi-qp audio DAI returns -ENODEV from prepare while no display is
+attached, because there is no TMDS clock to derive the audio clock
+from. PulseAudio, running in a container, re-opens the two HDMI sound
+cards about once a millisecond in that state, which printed roughly a
+thousand "ASoC error (-19): at snd_soc_dai_prepare() on i2s-hifi"
+lines a second to the kernel log and the serial console for as long
+as the board ran without a monitor.
+
+Rate-limit this call site to ten messages a minute. The first errors
+are still reported, the repeats are dropped, and the usual
+"callbacks suppressed" note tells how many were dropped.
+---
+ sound/soc/soc-utils.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/sound/soc/soc-utils.c b/sound/soc/soc-utils.c
+index ec57ee1..29dfd76 100644
+--- a/sound/soc/soc-utils.c
++++ b/sound/soc/soc-utils.c
+@@ -10,11 +10,18 @@
+ #include <linux/device/faux.h>
+ #include <linux/export.h>
+ #include <linux/math.h>
++#include <linux/ratelimit.h>
+ #include <sound/core.h>
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+ 
++/*
++ * A userspace client can fail an operation in a tight loop, so the reports of
++ * one call site are limited to this many per interval; the repeats are dropped.
++ */
++static DEFINE_RATELIMIT_STATE(snd_soc_err_rs, 60 * HZ, 10);
++
+ int snd_soc_ret(const struct device *dev, int ret, const char *fmt, ...)
+ {
+ 	struct va_format vaf;
+@@ -31,6 +38,9 @@ int snd_soc_ret(const struct device *dev, int ret, const char *fmt, ...)
+ 	case -EOPNOTSUPP:
+ 		break;
+ 	default:
++		if (!__ratelimit(&snd_soc_err_rs))
++			break;
++
+ 		va_start(args, fmt);
+ 		vaf.fmt = fmt;
+ 		vaf.va = &args;

@@ -1,0 +1,16 @@
+[Unit]
+Description=Initialize and restore Rock 5B manager HTTP listener
+DefaultDependencies=no
+After=mnt-data.mount local-fs.target
+Before=haos-manager-broker.service haos-manager.socket sockets.target shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/mnt/data
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/haos-manager restore
+RemainAfterExit=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

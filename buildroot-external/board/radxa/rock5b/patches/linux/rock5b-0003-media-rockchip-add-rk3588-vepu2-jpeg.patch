@@ -1,0 +1,890 @@
+From: Rock 5B maintainers <rock5b@local>
+Subject: [PATCH] media: rockchip: add RK3588 VEPU2 JPEG client19 on core0
+
+Forward-port only the JPEG path of the pinned official BSP mpp_vepu2.c:
+https://github.com/rockchip-linux/kernel/blob/b4ef083dc0c3608e744deabb43dc6b781aadbe6e/drivers/video/rockchip/mpp/mpp_vepu2.c
+Hardware registers, JPEG fd translation table, clocks, resets, IRQs and CCU
+binding come from that file and the same commit's rk3588s.dtsi:
+https://github.com/rockchip-linux/kernel/blob/b4ef083dc0c3608e744deabb43dc6b781aadbe6e/arch/arm64/boot/dts/rockchip/rk3588s.dtsi
+
+Apply after the unmodified 109-patch rk3588-fwport series and rock5b-0001/0002
+on Linux v6.18.58. Retype only the existing Rock 5B core0 node; reuse its
+MMU and leave vepu121_1..3 and all other mainline media nodes untouched:
+https://github.com/gregkh/linux/blob/v6.18.58/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi
+
+The donor's cache-clear register is at core base + 0xc10, outside the
+mainline 0x800 codec resource. Map/reserve that one word separately rather
+than claiming the intervening MMU resource at +0x800. The software CCU
+supports exactly core0: no private domain assignment or unsafe multicore
+attachment. Reuse the common worker's core bitmap so failed admission
+returns the reservation, and its IRQ/timeout/fault quiescence before finish.
+
+Reject malformed requests instead of copying/clamping out of bounds, pin
+output through task imports, validate offsets and stream extents in u64,
+and ignore slice-only IRQs until frame completion. Do not advertise legacy
+client18 or H.264/VP8 support. Suppress unsafe per-device hot unbind.
+
+Host mock tests and subtree patch checks are not a kernel build or board
+JPEG encode validation; both remain required on the target baseline.
+---
+diff --git a/arch/arm64/boot/dts/rockchip/rk3588-rock-5b.dtsi b/arch/arm64/boot/dts/rockchip/rk3588-rock-5b.dtsi
+--- a/arch/arm64/boot/dts/rockchip/rk3588-rock-5b.dtsi
++++ b/arch/arm64/boot/dts/rockchip/rk3588-rock-5b.dtsi
+@@ -96,6 +96,41 @@
+  * rkvdec decoder below (both cores share taskqueue-node = <7>).
+  */
+ &mpp_srv {
++	status = "okay";
++};
++
++/* Retype core0 in place; map cache-clear separately to avoid its MMU window. */
++/ {
++	jpege_ccu: jpege-ccu {
++		compatible = "rockchip,vpu-jpege-ccu";
++		status = "okay";
++	};
++};
++
++&{/aliases} {
++	jpege0 = &vepu121_0;
++};
++
++&vepu121_0 {
++	compatible = "rockchip,vpu-jpege-core";
++	reg = <0x0 0xfdba0000 0x0 0x800>, <0x0 0xfdba0c10 0x0 0x4>;
++	reg-names = "regs", "cache-clear";
++	interrupt-names = "irq_jpege0";
++	clock-names = "aclk_vcodec", "hclk_vcodec";
++	rockchip,normal-rates = <594000000>, <0>;
++	assigned-clocks = <&cru ACLK_JPEG_ENCODER0>;
++	assigned-clock-rates = <594000000>;
++	resets = <&cru SRST_A_JPEG_ENCODER0>, <&cru SRST_H_JPEG_ENCODER0>;
++	reset-names = "video_a", "video_h";
++	rockchip,skip-pmu-idle-request;
++	rockchip,disable-auto-freq;
++	rockchip,srv = <&mpp_srv>;
++	rockchip,taskqueue-node = <2>;
++	rockchip,ccu = <&jpege_ccu>;
++	status = "okay";
++};
++
++&vepu121_0_mmu {
+ 	status = "okay";
+ };
+ 
+diff --git a/drivers/video/rockchip/mpp/Kconfig b/drivers/video/rockchip/mpp/Kconfig
+--- a/drivers/video/rockchip/mpp/Kconfig
++++ b/drivers/video/rockchip/mpp/Kconfig
+@@ -51,6 +51,15 @@
+ 	  When off, the donor's private ../drivers/devfreq/governor.h include is
+ 	  elided (it is absent from out-of-tree build trees).
+ 
++config ROCKCHIP_MPP_VEPU2_JPEG
++	bool "RK3588 VEPU2 JPEG encoder (core0)"
++	depends on ARM64
++	default n
++	help
++	  JPEG-only encoder backend for MPP client type 19. The software CCU
++	  intentionally admits core0 only; the other three JPEG cores remain
++	  available to mainline Hantro. No legacy H.264/VP8 VEPU2 support.
++
+ config ROCKCHIP_MPP_IEP2
+ 	bool "IEP2 image enhancement and deinterlacing"
+ 	depends on ARM64
+diff --git a/drivers/video/rockchip/mpp/Makefile b/drivers/video/rockchip/mpp/Makefile
+--- a/drivers/video/rockchip/mpp/Makefile
++++ b/drivers/video/rockchip/mpp/Makefile
+@@ -20,5 +20,6 @@
+ rk_vcodec-y := mpp_service.o mpp_common.o mpp_iommu.o
+ rk_vcodec-$(CONFIG_ROCKCHIP_MPP_RKVENC2) += mpp_rkvenc2.o
+ rk_vcodec-$(CONFIG_ROCKCHIP_MPP_RKVDEC2) += mpp_rkvdec2.o mpp_rkvdec2_link.o
++rk_vcodec-$(CONFIG_ROCKCHIP_MPP_VEPU2_JPEG) += mpp_vepu2_jpeg.o
+ rk_vcodec-$(CONFIG_ROCKCHIP_MPP_IEP2) += mpp_iep2.o
+ rk_vcodec-$(CONFIG_ROCKCHIP_MPP_AV1DEC) += mpp_av1dec.o
+diff --git a/drivers/video/rockchip/mpp/mpp_service.c b/drivers/video/rockchip/mpp/mpp_service.c
+--- a/drivers/video/rockchip/mpp/mpp_service.c
++++ b/drivers/video/rockchip/mpp/mpp_service.c
+@@ -33,7 +33,7 @@
+ #define HAS_VDPU1	IS_ENABLED(CONFIG_ROCKCHIP_MPP_VDPU1)
+ #define HAS_VEPU1	IS_ENABLED(CONFIG_ROCKCHIP_MPP_VEPU1)
+ #define HAS_VDPU2	IS_ENABLED(CONFIG_ROCKCHIP_MPP_VDPU2)
+-#define HAS_VEPU2	IS_ENABLED(CONFIG_ROCKCHIP_MPP_VEPU2)
++#define HAS_VEPU2	IS_ENABLED(CONFIG_ROCKCHIP_MPP_VEPU2_JPEG)
+ #define HAS_VEPU22	IS_ENABLED(CONFIG_ROCKCHIP_MPP_VEPU22)
+ #define HAS_IEP2	IS_ENABLED(CONFIG_ROCKCHIP_MPP_IEP2)
+ #define HAS_JPGDEC	IS_ENABLED(CONFIG_ROCKCHIP_MPP_JPGDEC)
+diff --git a/drivers/video/rockchip/mpp/mpp_vepu2_jpeg.c b/drivers/video/rockchip/mpp/mpp_vepu2_jpeg.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/video/rockchip/mpp/mpp_vepu2_jpeg.c
+@@ -0,0 +1,770 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/*
++ * Copyright (c) 2019 Fuzhou Rockchip Electronics Co., Ltd
++ * Authors: Alpha Lin, Randy Li, Ding Wei
++ *
++ * RK3588 JPEG-only forward port of mpp_vepu2.c from rockchip-linux/kernel
++ * b4ef083dc0c3608e744deabb43dc6b781aadbe6e. One core, software CCU;
++ * no legacy VEPU2 codecs, PX30 hacks or BSP-private IOMMU domain replacement.
++ */
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of_device.h>
++#include <linux/of_platform.h>
++#include <linux/pm_runtime.h>
++#include <linux/proc_fs.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++#include <soc/rockchip/rockchip_iommu.h>
++
++#include "mpp_debug.h"
++#include "mpp_common.h"
++#include "mpp_iommu.h"
++
++#define VEPU2_REG_NUM                  184
++#define VEPU2_REG_ENC_EN                0x19c
++#define VEPU2_REG_ENC_EN_INDEX          103
++#define VEPU2_ENC_START                 BIT(0)
++#define VEPU2_GET_FORMAT(x)             (((x) >> 4) & 0x3)
++#define VEPU2_FORMAT_MASK               0x30
++#define VEPU2_FMT_JPEGE                 2
++#define VEPU2_REG_INT                   0x1b4
++#define VEPU2_REG_INT_INDEX             109
++#define VEPU2_INT_CLEAR                 BIT(9)
++#define VEPU2_IRQ_DIS                   BIT(8)
++#define VEPU2_INT_TIMEOUT               BIT(6)
++#define VEPU2_INT_BUF_FULL              BIT(5)
++#define VEPU2_INT_BUS_ERROR             BIT(4)
++#define VEPU2_INT_RDY                   BIT(1)
++#define VEPU2_INT_RAW                   BIT(0)
++#define VEPU2_ERROR_MASK                (VEPU2_INT_TIMEOUT | VEPU2_INT_BUF_FULL | \
++                                        VEPU2_INT_BUS_ERROR)
++#define VEPU2_REG_STRM_INDEX            53
++#define VEPU2_REG_OUT_INDEX             77
++#define VEPU2_REG_CLR_CACHE_BASE        0xc10
++
++struct vepu_jpeg_task {
++	struct mpp_task mpp_task;
++	u32 reg[VEPU2_REG_NUM];
++	struct reg_offset_info off_inf;
++	u32 w_req_cnt, r_req_cnt;
++	struct mpp_request w_reqs[MPP_MAX_MSG_NUM];
++	struct mpp_request r_reqs[MPP_MAX_MSG_NUM];
++	/* Borrowed from this task's imported region, never an unpinned fd lookup. */
++	struct mpp_dma_buffer *bs_buf;
++	u32 offset_bs, capacity;
++};
++
++struct vepu_jpeg_ccu {
++	spinlock_t lock;
++	struct mpp_dev *core;
++};
++
++struct vepu_jpeg_dev {
++	struct mpp_dev mpp;
++	struct mpp_clk_info aclk, hclk;
++	struct reset_control *rst_a, *rst_h;
++	int reset_error;
++	struct vepu_jpeg_ccu *ccu;
++	void __iomem *cache_clear;
++#ifdef CONFIG_ROCKCHIP_MPP_PROC_FS
++	struct proc_dir_entry *procfs;
++#endif
++};
++
++#define to_jpeg_task(t) container_of(t, struct vepu_jpeg_task, mpp_task)
++#define to_jpeg_dev(m) container_of(m, struct vepu_jpeg_dev, mpp)
++
++static struct mpp_hw_info vepu_jpeg_hw_info = {
++	.reg_num = VEPU2_REG_NUM,
++	.reg_id = -1,
++	.reg_start = 0,
++	.reg_end = VEPU2_REG_NUM - 1,
++	.reg_en = VEPU2_REG_ENC_EN_INDEX,
++};
++
++/* Verbatim donor JPEG translation table; not the VP8/H.264 tables. */
++static const u16 vepu_jpeg_fds[] = { 48, 49, 50, 56, 57, 63, 64, 77, 78, 81 };
++static struct mpp_trans_info vepu_jpeg_trans[] = {
++	[VEPU2_FMT_JPEGE] = {
++		.count = ARRAY_SIZE(vepu_jpeg_fds),
++		.table = vepu_jpeg_fds,
++	},
++};
++
++static int vepu_jpeg_check_req(const struct mpp_request *req)
++{
++	/* Strict byte window (including the last register), never silently clamp. */
++	if ((req->offset | req->size) & (sizeof(u32) - 1))
++		return -EINVAL;
++	if (req->offset > VEPU2_REG_NUM * sizeof(u32) ||
++	    req->size > VEPU2_REG_NUM * sizeof(u32) - req->offset)
++		return -EINVAL;
++	return 0;
++}
++
++static int vepu_jpeg_extract(struct vepu_jpeg_task *task,
++			     struct mpp_task_msgs *msgs)
++{
++	u32 i;
++	int ret;
++
++	if (msgs->req_cnt > MPP_MAX_MSG_NUM)
++		return -EINVAL;
++	for (i = 0; i < msgs->req_cnt; i++) {
++		struct mpp_request *req = &msgs->reqs[i];
++
++		switch (req->cmd) {
++		case MPP_CMD_SET_REG_WRITE:
++		case MPP_CMD_SET_REG_READ:
++			ret = vepu_jpeg_check_req(req);
++			if (ret)
++				return ret;
++			if (req->cmd == MPP_CMD_SET_REG_WRITE) {
++				if (task->w_req_cnt || req->offset ||
++				    req->size != sizeof(task->reg))
++					return -EINVAL;
++				if (copy_from_user((u8 *)task->reg + req->offset,
++						   req->data, req->size))
++					return -EFAULT;
++				task->w_reqs[task->w_req_cnt++] = *req;
++			} else {
++				if (!req->size)
++					break;
++				if (task->r_req_cnt >= ARRAY_SIZE(task->r_reqs))
++					return -EINVAL;
++				task->r_reqs[task->r_req_cnt++] = *req;
++			}
++			break;
++		case MPP_CMD_SET_REG_ADDR_OFFSET:
++			ret = mpp_extract_reg_offset_info(&task->off_inf, req);
++			if (ret)
++				return ret;
++			break;
++		default:
++			return -EINVAL;
++		}
++	}
++	for (i = 0; i < task->off_inf.cnt; i++)
++		if (task->off_inf.elem[i].index >= VEPU2_REG_NUM)
++			return -EINVAL;
++	if (!task->w_req_cnt ||
++	    VEPU2_GET_FORMAT(task->reg[VEPU2_REG_ENC_EN_INDEX]) != VEPU2_FMT_JPEGE)
++		return -EINVAL;
++	return 0;
++}
++
++static int vepu_jpeg_dma_extent(u64 iova, u64 len, u64 offset, u64 size)
++{
++	if (!len || len > U32_MAX || offset >= len || size > len - offset ||
++	    iova > U32_MAX || offset > U32_MAX - iova ||
++	    size > (u64)U32_MAX + 1 - iova - offset)
++		return -EINVAL;
++	return 0;
++}
++
++static int vepu_jpeg_input_extents(const u32 *reg, u64 size[3], u32 *active)
++{
++	u32 width = ((reg[103] >> 8) & 0xfff) * 16;
++	u32 rows = ((reg[103] >> 20) & 0xfff) * 16;
++	u32 x_fill = ((reg[60] >> 4) & 3) * 4;
++	u32 y_fill = reg[60] & 15;
++	u32 fmt = (reg[74] >> 4) & 15;
++	u32 rotation = (reg[74] >> 2) & 3;
++	u32 stride = reg[61];
++
++	if (!width || !rows || fmt > 8 || rotation > 2 ||
++	    !stride || stride >= BIT(15) || (stride & 7))
++		return -EINVAL;
++	width -= x_fill;
++	rows -= y_fill;
++	if (rotation) {
++		u32 tmp = width;
++
++		width = rows;
++		rows = tmp;
++	}
++	if (stride < width)
++		return -EINVAL;
++	/* Require final-row tail room after crop offsets; round odd chroma rows up. */
++	size[0] = (u64)stride * rows;
++	if (fmt <= 1) {
++		size[1] = (u64)(fmt ? stride : stride / 2) * ((rows + 1) / 2);
++		size[2] = size[1];
++		*active = fmt ? BIT(0) | BIT(1) : BIT(0) | BIT(1) | BIT(2);
++	} else {
++		size[0] *= fmt <= 6 ? 2 : 4;
++		/* HAL supplies the same fd for unused packed U/V: bound it too. */
++		size[1] = size[2] = size[0];
++		*active = BIT(0);
++	}
++	return 0;
++}
++
++static int vepu_jpeg_translate(struct mpp_session *session,
++			       struct vepu_jpeg_task *task)
++{
++	struct mpp_task *mt = &task->mpp_task;
++	u32 raw[VEPU2_REG_NUM];
++	u64 input_size[3];
++	u32 i, active;
++	int ret;
++
++	/* Raw IOVAs cannot provide the output lifetime/extent contract. */
++	if (session->msg_flags & MPP_FLAGS_REG_FD_NO_TRANS)
++		return -EINVAL;
++	memcpy(raw, task->reg, sizeof(raw));
++	for (i = 0; i < ARRAY_SIZE(vepu_jpeg_fds); i++) {
++		u32 index = vepu_jpeg_fds[i];
++
++		if (index != 48 && index != 49 && index != 50 &&
++		    index != VEPU2_REG_OUT_INDEX && raw[index])
++			return -EINVAL;
++	}
++	ret = mpp_translate_reg_address(session, mt, VEPU2_FMT_JPEGE,
++					task->reg, ARRAY_SIZE(task->reg), &task->off_inf);
++	if (ret)
++		return ret;
++	/* Validate additions in u64 before the common ABI's u32 additions. */
++	for (i = 0; i < ARRAY_SIZE(task->reg); i++) {
++		u64 offset = 0;
++		u32 j;
++
++		for (j = 0; j < task->off_inf.cnt; j++)
++			if (task->off_inf.elem[j].index == i)
++				offset += task->off_inf.elem[j].offset;
++		if (offset > U32_MAX - task->reg[i])
++			return -EINVAL;
++	}
++	ret = mpp_translate_reg_offset_info(mt, &task->off_inf,
++					   task->reg, ARRAY_SIZE(task->reg));
++	if (ret)
++		return ret;
++	/* Offset/custom-table processing must not switch this JPEG-only engine. */
++	if (VEPU2_GET_FORMAT(task->reg[VEPU2_REG_ENC_EN_INDEX]) != VEPU2_FMT_JPEGE)
++		return -EINVAL;
++	ret = vepu_jpeg_input_extents(task->reg, input_size, &active);
++	if (ret)
++		return ret;
++	/* Validate the capacity actually programmed, including any user addition. */
++	task->capacity = task->reg[VEPU2_REG_STRM_INDEX]; /* input: bytes; result: bits */
++	for (i = 0; i < ARRAY_SIZE(vepu_jpeg_fds); i++) {
++		u32 index = vepu_jpeg_fds[i];
++		u32 fd = (session->msg_flags & MPP_FLAGS_REG_NO_OFFSET) ?
++			 raw[index] : raw[index] & 0x3ff;
++		bool imported = false;
++		u32 j;
++
++		if (index != 48 && index != 49 && index != 50 &&
++		    index != VEPU2_REG_OUT_INDEX) {
++			if (task->reg[index])
++				return -EINVAL;
++			continue;
++		}
++		/* Zero/omitted fds must never reuse a previous task's DMA address. */
++		if (!fd) {
++			if (task->reg[index] || index == VEPU2_REG_OUT_INDEX ||
++			    (index >= 48 && index <= 50 && (active & BIT(index - 48))))
++				return -EINVAL;
++			continue;
++		}
++		for (j = 0; j < mt->mem_count; j++)
++			if (mt->mem_regions[j].reg_idx == index &&
++			    mt->mem_regions[j].fd == fd && mt->mem_regions[j].hdl)
++				imported = true;
++		/* A custom session table must not omit a live JPEG DMA register. */
++		if (!imported)
++			return -EINVAL;
++	}
++	for (i = 0; i < mt->mem_count; i++) {
++		struct mpp_mem_region *mem = &mt->mem_regions[i];
++		u32 index = mem->reg_idx;
++		u64 offset, size;
++		u32 j;
++
++		if (index != VEPU2_REG_OUT_INDEX && (index < 48 || index > 50))
++			return -EINVAL;
++		if (!mem->hdl)
++			return -EINVAL;
++		offset = (session->msg_flags & MPP_FLAGS_REG_NO_OFFSET) ?
++			 0 : raw[index] >> 10;
++		size = index == VEPU2_REG_OUT_INDEX ? task->capacity : input_size[index - 48];
++		for (j = 0; j < task->off_inf.cnt; j++)
++			if (task->off_inf.elem[j].index == index)
++				offset += task->off_inf.elem[j].offset;
++		ret = vepu_jpeg_dma_extent(mem->iova, mem->len, offset, size);
++		if (ret || task->reg[index] != mem->iova + offset)
++			return -EINVAL;
++		if (index == VEPU2_REG_OUT_INDEX) {
++			task->bs_buf = mem->hdl;
++			task->offset_bs = offset;
++		}
++	}
++	if (!task->bs_buf || !task->capacity)
++		return -EINVAL;
++	return 0;
++}
++
++static void *vepu_jpeg_alloc_task(struct mpp_session *session,
++				 struct mpp_task_msgs *msgs)
++{
++	struct vepu_jpeg_task *task;
++	struct mpp_task *mt;
++
++	task = kzalloc(sizeof(*task), GFP_KERNEL);
++	if (!task)
++		return NULL;
++	mt = &task->mpp_task;
++	mpp_task_init(session, mt);
++	mt->hw_info = session->mpp->var->hw_info;
++	mt->reg = task->reg;
++	if (vepu_jpeg_extract(task, msgs) || vepu_jpeg_translate(session, task)) {
++		mpp_task_finalize(session, mt);
++		kfree(task);
++		return NULL;
++	}
++	return mt;
++}
++
++static void *vepu_jpeg_prepare(struct mpp_dev *mpp, struct mpp_task *task)
++{
++	unsigned long flags;
++
++	/* Use the common core_idle bitmap: failed run() returns this claim too. */
++	spin_lock_irqsave(&mpp->queue->running_lock, flags);
++	if (mpp->disable || !test_bit(mpp->core_id, &mpp->queue->core_idle)) {
++		task = NULL;
++	} else {
++		clear_bit(mpp->core_id, &mpp->queue->core_idle);
++		task->mpp = mpp;
++		task->core_id = mpp->core_id;
++	}
++	spin_unlock_irqrestore(&mpp->queue->running_lock, flags);
++	return task;
++}
++
++static int vepu_jpeg_run(struct mpp_dev *mpp, struct mpp_task *mt)
++{
++	struct vepu_jpeg_task *task = to_jpeg_task(mt);
++	struct vepu_jpeg_dev *enc = to_jpeg_dev(mpp);
++	u32 i, timing_en = mpp->srv->timing_en;
++
++	/* The common reset wrapper ignores hw_ops->reset's return value. */
++	if (enc->reset_error)
++		return enc->reset_error;
++	/* Task imports pin the buffers through finish(), including session close. */
++	for (i = 0; i < mt->mem_count; i++) {
++		struct mpp_mem_region *mem = &mt->mem_regions[i];
++
++		mpp_dma_buf_sync(mem->hdl, 0, mem->len, DMA_TO_DEVICE, false);
++	}
++	writel_relaxed(1, enc->cache_clear);
++	/* Donor ordering: encoder format, other registers, TLB, barrier, START. */
++	mpp_write_relaxed(mpp, VEPU2_REG_ENC_EN,
++			  task->reg[VEPU2_REG_ENC_EN_INDEX] & VEPU2_FORMAT_MASK);
++	mpp_write(mpp, VEPU2_REG_INT, VEPU2_INT_CLEAR);
++	task->reg[VEPU2_REG_INT_INDEX] &= ~(VEPU2_IRQ_DIS | VEPU2_INT_RAW | VEPU2_INT_CLEAR);
++	mpp_write_req(mpp, task->reg, 0, VEPU2_REG_NUM, VEPU2_REG_ENC_EN_INDEX);
++	mpp_iommu_flush_tlb(mpp->iommu_info);
++	/* Common mpp_task_run already publishes cur_task with IRQs masked. */
++	mpp_task_run_begin(mt, timing_en, MPP_WORK_TIMEOUT_DELAY);
++	wmb();
++	mpp_write(mpp, VEPU2_REG_ENC_EN,
++		  task->reg[VEPU2_REG_ENC_EN_INDEX] | VEPU2_ENC_START);
++	mpp_task_run_end(mt, timing_en);
++	return 0;
++}
++
++static int vepu_jpeg_irq(struct mpp_dev *mpp)
++{
++	u32 status = mpp_read(mpp, VEPU2_REG_INT);
++
++	if (!(status & VEPU2_INT_RAW))
++		return IRQ_NONE;
++	mpp_write(mpp, VEPU2_REG_INT, 0);
++	/* A slice interrupt is not frame completion; don't free its DMA buffers. */
++	if (!(status & (VEPU2_INT_RDY | VEPU2_ERROR_MASK)))
++		return IRQ_HANDLED;
++	mpp->irq_status = status;
++	return IRQ_WAKE_THREAD;
++}
++
++static int vepu_jpeg_isr(struct mpp_dev *mpp)
++{
++	struct mpp_task *mt;
++	unsigned long flags;
++
++	/* Called by the common worker, after IRQ/timeout/fault quiescence. */
++	spin_lock_irqsave(&mpp->queue->running_lock, flags);
++	mt = mpp->cur_task;
++	mpp->cur_task = NULL;
++	set_bit(mpp->core_id, &mpp->queue->core_idle);
++	spin_unlock_irqrestore(&mpp->queue->running_lock, flags);
++	if (!mt)
++		return IRQ_HANDLED;
++	mpp_time_diff(mt);
++	mt->irq_status = mpp->irq_status;
++	if (test_bit(TASK_STATE_ABORT, &mt->state) ||
++	    !(mt->irq_status & VEPU2_INT_RDY) || (mt->irq_status & VEPU2_ERROR_MASK)) {
++		set_bit(TASK_STATE_ABORT, &mt->state);
++		atomic_inc(&mpp->reset_request);
++	}
++	/* This may drop the last task reference: no task access after it. */
++	mpp_task_finish(mt->session, mt);
++	return IRQ_HANDLED;
++}
++
++static int vepu_jpeg_finish(struct mpp_dev *mpp, struct mpp_task *mt)
++{
++	struct vepu_jpeg_task *task = to_jpeg_task(mt);
++	u32 i, bytes;
++
++	for (i = 0; i < task->r_req_cnt; i++) {
++		struct mpp_request *req = &task->r_reqs[i];
++		u32 start = req->offset / sizeof(u32);
++		u32 end = start + req->size / sizeof(u32);
++
++		mpp_read_req(mpp, task->reg, start, end);
++	}
++	/* Always sample result length, not a possibly unrequested input capacity. */
++	task->reg[VEPU2_REG_STRM_INDEX] = mpp_read(mpp, VEPU2_REG_STRM_INDEX * sizeof(u32));
++	task->reg[VEPU2_REG_INT_INDEX] = mt->irq_status;
++	if (test_bit(TASK_STATE_ABORT, &mt->state))
++		return -EIO;
++	bytes = DIV_ROUND_UP_ULL((u64)task->reg[VEPU2_REG_STRM_INDEX], 8);
++	if (bytes > task->capacity ||
++	    vepu_jpeg_dma_extent(0, task->bs_buf->size, task->offset_bs, bytes))
++		return -EIO;
++	mpp_dma_buf_sync(task->bs_buf, 0, task->offset_bs + bytes, DMA_FROM_DEVICE, true);
++	return 0;
++}
++
++static int vepu_jpeg_result(struct mpp_dev *mpp, struct mpp_task *mt,
++			    struct mpp_task_msgs *msgs)
++{
++	struct vepu_jpeg_task *task = to_jpeg_task(mt);
++	u32 i;
++
++	for (i = 0; i < task->r_req_cnt; i++) {
++		struct mpp_request *req = &task->r_reqs[i];
++
++		if (vepu_jpeg_check_req(req))
++			return -EINVAL;
++		if (copy_to_user(req->data, (u8 *)task->reg + req->offset, req->size))
++			return -EFAULT;
++	}
++	return 0;
++}
++
++static int vepu_jpeg_free_task(struct mpp_session *session, struct mpp_task *mt)
++{
++	struct vepu_jpeg_task *task = to_jpeg_task(mt);
++
++	mpp_task_finalize(session, mt);
++	kfree(task);
++	return 0;
++}
++
++static int vepu_jpeg_init(struct mpp_dev *mpp)
++{
++	struct vepu_jpeg_dev *enc = to_jpeg_dev(mpp);
++	int ret;
++
++	mpp->grf_info = &mpp->srv->grf_infos[MPP_DRIVER_VEPU2];
++	ret = mpp_get_clk_info(mpp, &enc->aclk, "aclk_vcodec");
++	if (ret)
++		return ret;
++	ret = mpp_get_clk_info(mpp, &enc->hclk, "hclk_vcodec");
++	if (ret)
++		return ret;
++	mpp_set_clk_info_rate_hz(&enc->aclk, CLK_MODE_DEFAULT, 300 * MHZ);
++	enc->rst_a = mpp_reset_control_get(mpp, RST_TYPE_A, "video_a");
++	if (IS_ERR_OR_NULL(enc->rst_a))
++		return enc->rst_a ? PTR_ERR(enc->rst_a) : -ENODEV;
++	enc->rst_h = mpp_reset_control_get(mpp, RST_TYPE_H, "video_h");
++	if (IS_ERR_OR_NULL(enc->rst_h))
++		return enc->rst_h ? PTR_ERR(enc->rst_h) : -ENODEV;
++	return 0;
++}
++
++static int vepu_jpeg_clk_on(struct mpp_dev *mpp)
++{
++	struct vepu_jpeg_dev *enc = to_jpeg_dev(mpp);
++	int ret;
++
++	ret = clk_prepare_enable(enc->aclk.clk);
++	if (ret)
++		return ret;
++	ret = clk_prepare_enable(enc->hclk.clk);
++	if (ret)
++		clk_disable_unprepare(enc->aclk.clk);
++	return ret;
++}
++
++static int vepu_jpeg_clk_off(struct mpp_dev *mpp)
++{
++	struct vepu_jpeg_dev *enc = to_jpeg_dev(mpp);
++
++	clk_disable_unprepare(enc->hclk.clk);
++	clk_disable_unprepare(enc->aclk.clk);
++	return 0;
++}
++
++static int vepu_jpeg_reset(struct mpp_dev *mpp)
++{
++	struct vepu_jpeg_dev *enc = to_jpeg_dev(mpp);
++	int ret, err;
++
++	mpp_write(mpp, VEPU2_REG_ENC_EN, 0);
++	udelay(5);
++	ret = mpp_safe_reset(enc->rst_a);
++	err = mpp_safe_reset(enc->rst_h);
++	if (!ret)
++		ret = err;
++	udelay(5);
++	err = mpp_safe_unreset(enc->rst_a);
++	if (!ret)
++		ret = err;
++	err = mpp_safe_unreset(enc->rst_h);
++	if (!ret)
++		ret = err;
++	mpp_write(mpp, VEPU2_REG_INT, VEPU2_INT_CLEAR);
++	/* Do not start another DMA task after an unsuccessful hardware reset. */
++	enc->reset_error = ret;
++	if (ret)
++		dev_err(mpp->dev, "JPEG reset failed: %d\n", ret);
++	return ret;
++}
++
++static int vepu_jpeg_fault(struct iommu_domain *domain, struct device *dev,
++			    unsigned long iova, int status, void *arg)
++{
++	struct mpp_dev *mpp = arg;
++	struct mpp_task *mt;
++	unsigned long flags;
++
++	rockchip_iommu_mask_irq(mpp->dev);
++	spin_lock_irqsave(&mpp->queue->running_lock, flags);
++	mt = mpp->cur_task;
++	if (mt)
++		set_bit(TASK_STATE_ABORT, &mt->state);
++	spin_unlock_irqrestore(&mpp->queue->running_lock, flags);
++	/* Timeout owns recovery; no task dereference outside the ownership lock. */
++	dev_err_ratelimited(dev, "JPEG IOMMU fault %lx status %x\n", iova, status);
++	return 0;
++}
++
++static struct mpp_hw_ops vepu_jpeg_hw_ops = {
++	.init = vepu_jpeg_init,
++	.clk_on = vepu_jpeg_clk_on,
++	.clk_off = vepu_jpeg_clk_off,
++	.reset = vepu_jpeg_reset,
++};
++static struct mpp_dev_ops vepu_jpeg_dev_ops = {
++	.alloc_task = vepu_jpeg_alloc_task,
++	.prepare = vepu_jpeg_prepare,
++	.run = vepu_jpeg_run,
++	.irq = vepu_jpeg_irq,
++	.isr = vepu_jpeg_isr,
++	.finish = vepu_jpeg_finish,
++	.result = vepu_jpeg_result,
++	.free_task = vepu_jpeg_free_task,
++};
++static const struct mpp_dev_var vepu_jpeg_data = {
++	.device_type = MPP_DEVICE_VEPU2_JPEG,
++	.hw_info = &vepu_jpeg_hw_info,
++	.trans_info = vepu_jpeg_trans,
++	.trans_count = ARRAY_SIZE(vepu_jpeg_trans),
++	.hw_ops = &vepu_jpeg_hw_ops,
++	.dev_ops = &vepu_jpeg_dev_ops,
++};
++static const struct of_device_id vepu_jpeg_match[] = {
++	{ .compatible = "rockchip,vpu-jpege-core", .data = &vepu_jpeg_data },
++	{ .compatible = "rockchip,vpu-jpege-ccu" },
++	{ }
++};
++
++static int vepu_jpeg_attach_ccu(struct vepu_jpeg_dev *enc)
++{
++	struct device *dev = enc->mpp.dev;
++	struct device_node *np;
++	struct platform_device *pdev;
++	struct vepu_jpeg_ccu *ccu;
++	unsigned long flags;
++	int ret = 0;
++
++	np = of_parse_phandle(dev->of_node, "rockchip,ccu", 0);
++	if (!np)
++		return -ENODEV;
++	if (!of_device_is_available(np) ||
++	    !of_device_is_compatible(np, "rockchip,vpu-jpege-ccu")) {
++		of_node_put(np);
++		return -ENODEV;
++	}
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!pdev)
++		return -EPROBE_DEFER;
++	ccu = platform_get_drvdata(pdev);
++	if (!ccu || !device_is_bound(&pdev->dev)) {
++		ret = -EPROBE_DEFER;
++		goto put;
++	}
++	if (!device_link_add(dev, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
++		ret = -ENOMEM;
++		goto put;
++	}
++	spin_lock_irqsave(&ccu->lock, flags);
++	if (ccu->core)
++		ret = -EBUSY;
++	else {
++		ccu->core = &enc->mpp;
++		enc->ccu = ccu;
++	}
++	spin_unlock_irqrestore(&ccu->lock, flags);
++put:
++	platform_device_put(pdev);
++	return ret;
++}
++
++static void vepu_jpeg_detach_ccu(struct vepu_jpeg_dev *enc)
++{
++	unsigned long flags;
++
++	if (!enc->ccu)
++		return;
++	spin_lock_irqsave(&enc->ccu->lock, flags);
++	if (enc->ccu->core == &enc->mpp)
++		enc->ccu->core = NULL;
++	spin_unlock_irqrestore(&enc->ccu->lock, flags);
++	enc->ccu = NULL;
++}
++
++static int vepu_jpeg_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct vepu_jpeg_dev *enc;
++	struct mpp_dev *mpp;
++	struct resource *res;
++	int ret;
++
++	if (of_device_is_compatible(dev->of_node, "rockchip,vpu-jpege-ccu")) {
++		struct vepu_jpeg_ccu *ccu = devm_kzalloc(dev, sizeof(*ccu), GFP_KERNEL);
++
++		if (!ccu)
++			return -ENOMEM;
++		spin_lock_init(&ccu->lock);
++		platform_set_drvdata(pdev, ccu);
++		return 0;
++	}
++	enc = devm_kzalloc(dev, sizeof(*enc), GFP_KERNEL);
++	if (!enc)
++		return -ENOMEM;
++	mpp = &enc->mpp;
++	mpp->var = of_device_get_match_data(dev);
++	if (!mpp->var)
++		return -ENODEV;
++	/* Only core0: other three mainline JPEG instances retain their ownership. */
++	mpp->core_id = of_alias_get_id(dev->of_node, "jpege");
++	if (mpp->core_id != 0)
++		return -EINVAL;
++	platform_set_drvdata(pdev, mpp);
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res || resource_size(res) < VEPU2_REG_NUM * sizeof(u32))
++		return -EINVAL;
++	/* Unlike the BSP shared-codec mapping, this window has exactly one owner. */
++	if (!devm_request_mem_region(dev, res->start, resource_size(res), dev_name(dev)))
++		return -EBUSY;
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++	if (!res || res->start != platform_get_resource(pdev, IORESOURCE_MEM, 0)->start +
++				 VEPU2_REG_CLR_CACHE_BASE || resource_size(res) != sizeof(u32))
++		return -EINVAL;
++	enc->cache_clear = devm_ioremap_resource(dev, res);
++	if (IS_ERR(enc->cache_clear))
++		return PTR_ERR(enc->cache_clear);
++	ret = mpp_dev_probe(mpp, pdev);
++	if (ret)
++		return ret;
++	ret = vepu_jpeg_attach_ccu(enc);
++	if (ret)
++		goto remove;
++	mpp->fault_handler = vepu_jpeg_fault;
++	ret = devm_request_irq(dev, mpp->irq, mpp_dev_irq, IRQF_SHARED, dev_name(dev), mpp);
++	if (ret)
++		goto detach;
++	mpp->session_max_buffers = 20;
++#ifdef CONFIG_ROCKCHIP_MPP_PROC_FS
++	if (mpp->srv->procfs) {
++		enc->procfs = proc_mkdir("jpege0", mpp->srv->procfs);
++		if (enc->procfs)
++			mpp_procfs_create_common(enc->procfs, mpp);
++	}
++#endif
++	/* Publish client19 only after all resources and the interrupt are ready. */
++	mpp_dev_register_srv(mpp, mpp->srv);
++	return 0;
++detach:
++	vepu_jpeg_detach_ccu(enc);
++remove:
++	mpp_dev_remove(mpp);
++	return ret;
++}
++
++static void vepu_jpeg_remove(struct platform_device *pdev)
++{
++	struct mpp_dev *mpp;
++	struct vepu_jpeg_dev *enc;
++
++	if (of_device_is_compatible(pdev->dev.of_node, "rockchip,vpu-jpege-ccu"))
++		return;
++	mpp = platform_get_drvdata(pdev);
++	enc = to_jpeg_dev(mpp);
++	/* Per-device hot unbind is suppressed; service teardown drains its worker. */
++	clear_bit(MPP_DEVICE_VEPU2_JPEG, &mpp->srv->hw_support);
++	mpp->srv->sub_devices[MPP_DEVICE_VEPU2_JPEG] = NULL;
++#ifdef CONFIG_ROCKCHIP_MPP_PROC_FS
++	proc_remove(enc->procfs);
++#endif
++	devm_free_irq(&pdev->dev, mpp->irq, mpp);
++	mpp_dev_remove(mpp);
++	vepu_jpeg_detach_ccu(enc);
++}
++
++static void vepu_jpeg_shutdown(struct platform_device *pdev)
++{
++	if (!of_device_is_compatible(pdev->dev.of_node, "rockchip,vpu-jpege-ccu"))
++		mpp_dev_shutdown(pdev);
++}
++
++static int __maybe_unused vepu_jpeg_runtime_suspend(struct device *dev)
++{
++	/* CCU drvdata is not an mpp_dev; never pass it to common runtime PM. */
++	if (!of_device_is_compatible(dev->of_node, "rockchip,vpu-jpege-ccu"))
++		mpp_dev_load_clear(dev_get_drvdata(dev));
++	return 0;
++}
++
++static int __maybe_unused vepu_jpeg_runtime_resume(struct device *dev)
++{
++	return 0;
++}
++
++static const struct dev_pm_ops vepu_jpeg_pm_ops = {
++	SET_RUNTIME_PM_OPS(vepu_jpeg_runtime_suspend, vepu_jpeg_runtime_resume, NULL)
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
++};
++
++/* Existing MPP_DRIVER_VEPU2 registration slot, but only real client19 support. */
++struct platform_driver rockchip_vepu2_driver = {
++	.probe = vepu_jpeg_probe,
++	.remove = vepu_jpeg_remove,
++	.shutdown = vepu_jpeg_shutdown,
++	.driver = {
++		.name = "mpp_vepu2_jpeg",
++		.of_match_table = vepu_jpeg_match,
++		.pm = &vepu_jpeg_pm_ops,
++		.suppress_bind_attrs = true,
++	},
++};

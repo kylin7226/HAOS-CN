@@ -1,0 +1,3 @@
+#!/usr/bin/with-contenv bashio
+export PYTHONMALLOC="${PYTHONMALLOC:-mimalloc}"
+exec python3 /rock5b/bootstrap.py

@@ -1,0 +1,22 @@
+################################################################################
+#
+# haos-manager-idna
+#
+################################################################################
+
+HAOS_MANAGER_IDNA_VERSION = 3.10
+HAOS_MANAGER_IDNA_SOURCE = idna-$(HAOS_MANAGER_IDNA_VERSION).tar.gz
+HAOS_MANAGER_IDNA_SITE = https://files.pythonhosted.org/packages/f1/70/7703c29685631f5a7590aa73f1f1d3fa9a380e654b86af429e0934a32f7d
+HAOS_MANAGER_IDNA_SETUP_TYPE = flit
+HAOS_MANAGER_IDNA_LICENSE = BSD-3-Clause
+HAOS_MANAGER_IDNA_LICENSE_FILES = LICENSE.md
+HAOS_MANAGER_IDNA_ENV = PIP_NO_INDEX=1
+HAOS_MANAGER_IDNA_INSTALL_STAGING = NO
+HAOS_MANAGER_IDNA_PRE_BUILD_HOOKS += HAOS_MANAGER_PYTHON_CHECK_VERSION
+HAOS_MANAGER_IDNA_POST_BUILD_HOOKS += HAOS_MANAGER_PYTHON_CHECK_WHEEL
+
+define HAOS_MANAGER_IDNA_INSTALL_TARGET_CMDS
+	$(HAOS_MANAGER_PYTHON_INSTALL)
+endef
+
+$(eval $(python-package))

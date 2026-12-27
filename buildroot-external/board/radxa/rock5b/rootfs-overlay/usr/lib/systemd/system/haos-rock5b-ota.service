@@ -1,0 +1,15 @@
+[Unit]
+Description=Rock 5B verified OS update service
+Wants=docker.service network-online.target
+After=docker.service network-online.target
+RequiresMountsFor=/mnt/data
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/lib/haos-rock5b-update/server.py
+Restart=always
+RestartSec=5s
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

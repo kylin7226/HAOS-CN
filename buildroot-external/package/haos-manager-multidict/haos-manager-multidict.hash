@@ -1,0 +1,4 @@
+# Exact release sdist downloaded; SHA256 agrees with PyPI.
+sha256  c6e99d9a65ca282e578dfea819cfa9c0a62b2499d8677392e09feaf305e9e6f5  multidict-6.7.0.tar.gz
+# License read and hashed from that sdist.
+sha256  93d11a968e2f0f36373c40811ff6d20e173f58c3cab5884cd6617bbfd795492a  LICENSE
