@@ -1,0 +1,32 @@
+name: Rock 5B dev 19 image build
+
+# Full dev-channel image for the 19.0 dev branch, built against official HAOS dev.
+# Reuses the shared image pipeline (full regression, manager rootfs audit,
+# deferred RAUC signing) via a local workflow_call so the build always matches
+# this branch's commit. Dev publishes only the rock5b-dev prerelease channel tag
+# and a dated history tag; it never touches stable revision tags or the
+# rock5b-ota.json index.
+on:
+  push:
+    branches: [rock5b-dev-19]
+    paths:
+      - 'buildroot-external/**'
+      - '.github/workflows/rock5b-dev-19-build.yml'
+      - '.github/workflows/rock5b-image-build.yml'
+      - '.github/scripts/**'
+      - '.github/tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  image:
+    if: github.repository == 'kylin7226/HAOS-CN'
+    uses: ./.github/workflows/rock5b-image-build.yml
+    with:
+      channel: dev
+      stage: full
+      upstream_ref: dev
+      overlay_ref: ${{ github.sha }}
+    secrets: inherit
