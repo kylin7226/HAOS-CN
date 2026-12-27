@@ -76,6 +76,7 @@ class LiveSSH:
     """Production SSH transactions against the real HAOS Dropbear and overlay paths."""
 
     TTL = 300
+    PREVIEW_TTL = 120
 
     def __init__(self, store: Store, clock=time.monotonic,
                  authorized_keys: Path = AUTHORIZED_KEYS, boot_config: Path = BOOT_CONFIG,
@@ -329,10 +330,13 @@ class LiveSSH:
     def _view(self, transaction):
         if transaction is None:
             return None
-        return {"id": transaction["id"], "phase": transaction["phase"],
+        view = {"id": transaction["id"], "phase": transaction["phase"],
                 "remaining_seconds": max(0, math.ceil(transaction["deadline"] - self.clock())) if transaction["phase"] in LIVE_PHASES else 0,
                 "old_port": transaction["old"]["committed"]["port"], "new_port": transaction["candidate"]["port"],
                 "restored": transaction.get("restored"), "reason": transaction.get("reason", "")}
+        if transaction["phase"] in LIVE_PHASES:
+            view["step"], view["steps"] = self._steps(transaction)
+        return view
 
     def snapshot(self):
         with self.lock():
@@ -400,11 +404,11 @@ class LiveSSH:
             if len(self.previews) >= 8:
                 raise Rejected("SSH preview limit exceeded")
             token = secrets.token_urlsafe(32)
-            self.previews[token] = {"expires": now + 30, "revision": state["revision"],
+            self.previews[token] = {"expires": now + self.PREVIEW_TTL, "revision": state["revision"],
                                     "source_revision": self._source_revision(),
                                     "candidate": candidate, "expected": expected}
             return {"ok": True, "fixture": False, "supported": True, "readonly": False, "preview_token": token,
-                    "revision": state["revision"], "diff": diff,
+                    "revision": state["revision"], "diff": diff, "expires_in": self.PREVIEW_TTL,
                     "reason": "真实 Dropbear 预览；应用后仍须新 SSH 连接确认"}
 
     def _transaction(self):
@@ -471,18 +475,27 @@ class LiveSSH:
         self.store.write("ssh-transaction.json", transaction)
         return code
 
+    def _steps(self, transaction):
+        if transaction["phase"] == "disable":
+            return 1, 1
+        steps = transaction.get("steps")
+        if steps not in (1, 2):
+            steps = 2
+        return (2 if transaction["phase"] == "final" else 1), steps
+
     def _pending_result(self, transaction, code):
+        step, steps = self._steps(transaction)
         if transaction["phase"] == "disable":
             reason = "真实 Dropbear 试运行，尚未提交；须重新输入管理员密码确认停用，提交后写入持久停用标记（重启后仍停用）"
+        elif transaction["phase"] == "trial" and steps == 1:
+            reason = "真实 Dropbear 试运行，尚未提交（第 1/1 步）；须从新 SSH 连接运行 haos-manager ssh-confirm 确认"
         elif transaction["phase"] == "trial":
             reason = "真实 Dropbear 试运行，尚未提交（第 1/2 步）；须从新 SSH 连接运行 haos-manager ssh-confirm 确认。若返回 awaiting_confirmation 与新确认码，表示进入收口阶段，须再建一条新 SSH 连接确认第 2/2 步"
         else:
             reason = "真实 Dropbear 收口阶段，尚未提交（第 2/2 步）；须用与上一次不同的新 SSH 连接运行 haos-manager ssh-confirm 完成提交"
         return {"ok": True, "status": "awaiting_confirmation", "fixture": False,
                 "transaction": self._view(transaction), "confirmation_code": code,
-                "step": {"disable": 1, "trial": 1, "final": 2}[transaction["phase"]],
-                "steps": 1 if transaction["phase"] == "disable" else 2,
-                "reason": reason}
+                "step": step, "steps": steps, "reason": reason}
 
     def _write_keys(self, lines):
         target = self.authorized_keys
@@ -557,6 +570,7 @@ class LiveSSH:
                         key for key in trial["keys"] if key["fingerprint"] not in {k["fingerprint"] for k in state["committed"]["keys"]}]
                     ports = [DEFAULT_PORT]
                     transaction["phase"] = "trial"
+                transaction["steps"] = 1 if not candidate["enabled"] else (2 if [key["line"] for key in trial["keys"]] != [key["line"] for key in candidate["keys"]] else 1)
                 code = self._challenge(transaction)
                 self._install_host(state, trial, ports, "write_trial")
                 return self._pending_result(transaction, code)

@@ -155,7 +155,12 @@ class WebAPI:
         operation, params = data.get("operation"), data.get("params", {})
         if operation not in OPERATIONS or operation == "snapshot" or operation.startswith("manager.") or not isinstance(params, dict):
             raise ValueError("动作不受支持")
-        return web.json_response({"result": await self.call(operation, params)})
+        result = await self.call(operation, params)
+        response = web.json_response({"result": result})
+        if operation == "ssh.confirm_disable" and result.get("ok") is True and result.get("status") == "committed":
+            await self.revoke_all()
+            response.del_cookie(COOKIE, path="/")
+        return response
 
     async def read_json(self, request, limit):
         # File payloads exceed the global 64 KiB client_max_size, so they are

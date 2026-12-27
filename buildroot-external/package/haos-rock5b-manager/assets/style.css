@@ -44,6 +44,7 @@ button.danger-button:hover:not(:disabled) { background: #3a252c; border-color: v
 button.small-button { min-height: 30px; padding: 3px 10px; font-size: 12px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 input, select, textarea { width: 100%; min-height: 38px; padding: 7px 11px; border: 1px solid #3a4553; border-radius: 7px; background: #0f141a; color: var(--text); }
+.readonly-value { min-height: 38px; padding: 7px 11px; border: 1px solid #3a4553; border-radius: 7px; background: #0f141a; color: var(--text); font-family: var(--mono); overflow-wrap: anywhere; }
 input[type="checkbox"] { width: 17px; min-height: 17px; accent-color: var(--accent); }
 input:disabled, select:disabled, textarea:disabled { opacity: .6; }
 textarea { min-height: 110px; resize: vertical; font-family: var(--mono); font-size: 13px; }

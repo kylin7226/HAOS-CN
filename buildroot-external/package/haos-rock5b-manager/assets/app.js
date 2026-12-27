@@ -9,7 +9,7 @@
   const PAGES = {
     overview: ['总览', '宿主、Home Assistant 与各组件的当前状态。'],
     system: ['系统配置', '主机名、时区、网络与固定参数；修改前先预览差异。'],
-    access: ['SSH 与 TTY', 'SSH 公钥与端口设置，以及救援串口清单。'],
+    access: ['SSH 与 TTY', 'SSH 启用/停用、公钥管理与确认，以及只读救援串口清单。'],
     hardware: ['硬件', 'CPU、GPU、NPU、温度与风扇的读数。'],
     containers: ['容器', '查看、重建与回滚 Home Assistant 相关容器。'],
     disks: ['磁盘', '空间占用、可清理空间与受保护的数据分区。'],
@@ -360,7 +360,8 @@
     if (confirmResolve) return Promise.resolve(false);
     confirmFocus = document.activeElement;
     $('confirm-title').textContent = title; $('confirm-message').textContent = message;
-    $('confirm-details').textContent = safeJSON(details, 8192); $('confirm-check').checked = false;
+    $('confirm-details').textContent = Array.isArray(details) ? details.join('\n') : typeof details === 'string' ? details : safeJSON(details, 8192);
+    $('confirm-check').checked = false;
     $('confirm-submit').disabled = true; $('confirm-dialog').showModal();
     return new Promise((resolve) => { confirmResolve = resolve; });
   }
@@ -1394,10 +1395,12 @@
     const load = async () => {
       if (state.busy || !S.csrf || !S.authenticated) return;
       state.busy = true; sync();
-      try { await quietRead(state, operation, title); } finally { state.busy = false; sync(); draw(); }
+      try { await quietRead(state, operation, title); }
+      finally { state.busy = false; state.sync?.(); state.draw?.(); }
     };
     const refresh = button('刷新', load, 'small-button');
     const sync = () => { refresh.disabled = state.busy || !S.csrf || !S.authenticated; };
+    state.sync = sync;
     const draw = () => { state.draw?.(); };
     return { load, refresh, sync, draw: (fn) => { state.draw = fn; } };
   }
@@ -1598,11 +1601,11 @@
       await runAt(execution, 'network.apply', data, '应用网络地址变更');
       await load(); await fetchState(true);
     }, 'danger-button', true);
-    function invalidate() { approved = null; apply.disabled = true; out.replaceChildren(note('参数已变化或预览过期，必须重新预览。')); }
-    iface.addEventListener('change', () => { invalidate(); sync(); });
-    method.addEventListener('change', () => { invalidate(); sync(); });
+    function invalidate() { approved = null; apply.disabled = true; out.replaceChildren(note('参数已变化或预览过期，必须重新预览。')); sync(); }
+    iface.addEventListener('change', invalidate);
+    method.addEventListener('change', invalidate);
     [address, gateway, dns].forEach((input) => input.addEventListener('input', invalidate));
-    [ipv6Method].forEach((control) => control.addEventListener('change', () => { invalidate(); sync(); }));
+    [ipv6Method].forEach((control) => control.addEventListener('change', invalidate));
     [ipv6Address, ipv6Prefix, ipv6Gateway, ipv6Dns].forEach((control) => control.addEventListener('input', invalidate));
     form.addEventListener('submit', async (event) => {
       event.preventDefault(); const data = params(); if (busy || !allowed() || !data) return;
@@ -1894,6 +1897,7 @@
     let rollbackAttempted = false; let inputRevision = 0; let keyBusy = false;
     // Confirmation codes belong only to this mounted component, never to S.tasks or storage.
     let confirmationCode = ''; let codeTransaction = ''; let codePhase = '';
+    let previewTimer = null; let previewCountdown = null;
     const stateLine = node('div', 'state-line');
     const summary = node('div'); const keysView = node('div'); const sourcesView = node('div'); const transactions = node('div');
     const reason = node('p', 'small muted'); const validation = node('p', 'small muted');
@@ -1902,6 +1906,9 @@
     const form = node('form');
     const enabled = select([['', '未提供配置 · 不可编辑'], ['true', '启用 SSH · 公钥认证'], ['false', '停用 SSH · 独立操作']]);
     const port = input('number'); port.min = '1024'; port.max = '65535'; port.step = '1';
+    const portReadonly = node('div', 'readonly-value', '22222（固定）');
+    const portValue = node('div', 'port-value'); append(portValue, port, portReadonly);
+    port.hidden = !S.demo; portReadonly.hidden = S.demo;
     const addKeys = node('textarea'); addKeys.rows = 4; addKeys.maxLength = 32768;
     addKeys.autocomplete = 'off'; addKeys.spellcheck = false;
     addKeys.placeholder = 'ssh-ed25519 AAAA… public-key-comment（每行一条公钥）';
@@ -1919,8 +1926,14 @@
     const writable = (s) => s.ok === true && s.supported === true && s.readonly === false && s.fixture === S.demo;
     const transactionId = (value) => typeof value === 'string' && value.length > 0 && value.length <= 256;
     const phaseLabel = (phase) => ({ armed: '已保存恢复记录', trial: '等待新 SSH 连接确认', final: '等待收口后的第二次新连接确认', disable: '等待独立重新认证确认', recovery_required: '需人工恢复', committed: '已提交', rolled_back: '已回退' }[phase] || text(phase, '阶段未提供'));
+    function clearPreviewTimer() {
+      if (previewTimer) { clearInterval(previewTimer); previewTimer = null; }
+      previewCountdown = null;
+    }
     function clearCode() { confirmationCode = ''; codeTransaction = ''; codePhase = ''; codeView.replaceChildren(); }
-    disposeSSH = () => { disposed = true; approved = null; clearCode(); addKeys.value = ''; sshPassword.value = ''; };
+    const warnLeave = (event) => { if (confirmationCode) { event.preventDefault(); event.returnValue = ''; } };
+    window.addEventListener('beforeunload', warnLeave);
+    disposeSSH = () => { disposed = true; approved = null; clearPreviewTimer(); clearCode(); window.removeEventListener('beforeunload', warnLeave); addKeys.value = ''; sshPassword.value = ''; };
     function editReason() {
       if (!authorized()) return '会话未授权或组件已离开；修改已禁用。';
       if (busy) return '正在等待同步 SSH 响应；不等待普通 Tasks，不自动重试。';
@@ -1967,18 +1980,27 @@
       catch (error) { validation.textContent = error.message; }
       enabled.disabled = !!blocked;
       port.disabled = !!blocked || enabled.value !== 'true' || !S.demo;
-      addKeys.disabled = !!blocked || enabled.value !== 'true';
-      generateKey.disabled = keyBusy || !!blocked || enabled.value !== 'true' || !window.HAOSKeyGen;
-      keyComment.disabled = keyUpload.disabled = keyBusy || !!blocked || enabled.value !== 'true';
+      port.hidden = !S.demo; portReadonly.hidden = S.demo;
+      addKeys.disabled = !!blocked;
+      generateKey.disabled = keyBusy || !!blocked || !window.HAOSKeyGen;
+      keyComment.disabled = keyUpload.disabled = keyBusy || !!blocked;
       removals.forEach(({ control, locked }) => { control.disabled = !!blocked || enabled.value !== 'true' || locked; });
       preview.disabled = !!blocked || !valid;
       apply.disabled = !!blocked || !approved || !valid;
       refresh.disabled = !authorized() || busy;
       rollback.disabled = !authorized() || busy || rollbackAttempted || !transactionId(pending?.id);
       if (proof) proof.disabled = !authorized() || busy || rollbackAttempted || snapshot.fixture !== true || !confirmationCode || pending?.id !== codeTransaction || pending?.phase !== codePhase;
-      const disableReady = !S.demo && snapshot.fixture === false && pending?.phase === 'disable' && !!confirmationCode && pending.id === codeTransaction && pending.phase === codePhase;
-      if (confirmDisable) confirmDisable.disabled = !authorized() || busy || rollbackAttempted || !disableReady || !sshPassword.value;
-      sshPassword.disabled = !authorized() || busy || rollbackAttempted || !disableReady;
+      const disablePending = !S.demo && snapshot.fixture === false && pending?.phase === 'disable';
+      const disableCodePresent = disablePending && !!confirmationCode && pending?.id === codeTransaction && pending?.phase === codePhase;
+      if (disableBlock) {
+        disableBlock.hidden = !disablePending;
+        disableForm.hidden = !disableCodePresent;
+        disableNote.textContent = disablePending && !disableCodePresent
+          ? '本页确认码已丢失（刷新或离开页面会清除），无法确认停用；请点击“回退当前 SSH 事务”或等待事务超时后刷新状态。'
+          : '重新输入当前管理员密码后确认停用；确认成功会撤销所有网页会话并返回登录页。';
+      }
+      if (confirmDisable) confirmDisable.disabled = !authorized() || busy || rollbackAttempted || !disableCodePresent || !sshPassword.value;
+      sshPassword.disabled = !authorized() || busy || rollbackAttempted || !disableCodePresent;
       // Purging is offered only while the host reports purge_available (SSH disabled, no live transaction, keys present).
       const purgeReady = !S.demo && snapshot.fixture === false && snapshot.purge_available === true && !S.stateError && !pending && !latest().pending && !S.ssh.needsRefresh;
       purgeBlock.hidden = !purgeReady;
@@ -1990,7 +2012,7 @@
       reason.textContent = hint;
     }
     function invalidate() {
-      inputRevision++; approved = null;
+      inputRevision++; approved = null; clearPreviewTimer();
       previewOutput.replaceChildren(note('输入 / 选择已更改，旧预览失效；必须重新预览。'));
       syncButtons();
     }
@@ -2033,8 +2055,11 @@
         }
         reveal.textContent = shown ? '隐藏私钥' : '显示私钥';
       });
+      const nextStep = enabled.value === 'false'
+        ? '下一步将上方“SSH 启用 / 停用”切换为“启用 SSH”，再点击下方“预览 SSH 差异”并应用。'
+        : '下一步在下方点击“预览 SSH 差异”并应用。';
       keyResult.replaceChildren(
-        note('公钥已填入上方“添加公钥”。私钥只保留在本页，请立即下载保存；刷新或离开页面后无法再次获取。', 'warning'),
+        note(`公钥已填入“添加公钥”。私钥只保留在本页，请立即下载保存；刷新或离开页面后无法再次获取。${nextStep}`, 'warning'),
         append(node('div', 'form-grid'), field('公钥', pub)), append(node('div', 'form-actions'), copy, download, reveal));
     }
     const generateKey = button('生成密钥对', async () => {
@@ -2072,7 +2097,7 @@
       // step/steps come from the ssh.apply response; the phase mapping keeps the label after a snapshot refresh.
       const stepLabel = (p) => Number.isInteger(p.step) && Number.isInteger(p.steps) && p.steps > 0 && p.step >= 1 && p.step <= p.steps
         ? `第 ${p.step}/${p.steps} 步，尚未提交`
-        : ({ disable: '第 1/1 步，尚未提交', trial: '第 1/2 步，尚未提交', final: '第 2/2 步，尚未提交' }[p.phase] || '');
+        : ({ disable: '第 1/1 步，尚未提交', trial: '等待新 SSH 连接确认', final: '第 2/2 步，尚未提交' }[p.phase] || '');
       const policy = obj(snapshot.boot_policy);
       const enabledNow = typeof snapshot.enabled === 'boolean' ? snapshot.enabled : null;
       const keyCount = list(snapshot.public_keys).length;
@@ -2092,7 +2117,7 @@
       if (S.ssh.needsRefresh) summary.append(note('以上仍是旧快照。事务响应不是运行状态回读，请手动刷新。', 'warning'));
       if (resetInputs) {
         enabled.value = typeof snapshot.configured?.enabled === 'boolean' ? String(snapshot.configured.enabled) : '';
-        port.value = text(snapshot.configured?.port, ''); addKeys.value = ''; removals.clear();
+        port.value = text(snapshot.configured?.port, ''); portReadonly.textContent = `${Number.isSafeInteger(snapshot.configured?.port) ? snapshot.configured.port : 22222}（固定）`; addKeys.value = ''; removals.clear();
         const keys = list(snapshot.public_keys);
         const lockedFingerprints = new Set(keys.filter((key) => key.readonly !== false || key.protected !== false || key.verified !== true).map((key) => key.fingerprint));
         keysView.replaceChildren(keys.length ? table(['', '算法 / 公钥指纹', '注释', '来源', '保护'], keys.map((key) => {
@@ -2130,17 +2155,24 @@
       clearCode();
       if (typeof result.confirmation_code !== 'string' || !result.confirmation_code || result.confirmation_code.length > 256) return;
       confirmationCode = result.confirmation_code; codeTransaction = pending.id; codePhase = pending.phase;
-      const value = node('pre', 'result-code', confirmationCode); value.tabIndex = 0;
-      value.setAttribute('aria-label', '本阶段一次性 SSH 确认码');
-      codeView.append(note('本阶段确认码仅在本组件显示一次；刷新网页、离开页面或会话失效即清除，不可从任务历史找回。请勿粘贴到日志、URL 或任务参数。', 'warning'), value);
-      if (S.demo) return;
+      if (S.demo) {
+        const value = node('pre', 'result-code', confirmationCode); value.tabIndex = 0;
+        value.setAttribute('aria-label', '本阶段一次性 SSH 确认码');
+        codeView.append(note('隔离演示确认码；刷新网页或离开页面即清除。', 'warning'), value);
+        return;
+      }
       if (pending.phase === 'disable') {
-        codeView.append(note('停用确认不通过 SSH：在下方重新输入当前管理员密码并点击「确认停用 SSH」，确认成功后会撤销所有网页会话。'));
+        codeView.append(note('已生成一次性停用确认码（仅本页内存）。停用确认不通过 SSH：请在下方重新输入当前管理员密码并点击「确认停用 SSH」；确认成功会撤销所有网页会话并返回登录页。刷新网页或离开页面会清除确认码。', 'warning'));
       } else {
-        const command = node('pre', 'result-code', `haos-manager ssh-confirm --transaction ${pending.id} --code ${confirmationCode}`);
+        const commandText = `haos-manager ssh-confirm --transaction ${pending.id} --code ${confirmationCode}`;
+        const command = node('pre', 'result-code', commandText);
         command.tabIndex = 0;
         command.setAttribute('aria-label', '新 SSH 连接中的确认命令');
-        codeView.append(note('请先用本事务新增的公钥，从真实新 SSH 连接登录 22222 端口（网页终端、串口与旧连接都不满足），再在该连接执行下列固定确认工具；每阶段均需新的连接证明。', 'warning'), command);
+        const copy = button('复制确认命令', async () => {
+          const ok = await copyText(commandText).catch(() => false);
+          copy.textContent = ok ? '已复制' : '复制失败，请手动选择复制';
+        });
+        codeView.append(note('本阶段确认码仅在本页内存；刷新网页、离开页面或会话失效即清除，不可从任务历史找回。请先用本事务新增的公钥，从真实新 SSH 连接登录 22222 端口（网页终端、串口与旧连接都不满足），再在该连接执行下列固定确认命令；每阶段均需新的连接证明。', 'warning'), command, append(node('div', 'form-actions'), copy));
       }
     }
     async function reloadSnapshot() {
@@ -2164,13 +2196,18 @@
       finally { busy = false; if (live()) syncButtons(); }
     }
     const refresh = button('刷新 SSH 状态', reloadSnapshot);
-    const preview = node('button', '', '预览 SSH 差异'); preview.type = 'submit';
+    const preview = node('button', '', '预览 SSH 差异'); preview.type = 'button';
     const apply = button('应用已预览 SSH 事务', async () => {
       if (editReason() || !approved) return;
       const evidence = approved; const revision = inputRevision;
-      if (!await confirmAction('SSH 事务 · 显式风险确认', enabled.value === 'false' ? '停用 SSH 会失去 SSH 救援连接，仅提交 enabled:false。必须保留可用串口救援。只读或暂不支持时宿主拒绝；未知结果不自动重试。' : '端口或密钥变更可能断开救援访问。请核对差异、保留旧救援钥与串口；原网页在线不是新 SSH 连接证明。应用后须核对宿主回退保护，并从真实新 SSH 连接运行固定确认工具。fixture 仅模拟，不代表实机生效。', evidence.diff)) return;
+      const summary = [];
+      if (evidence.diff.enabled) summary.push(`SSH 启用：${evidence.diff.enabled.old ? '启用' : '停用'} → ${evidence.diff.enabled.new ? '启用' : '停用'}`);
+      if (evidence.diff.port) summary.push(`SSH 端口：${evidence.diff.port.old} → ${evidence.diff.port.new}`);
+      list(evidence.diff.add_keys).forEach((fingerprint) => summary.push(`添加公钥：${fingerprint}`));
+      list(evidence.diff.remove_keys).forEach((fingerprint) => summary.push(`删除公钥：${fingerprint}`));
+      if (!await confirmAction('SSH 事务 · 显式风险确认', enabled.value === 'false' ? '停用 SSH 会失去 SSH 救援连接，仅提交 enabled:false。必须保留可用串口救援。只读或暂不支持时宿主拒绝；未知结果不自动重试。' : '端口或密钥变更可能断开救援访问。请核对差异、保留旧救援钥与串口；原网页在线不是新 SSH 连接证明。应用后须核对宿主回退保护，并从真实新 SSH 连接运行固定确认工具。fixture 仅模拟，不代表实机生效。', summary)) return;
       if (!live() || editReason() || approved !== evidence || inputRevision !== revision) return;
-      approved = null; busy = true; S.ssh.needsRefresh = true; clearCode(); syncButtons();
+      approved = null; busy = true; S.ssh.needsRefresh = true; clearPreviewTimer(); clearCode(); syncButtons();
       try {
         const result = await request('ssh.apply', { preview_token: evidence.token, confirm: true });
         if (!live()) return;
@@ -2182,6 +2219,7 @@
           if (!confirmationCode) execution.append(note('未收到有效一次性确认码；只能刷新状态或回退，不自动重新应用。', 'warning'));
         } else execution.replaceChildren(note(`未确认应用生效 / 只读：${text(result.reason, '未得到完整待确认事务合同')}。请刷新 SSH 状态。`, 'warning'));
         renderEvidence(); announce('SSH 应用响应已收到；请核对待确认阶段，未自动确认。');
+        if (pending) { pendingPanel.hidden = false; pendingPanel.scrollIntoView({ block: 'nearest' }); pendingPanel.focus({ preventScroll: true }); }
       } catch { if (live()) execution.replaceChildren(note('SSH 应用被拒绝或响应未知。请手动刷新SSH状态核对 pending / 恢复结果，不重复应用。', 'danger')); }
       finally { busy = false; if (live()) syncButtons(); }
     }, 'danger-button', true);
@@ -2229,8 +2267,10 @@
         if (!live()) return;
         if (result.ok === true && result.status === 'committed') {
           if (result.transaction) { snapshot.last_transaction = result.transaction; pending = null; }
-          execution.replaceChildren(note('宿主明确报告停用已提交；停用已持久化，重启后保持停用。所有网页会话已撤销，请重新登录并刷新 SSH 状态核对。'));
-          announce('SSH 停用已提交并持久化；会话已撤销。');
+          announce('SSH 停用已提交并持久化；所有网页会话已撤销。');
+          expireSession();
+          $('gate-status').textContent = 'SSH 停用已提交并持久化；所有网页会话已撤销，请重新登录。';
+          return;
         } else execution.replaceChildren(note(`停用确认未得到明确成功结论：${text(result.reason, '请刷新 SSH 状态核对，不自动重试')}。`, 'warning'));
         renderEvidence();
       } catch { if (live()) { S.ssh.needsRefresh = true; execution.replaceChildren(note('停用确认被拒绝或结果未知；不自动重试。请刷新 SSH 状态核对阶段与恢复结论。', 'danger')); } }
@@ -2271,10 +2311,30 @@
     form.addEventListener('input', (event) => { if ([enabled, port].includes(event.target)) invalidate(); });
     sshPassword.addEventListener('input', syncButtons);
     enabled.addEventListener('change', invalidate);
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault(); if (editReason()) return;
+    function startPreviewTimer(seconds) {
+      clearPreviewTimer();
+      const expiresIn = Number.isFinite(seconds) && seconds > 0 ? Math.min(600, Math.floor(seconds)) : 120;
+      const deadline = Date.now() + expiresIn * 1000;
+      previewCountdown = note(`预览有效期剩余 ${expiresIn} 秒；过期后需重新预览。`);
+      previewOutput.append(previewCountdown);
+      previewTimer = setInterval(() => {
+        if (!previewCountdown?.isConnected) { clearPreviewTimer(); return; }
+        const remaining = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+        if (remaining <= 0) {
+          const expired = previewCountdown;
+          clearPreviewTimer();
+          if (expired) { expired.className = 'note warning'; expired.textContent = '预览已过期；请重新点击“预览 SSH 差异”。'; }
+          approved = null;
+          syncButtons();
+          return;
+        }
+        previewCountdown.textContent = `预览有效期剩余 ${remaining} 秒；过期后需重新预览。`;
+      }, 1000);
+    }
+    async function runPreview(event) {
+      event?.preventDefault(); if (editReason()) return;
       let requested; try { requested = changes(); } catch (error) { validation.textContent = error.message; return; }
-      const revision = inputRevision; approved = null; busy = true; syncButtons();
+      const revision = inputRevision; approved = null; clearPreviewTimer(); busy = true; syncButtons();
       try {
         const result = await request('ssh.preview', { changes: requested });
         if (!live() || inputRevision !== revision) return;
@@ -2293,9 +2353,12 @@
         if (!rows.length) { previewOutput.replaceChildren(note('宿主预览没有实际差异；应用已禁用。')); return; }
         previewOutput.replaceChildren(table(['修改项', '旧值', '新值'], rows, '宿主 SSH 差异预览；不是应用结果'), note(text(result.reason, '此预览允许提交；应用仍须显式风险确认与宿主再次校验。')));
         approved = { token: result.preview_token, revision: result.revision, diff };
+        startPreviewTimer(Number.isFinite(result.expires_in) ? result.expires_in : 120);
       } catch (error) { if (live()) previewOutput.replaceChildren(note(error.message, 'danger')); }
       finally { busy = false; if (live()) syncButtons(); }
-    });
+    }
+    preview.addEventListener('click', runPreview);
+    form.addEventListener('submit', runPreview);
     const keysPanel = panel('公钥');
     const addBlock = node('div', 'add-key');
     append(addBlock,
@@ -2308,16 +2371,23 @@
 
     const settingsPanel = panel('连接设置');
     append(form,
-      append(node('div', 'form-grid'), field('SSH 启用 / 停用', enabled), field(S.demo ? 'SSH 端口（1024–65535）' : 'SSH 端口（固定 22222）', port)),
-      validation, reason,
-      append(node('div', 'form-actions'), preview, apply),
-      previewOutput);
+      append(node('div', 'form-grid'), field('SSH 启用 / 停用', enabled), field(S.demo ? 'SSH 端口（1024–65535）' : 'SSH 端口（固定 22222）', portValue)),
+      validation, reason);
     settingsPanel.append(form);
 
+    const applyPanel = panel('预览与应用');
+    append(applyPanel, append(node('div', 'form-actions'), preview, apply), previewOutput);
+
+    const disableNote = node('p', 'small muted');
+    const disableForm = node('div');
+    append(disableForm, append(node('div', 'form-grid'), field('停用确认：重新输入当前管理员密码', sshPassword)), append(node('div', 'form-actions'), confirmDisable));
+    const disableBlock = node('div');
+    append(disableBlock, disableNote, disableForm);
+    disableBlock.hidden = true;
+
     const pendingPanel = panel('待确认事务', append(node('div', 'actions'), refresh, rollback, proof));
-    append(pendingPanel, transactions, codeView,
-      S.demo ? null : append(node('div', 'form-grid'), field('停用确认：重新输入当前管理员密码', sshPassword), append(node('div', 'form-actions'), confirmDisable)),
-      execution);
+    pendingPanel.tabIndex = -1;
+    append(pendingPanel, transactions, codeView, S.demo ? null : disableBlock, execution);
 
     const detailsFold = node('details', 'fold');
     const snapshotPanel = panel('SSH 快照');
@@ -2327,10 +2397,9 @@
 
     p.append(stateLine);
     if (writable(snapshot) && writable(latest())) {
-      p.append(settingsPanel, keysPanel, pendingPanel, detailsFold);
+      p.append(pendingPanel, settingsPanel, keysPanel, applyPanel, detailsFold);
     } else {
-      p.append(note(`当前仅可查看，不能修改：${text(snapshot.reason, '后端未声明 SSH 写入可用')}`, 'warning'),
-        append(panel('待确认事务', refresh), transactions, codeView, execution), detailsFold);
+      p.append(note(`当前仅可查看，不能修改：${text(snapshot.reason, '后端未声明 SSH 写入可用')}`, 'warning'), pendingPanel, detailsFold);
     }
     renderEvidence(true);
     // Initial controls are disabled until the returned section has been mounted.
@@ -2343,9 +2412,9 @@
     root.append(sshEditor());
     const tty = panel('TTY 与救援串口', link('打开网页终端 →', 'terminal'));
     const devices = list(host.tty || host.ttys || obj(S.state?.hardware).tty);
-    // Backend tty entries: {id, device, role, readonly, reason}; no parameter values are collected, so no parameter column.
-    tty.append(devices.length ? table(['设备', '用途', '说明'], devices.map((d) => [d.device || d.id || d.name, d.purpose || d.role, text(d.reason, '只读')])) : empty('后端未提供 TTY 发现结果。'));
-    tty.append(node('p', 'small muted', '串口清单由宿主只读采集；串口参数只读，管理器不提供修改。'));
+    // Backend tty entries: {id, device, role, active_console, readonly, reason}; no parameter values are collected, so no parameter column.
+    tty.append(devices.length ? table(['设备', '用途', '当前控制台', '说明'], devices.map((d) => [d.device || d.id || d.name, d.purpose || d.role, d.active_console === true ? '是' : d.active_console === false ? '否' : 'N/A', text(d.reason, '只读')])) : empty('后端未提供 TTY 发现结果。'));
+    tty.append(node('p', 'small muted', '串口清单由宿主只读采集；串口参数只读，管理器不提供修改。网页终端请使用上方“打开网页终端 →”。'));
     root.append(tty);
   }
 

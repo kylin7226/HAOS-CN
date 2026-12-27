@@ -723,9 +723,11 @@ class Host:
         for path in sorted(Path("/sys/class/tty").glob("*"))[:256]:
             if not re.fullmatch(r"tty(?:S|USB|ACM)[0-9]{1,3}", path.name):
                 continue
-            rescue = path.name == "ttyS2" or path.name in consoles
+            active_console = path.name in consoles
+            rescue = path.name == "ttyS2" or active_console
             ttys.append({"id": path.name, "device": "/dev/" + path.name,
                          "role": "救援控制台" if rescue else "串口设备",
+                         "active_console": active_console,
                          "readonly": True, "reason": "救援串口保持只读" if rescue else "未确认设备占用，禁止网页修改"})
         return {"hostname": socket.gethostname(), "architecture": os.uname().machine,
                 "kernel": os.uname().release, "board": board,
@@ -756,7 +758,11 @@ class Host:
         for key in ("services.manager.log_level", "services.manager.no_proxy", "manager.session_timeout", "manager.log_retention_days"):
             descriptors[key] = {"supported": False, "editable": False, "readonly": True,
                                 "reason": "no verified dynamic service consumer; arbitrary environment injection is prohibited"}
-        extra = {"fields": descriptors, "log_sources": [{"id": key, "name": key} for key in ("host", "kernel", "core", "supervisor", "docker", "ssh")]}
+        extra = {"fields": descriptors, "log_sources": [
+            {"id": key, "name": name} for key, name in (
+                ("host", "宿主 journal"), ("kernel", "内核"), ("core", "Home Assistant Core"),
+                ("supervisor", "Supervisor"), ("docker", "Docker 服务"), ("ssh", "SSH"),
+                ("journal", "Journal"), ("manager", "管理器"))]}
         if self.fixture:
             return {"revision": self.revision, **copy.deepcopy(self.settings), **extra}
         return {"revision": self.revision,

@@ -233,10 +233,17 @@ class SSH:
     def _view(self, transaction):
         if transaction is None:
             return None
-        return {"id": transaction["id"], "phase": transaction["phase"],
+        view = {"id": transaction["id"], "phase": transaction["phase"],
                 "remaining_seconds": max(0, math.ceil(transaction["deadline"] - self.clock())) if transaction["phase"] in LIVE_PHASES else 0,
                 "old_port": transaction["old"]["committed"]["port"], "new_port": transaction["candidate"]["port"],
                 "restored": transaction.get("restored"), "reason": transaction.get("reason", "fixture only; no host SSH changes")}
+        if transaction["phase"] in LIVE_PHASES:
+            if transaction["phase"] == "disable":
+                view["step"], view["steps"] = 1, 1
+            else:
+                view["step"] = 2 if transaction["phase"] == "final" else 1
+                view["steps"] = transaction.get("steps", 2) if transaction.get("steps") in (1, 2) else 2
+        return view
 
     def snapshot(self):
         with self.lock:
@@ -283,10 +290,11 @@ class SSH:
             if len(self.previews) >= 8:
                 raise Rejected("SSH preview limit exceeded")
             token = secrets.token_urlsafe(32)
-            self.previews[token] = {"expires": now + 30, "revision": state["revision"], "source_revision": self._source_revision(),
+            self.previews[token] = {"expires": now + 120, "revision": state["revision"], "source_revision": self._source_revision(),
                                     "candidate": candidate, "expected": expected}
             return {"ok": True, "fixture": True, "supported": True, "readonly": False, "preview_token": token,
-                    "revision": state["revision"], "diff": diff, "reason": "隔离预览；应用后仍须新连接确认，不代表真实SSH生效"}
+                    "revision": state["revision"], "diff": diff, "expires_in": 120,
+                    "reason": "隔离预览；应用后仍须新连接确认，不代表真实SSH生效"}
 
     def _challenge(self, transaction):
         code = secrets.token_hex(16)
@@ -297,8 +305,14 @@ class SSH:
         return code
 
     def _pending_result(self, transaction, code):
+        if transaction["phase"] == "disable":
+            step, steps = 1, 1
+        else:
+            steps = transaction.get("steps", 2) if transaction.get("steps") in (1, 2) else 2
+            step = 2 if transaction["phase"] == "final" else 1
         return {"ok": True, "status": "awaiting_confirmation", "fixture": True,
                 "transaction": self._view(transaction), "confirmation_code": code,
+                "step": step, "steps": steps,
                 "reason": "隔离试运行，尚未提交；确认与回退均不操作真实SSH"}
 
     def _install(self, state, candidate, ports, stage):
@@ -346,6 +360,8 @@ class SSH:
                     trial["keys"] = copy.deepcopy(state["committed"]["keys"]) + [key for key in trial["keys"] if key["fingerprint"] not in {key["fingerprint"] for key in state["committed"]["keys"]}]
                     ports = sorted({candidate["port"], *([state["committed"]["port"]] if state["committed"]["enabled"] else [])})
                     transaction["phase"] = "trial"
+                final_ports = [candidate["port"]] if candidate["enabled"] else []
+                transaction["steps"] = 1 if not candidate["enabled"] else (2 if ports != final_ports or [key["line"] for key in trial["keys"]] != [key["line"] for key in candidate["keys"]] else 1)
                 code = self._challenge(transaction)
                 self._install(state, trial, ports, "write_trial")
                 return self._pending_result(transaction, code)

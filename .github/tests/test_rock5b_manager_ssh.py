@@ -67,6 +67,7 @@ class SSHTransactionTests(unittest.TestCase):
 
     def test_new_key_addition_proves_the_new_key_without_restart_roundtrip(self):
         result = self.begin(add_keys=[FIXTURE_SECOND_KEY])
+        self.assertEqual((result["step"], result["steps"]), (1, 1))
         self.assertEqual(len(self.ssh.snapshot()["public_keys"]), 2)
         with self.assertRaises(Rejected):
             self.confirm(result, self.old_key)
@@ -78,9 +79,11 @@ class SSHTransactionTests(unittest.TestCase):
         with self.assertRaises(Rejected):
             self.ssh.preview({"remove_keys": [self.old_key]})
         result = self.begin(add_keys=[FIXTURE_SECOND_KEY], remove_keys=[self.old_key])
+        self.assertEqual((result["step"], result["steps"]), (1, 2))
         self.assertEqual(len(self.ssh.snapshot()["public_keys"]), 2)
         second = self.confirm(result, self.new_key)
         self.assertEqual(second["transaction"]["phase"], "final")
+        self.assertEqual((second["step"], second["steps"]), (2, 2))
         completed = self.confirm(second, self.new_key, session_id="b" * 32)
         self.assertEqual(completed["status"], "committed")
         keys = self.ssh.snapshot()["public_keys"]
@@ -96,6 +99,7 @@ class SSHTransactionTests(unittest.TestCase):
 
     def test_disable_uses_independent_https_authentication_not_old_ssh(self):
         result = self.begin(enabled=False)
+        self.assertEqual((result["step"], result["steps"]), (1, 1))
         self.assertFalse(self.ssh.snapshot()["enabled"])
         self.assertTrue(self.ssh.snapshot()["configured"]["enabled"])
         with self.assertRaises(Rejected):
@@ -163,7 +167,8 @@ class SSHTransactionTests(unittest.TestCase):
 
     def test_preview_is_single_use_ttl_bound_and_pending_blocks_new_changes(self):
         preview = self.ssh.preview({"port": 22223})
-        self.now += 30
+        self.assertEqual(preview["expires_in"], 120)
+        self.now += 120
         with self.assertRaises(Rejected):
             self.ssh.apply(preview["preview_token"], True)
         result = self.begin(port=22223)

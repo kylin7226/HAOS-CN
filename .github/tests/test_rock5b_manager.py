@@ -941,6 +941,30 @@ class TaskTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WebSessionResponseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_committed_ssh_disable_revokes_all_web_sessions(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, Mock
+        from haos_manager.webapi import WebAPI, COOKIE
+        api = WebAPI({})
+        token, entry = api.sessions.create()
+        other, _ = api.sessions.create()
+        request = SimpleNamespace(cookies={COOKIE: token}, headers={"X-CSRF-Token": entry["csrf"]},
+                                  content_type="application/json",
+                                  json=AsyncMock(return_value={"operation": "ssh.confirm_disable", "params": {}}))
+        response = SimpleNamespace(del_cookie=Mock())
+        aiohttp = SimpleNamespace(web=SimpleNamespace(json_response=lambda data, status=200: response))
+
+        async def spy(operation, params=None):
+            return {"ok": True, "status": "committed"} if operation == "ssh.confirm_disable" else {"closed": True}
+
+        api.call = spy
+        with patch.dict(sys.modules, {"aiohttp": aiohttp}):
+            result = await api.action(request)
+        self.assertIs(result, response)
+        self.assertNotIn(token, api.sessions.entries)
+        self.assertNotIn(other, api.sessions.entries)
+        response.del_cookie.assert_called_once_with(COOKIE, path="/")
+
     async def test_socket_capacity_is_reserved_before_handshake_await(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
