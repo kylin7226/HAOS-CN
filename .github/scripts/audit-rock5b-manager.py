@@ -273,18 +273,24 @@ def audit(target, users_table=None):
         matching_file(package, target, f"src/haos_manager/{name}", f"usr/lib/haos-manager/haos_manager/{name}")
     matching_file(package, target, "sbin/haos-manager", "usr/sbin/haos-manager", executable=True)
     matching_file(package, target, "tmpfiles.d/haos-manager.conf", "usr/lib/tmpfiles.d/haos-manager.conf")
-    for name in ("index.html", "app.js", "keygen.js", "style.css", "favicon.svg"):
+    for name in ("index.html", "app.js", "keygen.js", "style.css", "favicon.svg",
+                 "terminal.html", "terminal.js", "terminal.css", "terminal-client.js"):
         matching_file(package, target, f"assets/{name}", f"usr/share/haos-manager/{name}")
     scripts = file_bytes(package, "assets/app.js").decode()
     keygen = file_bytes(package, "assets/keygen.js").decode()
+    terminal_page = file_bytes(package, "assets/terminal.html").decode()
+    terminal_js = file_bytes(package, "assets/terminal.js").decode()
+    terminal_client = file_bytes(package, "assets/terminal-client.js").decode()
     html = file_bytes(package, "assets/index.html").decode()
     styles = file_bytes(package, "assets/style.css").decode()
-    if (re.search(r"(?:src|href)\s*=\s*[\"']\s*(?:https?:)?//", html, re.I)
-            or re.search(r"\bon[a-z]+\s*=", html, re.I)
-            or re.search(r"<\s*script(?![^>]*\bsrc\s*=)[^>]*>", html, re.I)
-            or re.search(r"<\s*style\b|\bstyle\s*=|javascript\s*:", html, re.I)):
-        raise ValueError("管理网页存在外部资源、内联脚本或内联事件")
-    for name, code in (("app.js", scripts), ("keygen.js", keygen)):
+    terminal_styles = file_bytes(package, "assets/terminal.css").decode()
+    for page in (html, terminal_page):
+        if (re.search(r"(?:src|href)\s*=\s*[\"']\s*(?:https?:)?//", page, re.I)
+                or re.search(r"\bon[a-z]+\s*=", page, re.I)
+                or re.search(r"<\s*script(?![^>]*\bsrc\s*=)[^>]*>", page, re.I)
+                or re.search(r"<\s*style\b|\bstyle\s*=|javascript\s*:", page, re.I)):
+            raise ValueError("管理网页存在外部资源、内联脚本或内联事件")
+    for name, code in (("app.js", scripts), ("keygen.js", keygen), ("terminal.js", terminal_js), ("terminal-client.js", terminal_client)):
         if (re.search(r"(?:^|[^\w$])(?:eval|Function)\s*\(", code)
                 or re.search(r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b", code)
                 or re.search(r"document\s*\.\s*write(?:ln)?\s*\(", code)
@@ -292,8 +298,9 @@ def audit(target, users_table=None):
                 or re.search(r"(?:setTimeout|setInterval)\s*\(\s*[\"']", code)
                 or re.search(r"\bimport\s*\(", code)):
             raise ValueError(f"管理脚本 {name} 存在动态执行或危险 DOM 写入")
-    if re.search(r"@import\b|url\s*\([^)]*(?:https?:)?//|url\s*\([^)]*data:", styles, re.I):
-        raise ValueError("管理样式存在外部资源引用")
+    for style in (styles, terminal_styles):
+        if re.search(r"@import\b|url\s*\([^)]*(?:https?:)?//|url\s*\([^)]*data:", style, re.I):
+            raise ValueError("管理样式存在外部资源引用")
     units = checked_path(package, "systemd")
     names = {source.name for source in units.iterdir() if source.is_file()}
     if not REQUIRED_UNITS <= names:

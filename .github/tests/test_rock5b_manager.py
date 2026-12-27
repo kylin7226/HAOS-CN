@@ -356,7 +356,7 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BrokerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_pty_pause_resume_ping_and_reap(self):
+    async def test_pty_ping_input_and_reap(self):
         from haos_manager.terminal import Terminal
         from haos_manager.protocol import send_message
         if not Path("/bin/sh").exists() or not Path("/bin/cat").exists():
@@ -374,11 +374,9 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             server = await asyncio.start_unix_server(handler, path)
             reader, writer = await asyncio.open_unix_connection(path)
             self.assertEqual((await read_message(reader))["type"], "ready")
-            await send_message(writer, {"type": "pause"})
             await send_message(writer, {"type": "ping"})
             self.assertEqual((await read_message(reader))["type"], "pong")
             await send_message(writer, {"type": "input", "data": "abc\n"})
-            await send_message(writer, {"type": "resume"})
             output = ""
             while "abc" not in output:
                 message = await read_message(reader)
@@ -397,16 +395,200 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.05)
             self.assertEqual(Terminal.active, 0)
 
-    async def test_terminal_park_resume_and_expiry(self):
-        import haos_manager.webapi as webapi_module
+    async def test_terminal_persistent_session_lifecycle(self):
+        from haos_manager.broker import Broker
+        from haos_manager.protocol import rpc, send_message
+        if not Path("/bin/sh").exists():
+            self.skipTest("缺少 fixture shell")
+
+        class Operations:
+            async def dispatch(self, operation, params):
+                return {"ok": False, "reason": "fixture"}
+
+        async def read_until(reader, needle, timeout=8):
+            text = ""
+            deadline = time.monotonic() + timeout
+            while needle not in text:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    self.fail(f"等待终端输出超时: {needle!r}; 已收到 {text!r}")
+                message = await read_message(reader, timeout=max(0.1, remaining))
+                if message.get("type") == "output":
+                    text += message.get("data", "")
+                elif message.get("type") in ("error", "closed"):
+                    self.fail(f"终端提前结束: {message!r}; 已收到 {text!r}")
+            return text
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            atomic_json(root / "admin.json", password_record("admin", "fixture-only-password"))
+            broker = Broker(root, os.geteuid(), Operations(), fixture=True)
+            path = str(root / "broker.sock")
+            task = asyncio.create_task(broker.start(path))
+            writers = []
+            try:
+                for _ in range(100):
+                    if broker.server:
+                        break
+                    await asyncio.sleep(0.01)
+
+                async def call(operation, params=None):
+                    return await rpc(path, operation, params, uid=os.geteuid())
+
+                async def open_terminal(ticket):
+                    reader, writer = await asyncio.open_unix_connection(path)
+                    writers.append(writer)
+                    await send_message(writer, {"operation": "terminal.open", "params": {"ticket": ticket}})
+                    first = await read_message(reader)
+                    return reader, writer, first
+
+                async def attach(owner, session=None):
+                    params = {"owner": owner, "confirm": True}
+                    if session is None:
+                        params["target"] = "host"
+                    else:
+                        params["session"] = session
+                    grant = await call("terminal.grant", params)
+                    reader, writer, first = await open_terminal(grant["ticket"])
+                    self.assertEqual(first["type"], "ready", first)
+                    return reader, writer, first
+
+                owner, other = "owner-a", "owner-b"
+                reader, writer, ready = await attach(owner)
+                session_id = ready["session"]
+                self.assertEqual(ready["target"], "host")
+                self.assertEqual(ready["title"], "宿主（root）")
+                self.assertEqual(ready["attached"], 1)
+                command = (
+                    "export TERMINAL_PERSIST_MARKER=kept; "
+                    "printf 'ENV:%s:%s:%s:%s:%s:%s\\n' \"$USER\" \"$LOGNAME\" \"$SHELL\" \"$PWD\" \"$TERM\" \"$COLORTERM\"; "
+                    "printf 'SIZE:'; stty size\n"
+                )
+                await send_message(writer, {"type": "input", "data": command})
+                output = await read_until(reader, "SIZE:24 80")
+                self.assertRegex(output, r"ENV:root:root:/bin/sh:[^\r\n]+:xterm-256color:truecolor")
+
+                writer.close()
+                await writer.wait_closed()
+                listed = await call("terminal.list", {"owner": owner})
+                for _ in range(100):
+                    listed = await call("terminal.list", {"owner": owner})
+                    if listed["sessions"] and listed["sessions"][0]["attached"] == 0:
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertEqual(len(listed["sessions"]), 1)
+                self.assertEqual(listed["sessions"][0]["id"], session_id)
+                self.assertTrue(listed["sessions"][0]["alive"])
+
+                reader, writer, ready = await attach(owner, session_id)
+                self.assertEqual(ready["session"], session_id)
+                await send_message(writer, {"type": "input", "data": "printf 'PERSIST:%s\\n' \"$TERMINAL_PERSIST_MARKER\"\n"})
+                await read_until(reader, "PERSIST:kept")
+
+                renamed = await call("terminal.rename", {"owner": owner, "session": session_id, "title": "构建日志"})
+                self.assertEqual(renamed, {"title": "构建日志"})
+                with self.assertRaisesRegex(ValueError, "会话名称"):
+                    await call("terminal.rename", {"owner": owner, "session": session_id, "title": " "})
+                listed = await call("terminal.list", {"owner": owner})
+                self.assertEqual(listed["sessions"][0]["title"], "构建日志")
+                self.assertEqual(listed["sessions"][0]["attached"], 1)
+
+                self.assertEqual(await call("terminal.list", {"owner": other}), {"sessions": []})
+                with self.assertRaisesRegex(ValueError, "不存在或已结束"):
+                    await call("terminal.grant", {"owner": other, "session": session_id, "confirm": True})
+                with self.assertRaisesRegex(ValueError, "不存在或已结束"):
+                    await call("terminal.close", {"owner": other, "session": session_id})
+
+                other_reader, other_writer, other_ready = await attach(other)
+                self.assertNotEqual(other_ready["session"], session_id)
+                with self.assertRaisesRegex(ValueError, "终端身份无效"):
+                    await call("terminal.grant", {"target": "host", "confirm": True})
+                with self.assertRaisesRegex(ValueError, "上限"):
+                    await call("terminal.grant", {"owner": owner, "target": "host", "confirm": True})
+
+                async def read_closed(stream):
+                    while True:
+                        message = await read_message(stream, timeout=5)
+                        if message.get("type") == "closed":
+                            return message
+
+                self.assertEqual(await call("terminal.close", {"owner": owner, "session": session_id}), {"closed": True})
+                closed = await read_closed(reader)
+                self.assertIn("用户关闭会话", closed["reason"])
+                writer.close()
+                await writer.wait_closed()
+                self.assertEqual(await call("terminal.list", {"owner": owner}), {"sessions": []})
+
+                self.assertEqual(await call("terminal.close_owner", {"owner": other}), {"closed": True})
+                closed = await read_closed(other_reader)
+                other_writer.close()
+                await other_writer.wait_closed()
+                self.assertEqual(await call("terminal.list", {"owner": other}), {"sessions": []})
+
+                text = (root / "audit.jsonl").read_text()
+                events = [(json.loads(line)["operation"], json.loads(line)["success"]) for line in text.splitlines()]
+                self.assertIn(("terminal.open", True), events)
+                self.assertIn(("terminal.rename", True), events)
+                self.assertIn(("terminal.close", True), events)
+            finally:
+                for writer in writers:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except OSError:
+                        pass
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_terminal_manager_idle_expiry_closed_reap_and_owner_isolation(self):
+        from haos_manager.terminal import TerminalManager, TerminalRefused
+        if not Path("/bin/sh").exists():
+            self.skipTest("缺少 fixture shell")
+        manager = TerminalManager()
+        manager.IDLE_SECONDS = 0.05
+        session = await manager.create(["/bin/sh", "-c", "cat"], "owner", "host", "宿主")
+        try:
+            self.assertEqual([item["id"] for item in await manager.list("owner")], [session.id])
+            self.assertEqual(await manager.list("other"), [])
+            with self.assertRaises(TerminalRefused) as refused:
+                await session.attach(object(), object(), "other")
+            self.assertEqual(refused.exception.code, "session")
+            with self.assertRaises(TerminalRefused) as refused:
+                manager.rename(session.id, "other", "x")
+            self.assertEqual(refused.exception.code, "session_missing")
+            session.last_activity = time.time() - 1
+            await manager.expire()
+            self.assertTrue(session.closed)
+            self.assertIn("空闲", session.exit_reason)
+            self.assertEqual(await manager.list("owner"), [])
+            self.assertNotIn(session.id, manager.sessions)
+
+            first = await manager.create(["/bin/sh", "-c", "cat"], "owner", "host", "一")
+            second = await manager.create(["/bin/sh", "-c", "cat"], "owner", "host", "二")
+            with self.assertRaises(TerminalRefused) as refused:
+                await manager.create(["/bin/sh", "-c", "cat"], "owner", "host", "三")
+            self.assertEqual(refused.exception.code, "limit")
+            await first.close()
+            await manager.expire()
+            self.assertNotIn(first.id, manager.sessions)
+            await manager.close_all()
+            self.assertEqual(manager.sessions, {})
+        finally:
+            await manager.close_all()
+
+    async def test_terminal_ws_bridge_streams_and_detaches_session(self):
         from types import SimpleNamespace
+        import haos_manager.webapi as webapi_module
         from haos_manager.protocol import send_message
         from haos_manager.webapi import WebAPI, COOKIE
-        controls = {"pause": 0, "resume": 0}
+        connections = []
 
         async def broker(reader, writer):
+            connections.append(1)
             try:
-                await send_message(writer, {"type": "ready"})
+                request = await read_message(reader)
+                self.assertEqual(request["operation"], "terminal.open")
+                await send_message(writer, {"type": "ready", "session": "s1", "target": "host", "title": "宿主", "created": 1.0, "attached": len(connections)})
                 while True:
                     message = await read_message(reader)
                     kind = message.get("type")
@@ -414,8 +596,8 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                         await send_message(writer, {"type": "output", "data": message["data"]})
                     elif kind == "ping":
                         await send_message(writer, {"type": "pong"})
-                    elif kind in controls:
-                        controls[kind] += 1
+                    elif kind == "detach":
+                        return
             except (ValueError, OSError):
                 pass
             finally:
@@ -457,22 +639,6 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.02)
             return condition()
 
-        async def start(ticket, req=None):
-            req = req or request
-            frames = asyncio.Queue()
-            await frames.put({"ticket": ticket})
-            socket = Socket(frames)
-            module = SimpleNamespace(web=SimpleNamespace(WebSocketResponse=lambda **kwargs: socket), WSMsgType=SimpleNamespace(TEXT=1))
-            with patch.dict(sys.modules, {"aiohttp": module}):
-                task = asyncio.create_task(api.terminal(req))
-                await asyncio.sleep(0.02)
-            return task, socket, frames
-
-        async def attach(ticket, req=None):
-            task, socket, frames = await start(ticket, req)
-            self.assertTrue(await wait_until(lambda: socket.sent or task.done()))
-            return task, socket, frames
-
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "broker.sock")
             server = await asyncio.start_unix_server(broker, path)
@@ -481,61 +647,43 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             ticket = api.sessions.grant(token, "host")
             api.terminal_grants[ticket] = {"session": token, "broker": "broker-ticket", "expires": time.monotonic() + 30}
             request = SimpleNamespace(host="127.0.0.1:58765", headers={"Origin": "http://127.0.0.1:58765"}, query_string="", cookies={COOKIE: token})
-            with patch.object(webapi_module, "connect", lambda _path: asyncio.open_unix_connection(path)):
-                task, socket, frames = await attach(ticket)
-                self.assertEqual(socket.sent[0]["type"], "attached")
-                resume = socket.sent[0]["resume"]
-                self.assertEqual(api.terminal_parked[resume]["state"], "attached")
-                self.assertEqual(socket.sent[1]["type"], "ready")
-                # 另一会话占满第二个名额：持有 resume 票据的接回仍可进入，新授权则被拒。
-                other_token, _ = api.sessions.create()
-                other_request = SimpleNamespace(host="127.0.0.1:58765", headers={"Origin": "http://127.0.0.1:58765"}, query_string="", cookies={COOKIE: other_token})
-                other_ticket = api.sessions.grant(other_token, "host")
-                api.terminal_grants[other_ticket] = {"session": other_token, "broker": "broker-ticket-2", "expires": time.monotonic() + 30}
-                other_task, other_socket, other_frames = await attach(other_ticket, other_request)
-                self.assertEqual(other_socket.sent[0]["type"], "attached")
-                extra = api.sessions.grant(token, "host")
-                api.terminal_grants[extra] = {"session": token, "broker": "broker-ticket-3", "expires": time.monotonic() + 30}
-                extra_task, extra_socket, _ = await start(extra)
-                self.assertTrue(await wait_until(lambda: extra_task.done()))
-                self.assertTrue(extra_socket.closed)
-                self.assertEqual(sum(len(items) for items in api.sockets.values()), 2)
-                await frames.put({"type": "input", "data": "abc"})
-                self.assertTrue(await wait_until(lambda: any(item.get("data") == "abc" for item in socket.sent)))
-                # 接回请求先于原连接登记 parked 到达：原连接仍在时发起接回，应等待而不是拒绝。
-                early_task, early_socket, early_frames = await start(resume)
-                await asyncio.sleep(0.05)
-                self.assertFalse(early_task.done())
-                self.assertEqual(api.terminal_parked[resume]["state"], "attached")
-                await frames.put(None)
-                await asyncio.wait_for(task, 5)
-                self.assertTrue(socket.closed)
-                self.assertTrue(await wait_until(lambda: controls["pause"] == 1))
-                self.assertTrue(await wait_until(lambda: early_socket.sent or early_task.done()))
-                self.assertFalse(early_socket.closed)
-                self.assertEqual(early_socket.sent[0]["type"], "attached")
-                self.assertNotIn(resume, api.terminal_parked)
-                self.assertTrue(await wait_until(lambda: controls["resume"] == 1))
-                socket, task = early_socket, early_task
-                second = socket.sent[0]["resume"]
-                self.assertEqual(api.terminal_parked[second]["state"], "attached")
-                with patch.object(webapi_module, "TERMINAL_PARK_SECONDS", 0.2):
-                    await early_frames.put({"type": "input", "data": "def"})
-                    self.assertTrue(await wait_until(lambda: any(item.get("data") == "def" for item in socket.sent)))
-                    await early_frames.put(None)
-                    await asyncio.wait_for(task, 5)
-                    self.assertTrue(await wait_until(lambda: second in api.terminal_parked))
-                    self.assertTrue(await wait_until(lambda: second not in api.terminal_parked))
-                    task, socket, frames = await attach(second)
+            frames = asyncio.Queue()
+            await frames.put({"ticket": ticket})
+            socket = Socket(frames)
+            module = SimpleNamespace(web=SimpleNamespace(WebSocketResponse=lambda **kwargs: socket), WSMsgType=SimpleNamespace(TEXT=1))
+            try:
+                with patch.object(webapi_module, "connect", lambda _path: asyncio.open_unix_connection(path)), \
+                        patch.dict(sys.modules, {"aiohttp": module}):
+                    task = asyncio.create_task(api.terminal(request))
+                    self.assertTrue(await wait_until(lambda: len(socket.sent) >= 2))
+                    self.assertEqual(socket.sent[0]["type"], "attached")
+                    self.assertEqual(socket.sent[1]["type"], "ready")
+                    self.assertEqual(socket.sent[1]["session"], "s1")
+                    await frames.put({"type": "input", "data": "abc"})
+                    self.assertTrue(await wait_until(lambda: any(item.get("data") == "abc" for item in socket.sent)))
+                    await frames.put(None)
                     await asyncio.wait_for(task, 5)
                     self.assertTrue(socket.closed)
-                    await api.revoke(other_token)
-                    await other_frames.put(None)
-                    await asyncio.wait_for(other_task, 5)
-                    self.assertEqual(api.terminal_parked, {})
-                    self.assertEqual(api.sockets, {})
-            server.close()
-            await server.wait_closed()
+                    self.assertTrue(await wait_until(lambda: api.sockets == {}))
+                    self.assertEqual(len(connections), 1)
+
+                    reconnect = api.sessions.grant(token, "host")
+                    api.terminal_grants[reconnect] = {"session": token, "broker": "broker-ticket-2", "expires": time.monotonic() + 30}
+                    frames = asyncio.Queue()
+                    await frames.put({"ticket": reconnect})
+                    socket = Socket(frames)
+                    module = SimpleNamespace(web=SimpleNamespace(WebSocketResponse=lambda **kwargs: socket), WSMsgType=SimpleNamespace(TEXT=1))
+                    with patch.dict(sys.modules, {"aiohttp": module}):
+                        task = asyncio.create_task(api.terminal(request))
+                        self.assertTrue(await wait_until(lambda: len(socket.sent) >= 2))
+                        self.assertEqual(socket.sent[1]["session"], "s1")
+                        await frames.put(None)
+                        await asyncio.wait_for(task, 5)
+                    self.assertEqual(len(connections), 2)
+                    self.assertEqual(api.terminal_grants, {})
+            finally:
+                server.close()
+                await server.wait_closed()
 
     async def test_terminal_refusal_sends_reason_frame_before_closing(self):
         from types import SimpleNamespace
@@ -596,12 +744,20 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                     await call("terminal.open", {"ticket": "forged"})
                 with self.assertRaises(ValueError):
                     await call("terminal.grant", {"target": "host", "confirm": False})
-                grant = await call("terminal.grant", {"target": "host", "confirm": True})
+                with self.assertRaisesRegex(ValueError, "终端身份无效"):
+                    await call("terminal.grant", {"target": "host", "confirm": True})
+                owner = "a" * 64
+                grant = await call("terminal.grant", {"target": "host", "confirm": True, "owner": owner})
                 self.assertIn("ticket", grant)
+                self.assertEqual(await call("terminal.list", {"owner": owner}), {"sessions": []})
+                with self.assertRaisesRegex(ValueError, "终端会话不存在"):
+                    await call("terminal.rename", {"owner": owner, "session": "missing", "title": "x"})
+                with self.assertRaisesRegex(ValueError, "终端会话不存在"):
+                    await call("terminal.close", {"owner": owner, "session": "missing"})
+                self.assertEqual(await call("terminal.close_owner", {"owner": owner}), {"closed": True})
                 container = "a" * 64
-                container_grant = await call("terminal.grant", {"target": container, "confirm": True})
                 with self.assertRaisesRegex(ValueError, "容器不存在或信息不可读"):
-                    await call("terminal.open", {"ticket": container_grant["ticket"]})
+                    await call("terminal.grant", {"target": container, "confirm": True, "owner": owner})
                 result = await call("config.apply", {"password": "must-not-be-logged"})
                 await asyncio.gather(*list(broker.tasks.runners))
                 finished = await call("tasks.read", {"id": result["task"]["id"]})
@@ -806,16 +962,15 @@ class WebSessionResponseTests(unittest.IsolatedAsyncioTestCase):
         request = SimpleNamespace(host="127.0.0.1:58765", headers={"Origin": "http://127.0.0.1:58765"}, query_string="", cookies={COOKIE: token})
         module = SimpleNamespace(web=SimpleNamespace(WebSocketResponse=lambda **kwargs: Socket()), WSMsgType=SimpleNamespace(TEXT=1))
         with patch.dict(sys.modules, {"aiohttp": module}):
-            first = asyncio.create_task(api.terminal(request))
-            second = asyncio.create_task(api.terminal(request))
+            tasks = [asyncio.create_task(api.terminal(request)) for _ in range(4)]
             try:
                 await asyncio.sleep(0)
-                self.assertEqual(sum(len(items) for items in api.sockets.values()), 2)
+                self.assertEqual(sum(len(items) for items in api.sockets.values()), 4)
                 with self.assertRaisesRegex(ValueError, "数量"):
                     await api.terminal(request)
             finally:
                 prepared.set()
-                await asyncio.gather(first, second)
+                await asyncio.gather(*tasks)
             self.assertEqual(api.sockets, {})
 
     async def test_expired_session_is_401_but_csrf_rejection_is_403(self):
@@ -867,8 +1022,9 @@ class WebSessionResponseTests(unittest.IsolatedAsyncioTestCase):
         api.call = spy
         api.sessions.grant = Mock(side_effect=ValueError("授权会话无效或数量超限"))
         with patch.dict(sys.modules, {"aiohttp": aiohttp}):
-            with self.assertRaises(ValueError):
-                await api.terminal_grant(request)
+            response = await api.terminal_grant(request)
+        self.assertEqual(response.status, 400)
+        self.assertEqual(response.data["error"], "授权会话无效或数量超限")
         self.assertEqual(calls, [])  # local grant failed -> broker never issued a ticket
         self.assertEqual(api.terminal_grants, {})
 
@@ -879,20 +1035,42 @@ class WebSessionResponseTests(unittest.IsolatedAsyncioTestCase):
 
         api.call = failing
         with patch.dict(sys.modules, {"aiohttp": aiohttp}):
-            with self.assertRaises(ValueError):
-                await api.terminal_grant(request)
+            response = await api.terminal_grant(request)
+        self.assertEqual(response.status, 400)
+        self.assertEqual(response.data["error"], "broker unavailable")
         self.assertEqual(api.sessions.tickets, {})  # broker failed -> local ticket rolled back
+        self.assertEqual(api.terminal_grants, {})
+
+        async def offline(operation, params=None):
+            raise OSError("broker offline")
+
+        api.call = offline
+        with patch.dict(sys.modules, {"aiohttp": aiohttp}):
+            response = await api.terminal_grant(request)
+        self.assertEqual(response.status, 503)
+        self.assertIn("维护服务不可用", response.data["error"])
+        self.assertEqual(api.sessions.tickets, {})
         self.assertEqual(api.terminal_grants, {})
 
         api.call = spy
         with patch.dict(sys.modules, {"aiohttp": aiohttp}):
             response = await api.terminal_grant(request)
+        first_ticket = response.data["ticket"]
         self.assertEqual(len(api.sessions.tickets), 1)
         self.assertEqual(len(api.terminal_grants), 1)
-        self.assertEqual(response.data["ticket"], next(iter(api.terminal_grants)))
-        self.assertEqual(api.terminal_grants[response.data["ticket"]]["broker"], "broker-ticket")
+        self.assertEqual(first_ticket, next(iter(api.terminal_grants)))
+        self.assertEqual(api.terminal_grants[first_ticket]["broker"], "broker-ticket")
         # The browser never re-enter a password: the grant carries only the target plus the server-side confirmation.
-        self.assertEqual(calls, [("terminal.grant", {"target": "host", "confirm": True})])
+        self.assertEqual(calls, [("terminal.grant", {"target": "host", "confirm": True, "owner": api.owner(token)})])
+
+        calls.clear()
+        request.json = AsyncMock(return_value={"session": "s" * 16, "target": "host", "confirm": True})
+        with patch.dict(sys.modules, {"aiohttp": aiohttp}):
+            response = await api.terminal_grant(request)
+        second_ticket = response.data["ticket"]
+        self.assertNotEqual(second_ticket, first_ticket)
+        self.assertEqual(api.terminal_grants[second_ticket]["broker"], "broker-ticket")
+        self.assertEqual(calls, [("terminal.grant", {"target": "host", "confirm": True, "owner": api.owner(token), "session": "s" * 16})])
 
     async def test_content_security_policy_names_websocket_origin_only_for_valid_host(self):
         from types import SimpleNamespace
@@ -902,6 +1080,19 @@ class WebSessionResponseTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("connect-src 'self' ws://[fe80::1]:58765;", api.content_security_policy(SimpleNamespace(host="[fe80::1]:58765")))
         for host in ("192.168.199.229:8080", "bad host:58765", "evil;x:58765"):
             self.assertIn("connect-src 'self';", api.content_security_policy(SimpleNamespace(host=host)))
+        policy = api.content_security_policy(SimpleNamespace(host="192.168.199.229:58765"))
+        # xterm injects runtime <style> elements for font size and ANSI colours.
+        self.assertIn("style-src-elem 'self' 'unsafe-inline';", policy)
+        self.assertIn("style-src-attr 'unsafe-inline';", policy)
+
+    async def test_revoke_without_cookie_keeps_existing_sessions(self):
+        from unittest.mock import AsyncMock
+        from haos_manager.webapi import WebAPI
+        api = WebAPI({})
+        token, _ = api.sessions.create()
+        api.call = AsyncMock(side_effect=AssertionError("broker must not be called without a cookie"))
+        await api.revoke(None)
+        self.assertIsNotNone(api.sessions.get(token))
 
 
 class CliPasswordTests(unittest.TestCase):
@@ -1043,7 +1234,8 @@ class ManagerArtifactAuditTests(unittest.TestCase):
             for source in (PACKAGE / "src/haos_manager").glob("*.py"):
                 self.put(package, "src/haos_manager/" + source.name, source.read_bytes())
                 self.put(target, "usr/lib/haos-manager/haos_manager/" + source.name, source.read_bytes())
-            for name in ("index.html", "app.js", "keygen.js", "style.css", "favicon.svg"):
+            for name in ("index.html", "app.js", "keygen.js", "style.css", "favicon.svg",
+                         "terminal.html", "terminal.js", "terminal.css", "terminal-client.js"):
                 data = (PACKAGE / "assets" / name).read_bytes()
                 self.put(package, "assets/" + name, data)
                 self.put(target, "usr/share/haos-manager/" + name, data)
@@ -1117,6 +1309,11 @@ class ManagerArtifactAuditTests(unittest.TestCase):
             ("assets/app.js", b'\ndocument.body.innerHTML = "x";\n', "动态执行或危险 DOM 写入"),
             ("assets/keygen.js", b'\neval("x");\n', "动态执行或危险 DOM 写入"),
             ("assets/keygen.js", b'\nimport("evil");\n', "动态执行或危险 DOM 写入"),
+            ("assets/terminal.html", b'<script>alert(1)</script>', "外部资源、内联脚本或内联事件"),
+            ("assets/terminal.html", b'<button onclick="alert(1)">x</button>', "外部资源、内联脚本或内联事件"),
+            ("assets/terminal.js", b'\neval("x");\n', "动态执行或危险 DOM 写入"),
+            ("assets/terminal-client.js", b'\ndocument.body.innerHTML = "x";\n', "动态执行或危险 DOM 写入"),
+            ("assets/terminal.css", b'\n@import url("https://evil.invalid/x.css");\n', "样式存在外部资源引用"),
             ("assets/style.css", b'\n@import url("https://evil.invalid/x.css");\n', "样式存在外部资源引用"),
         ]
         for relative, payload, pattern in cases:

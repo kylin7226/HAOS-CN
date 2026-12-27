@@ -1,0 +1,55 @@
+.terminal-app { display: flex; flex-direction: column; gap: 10px; min-width: 0; max-width: 100%; }
+.terminal-top { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.terminal-tabs { display: flex; align-items: center; gap: 6px; flex: 1 1 260px; min-width: 0; overflow-x: auto; padding-bottom: 2px; }
+.terminal-tabs-empty { padding: 8px 4px; }
+.terminal-tab { display: inline-flex; align-items: center; flex: 0 0 auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); overflow: hidden; }
+.terminal-tab.active { border-color: var(--accent-line); background: var(--accent-bg); }
+.terminal-tab-main { border: 0; border-radius: 0; background: transparent; min-height: 40px; padding: 6px 10px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.terminal-tab.active .terminal-tab-main { color: var(--accent-strong); }
+.terminal-tab-close { border: 0; border-left: 1px solid var(--line); border-radius: 0; background: transparent; min-width: 40px; min-height: 40px; padding: 0; font-size: 18px; line-height: 1; color: var(--muted); }
+.terminal-tab-close:hover:not(:disabled) { color: var(--bad); background: var(--bad-bg); }
+.terminal-target { width: auto; min-width: 150px; max-width: 260px; min-height: 40px; flex: 0 1 220px; }
+.terminal-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.terminal-actions button { min-height: 38px; padding: 6px 11px; font-size: 13px; }
+.terminal-status { min-height: 22px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.terminal-viewport { position: relative; width: 100%; height: 58vh; min-height: 320px; padding: 0; border: 1px solid var(--line); border-radius: 9px; background: #0b1017; overflow: hidden; }
+.terminal-viewport .xterm { height: 100%; padding: 6px; }
+.terminal-viewport .xterm-viewport { background: #0b1017 !important; }
+.terminal-placeholder { position: absolute; inset: 0; z-index: 2; display: grid; place-items: center; padding: 24px; text-align: center; color: var(--muted); background: rgba(11, 16, 23, .92); pointer-events: none; }
+.terminal-keybar { display: flex; gap: 6px; overflow-x: auto; padding: 2px 0 4px; max-width: 100%; }
+.terminal-keybar[hidden] { display: none; }
+.terminal-key { flex: 0 0 auto; min-width: 42px; min-height: 40px; padding: 4px 10px; font-family: var(--mono); font-size: 12.5px; }
+.terminal-paste-panel { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
+.terminal-paste-panel[hidden] { display: none; }
+.terminal-paste-input { min-height: 90px; }
+.terminal-paste-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.terminal-paste-actions button { min-height: 40px; }
+.terminal-note { margin: 0; }
+.terminal-app.terminal-maximized { position: fixed; inset: 0; z-index: 200; margin: 0; padding: 12px; background: var(--bg); overflow: auto; }
+.terminal-app.terminal-maximized .terminal-viewport { height: calc(100dvh - 260px); min-height: 260px; }
+.terminal-app.terminal-maximized .terminal-note { display: none; }
+
+.terminal-page { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; }
+.terminal-page-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--sidebar); }
+.terminal-page-header .brand { margin: 0; }
+.terminal-back { display: inline-flex; align-items: center; min-height: 38px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--raised); text-decoration: none; font-size: 13px; }
+.terminal-back:hover { border-color: var(--accent-line); background: var(--hover); }
+.terminal-page-main { flex: 1; width: 100%; max-width: 1480px; margin: 0 auto; padding: 18px 20px 28px; }
+.terminal-page-panel { margin-bottom: 0; }
+.terminal-page-panel h1 { font-size: 22px; margin: 0; }
+.terminal-app.standalone { min-height: calc(100dvh - 210px); }
+.terminal-app.standalone .terminal-viewport { height: calc(100dvh - 320px); min-height: 320px; }
+.terminal-login-hint { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+
+@media (max-width: 720px) {
+  .terminal-tabs { flex-basis: 100%; }
+  .terminal-target { flex: 1 1 160px; max-width: none; }
+  .terminal-viewport { height: 52vh; min-height: 300px; }
+  .terminal-app.standalone { min-height: calc(100dvh - 190px); }
+  .terminal-app.standalone .terminal-viewport { height: calc(100dvh - 360px); min-height: 280px; }
+  .terminal-page-main { padding: 12px 12px 22px; }
+  .terminal-page-panel { padding: 14px; }
+  .terminal-actions button { flex: 1 1 auto; }
+  .terminal-app.terminal-maximized { padding: 8px; }
+  .terminal-app.terminal-maximized .terminal-viewport { height: calc(100dvh - 300px); min-height: 220px; }
+}

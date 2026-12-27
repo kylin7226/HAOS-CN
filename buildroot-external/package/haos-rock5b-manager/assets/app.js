@@ -72,7 +72,7 @@
     addons: { rows: [], at: null, busy: false },
     backups: { rows: [], at: null, busy: false },
     files: { roots: [], rootsLoaded: false, root: 'data', path: '', entries: [], total: 0, nextCursor: null, showHidden: false, busy: false, error: '', editor: null, renaming: null, upload: null, message: '', messageKind: '' },
-    terminal: { term: null, fit: null, ws: null, target: '', ready: false, connecting: false, observer: null, disposables: [], outputPending: 0, generation: 0, unavailable: '', resume: '', resumeAt: 0, resumeTimer: 0, resizeTimer: 0, resizeSent: '' }
+    terminal: { target: '', unavailable: '' }
   };
   let confirmResolve = null;
   let confirmFocus = null;
@@ -435,7 +435,7 @@
   function expireSession() {
     S.sessionGeneration++;
     disposeSSH?.(); disposeSSH = null; S.ssh.needsRefresh = true;
-    S.authenticated = false; S.csrf = ''; closeTerminal('会话失效；终端连接已关闭，宿主 PTY 回收结果需由后端确认。');
+    S.authenticated = false; S.csrf = ''; destroyTerminalUI();
     S.rollbackTokens.clear(); S.rebuildTargets.clear();
     S.ota.result = null; S.ota.at = null; S.ota.busy = false; S.ota.reason = '会话已失效，须重新读取 OTA 状态';
     S.slots.result = null; S.slots.at = null; S.slots.busy = false; S.slots.error = '';
@@ -760,7 +760,7 @@
   }
   function navigate(focus = true) {
     const requested = location.hash.slice(1).split('?')[0]; const page = Object.hasOwn(PAGES, requested) ? requested : 'overview';
-    if (S.page === 'terminal' && page !== 'terminal' && (S.terminal.ws || S.terminal.connecting)) closeTerminal('离开终端页，连接已关闭；请核对后端 PTY 回收结果。');
+    if (S.page === 'terminal' && page !== 'terminal') destroyTerminalUI();
     S.page = page;
     if (!S.authenticated) return;
     document.querySelectorAll('nav [data-page]').forEach((a) => { if (a.dataset.page === page) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
@@ -3663,228 +3663,57 @@
     promise.then((ok) => { if (!ok && terminalResources === promise) terminalResources = null; }, () => { if (terminalResources === promise) terminalResources = null; });
     return promise;
   }
+  let terminalUI = null;
+  function destroyTerminalUI() {
+    if (!terminalUI) return;
+    try { terminalUI.destroy(); } catch (error) { /* ignore */ }
+    terminalUI = null;
+  }
   function renderTerminal(root) {
     const t = S.terminal; const p = panel('终端');
-    const options = [['host', '宿主（root）']];
-    list(S.state?.containers).forEach((c) => { if (terminalTargetable(c)) options.push([String(c.id), `${text(c.name || c.id)}（容器）`]); });
-    // Only eligible targets are listed (no "状态未知" placeholder); a stale selection falls back to host.
-    const dropped = t.target && t.target !== 'host' && !options.some(([id]) => id === t.target) ? t.target : '';
-    if (dropped) t.target = 'host';
-    const target = select(options, t.target || 'host'); target.id = 'terminal-target';
-    const permission = node('p', 'small muted'); permission.id = 'terminal-permission';
-    const form = node('form'); const connect = node('button', 'danger-button', '连接'); connect.type = 'submit'; connect.id = 'terminal-connect';
-    const status = node('p', 'small muted', '未连接'); status.id = 'terminal-status';
-    const viewport = node('div', 'terminal-viewport'); viewport.id = 'terminal-viewport';
-    const exitFocus = button('移出终端焦点', () => $('terminal-close').focus()); exitFocus.id = 'terminal-focus-exit';
-    const close = button('断开连接', () => closeTerminal('已断开连接。')); close.id = 'terminal-close';
-    const retry = button('重试加载终端资源', () => { resetTerminalResources(); renderPage(); }); retry.id = 'terminal-retry'; retry.hidden = !t.unavailable || S.demo;
-    const int = button('发送 Ctrl+C', () => sendTerminal({ type: 'signal', signal: 'INT' })); int.id = 'terminal-int';
-    const term = button('结束会话进程', async () => {
-      if (await confirmAction('结束会话进程', '终止当前命令行的进程组，正在运行的命令会被中断。', { target: t.target })) sendTerminal({ type: 'signal', signal: 'TERM' });
-    }, 'danger-button'); term.id = 'terminal-term';
-    const updateTarget = () => {
-      t.target = target.value;
-      const c = list(S.state?.containers).find((v) => String(v.id) === target.value);
-      permission.textContent = target.value === 'host' ? '以 root 身份进入宿主命令行，可以执行任意命令。' : `进入容器 ${text(c?.name || target.value)} 的命令行，权限与容器本身相同。`;
-      const blocked = target.value !== 'host' && (dockerAvailable() !== true || !terminalTargetable(c));
-      const available = typeof window.Terminal === 'function' && typeof window.FitAddon?.FitAddon === 'function';
-      connect.disabled = blocked || !available || !!t.unavailable || !S.csrf || t.connecting || !!t.ws;
-      if ($('terminal-retry')) $('terminal-retry').hidden = !t.unavailable || S.demo;
-      if (!available || t.unavailable) {
-        const reason = t.unavailable || '正在加载终端组件…';
-        viewport.replaceChildren(empty(reason)); status.textContent = reason;
-      } else if (blocked) status.textContent = `目标不可用：${text(c?.reason, dockerAvailable() === false ? 'Docker 不可达' : '容器未运行或没有 shell')}。`;
-      else status.textContent = '未连接';
-    };
-    target.addEventListener('change', updateTarget);
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault(); if (connect.disabled || t.connecting || t.ws) return;
-      t.connecting = true; connect.disabled = true; target.disabled = true;
-      const generation = ++t.generation; const selectedTarget = target.value;
-      status.textContent = '正在连接…';
-      try {
-        const grant = await api('/api/terminal/grant', 'POST', { target: selectedTarget });
-        if (generation !== t.generation || S.page !== 'terminal' || !S.authenticated) return;
-        if (typeof grant.ticket !== 'string' || !grant.ticket || grant.ticket.length > 8192) throw new Error('后端没有返回有效的一次性终端 ticket。');
-        startTerminal(grant.ticket, selectedTarget, generation);
-      } catch (error) {
-        if (generation === t.generation) { status.textContent = `无法连接：${error.message}`; t.connecting = false; target.disabled = false; connect.disabled = !S.csrf; }
+    const head = node('div', 'section-heading');
+    head.append(node('h2', '', '交互式终端'));
+    const standalone = node('a', 'small', '在新页面打开独立终端');
+    standalone.href = '/terminal'; standalone.target = '_blank'; standalone.rel = 'noopener';
+    head.append(standalone);
+    const description = note('支持宿主 root 与运行中的受管/独立容器；会话在后台保留，可多窗口接入、重命名和关闭。终端内容不录制。');
+    const mount = node('div', 'terminal-mount'); mount.id = 'terminal-app';
+    const loader = node('p', 'small muted', '正在加载终端组件…'); loader.id = 'terminal-loader-status';
+    const retry = button('重试加载终端资源', () => { resetTerminalResources(); renderPage(); }, 'small-button'); retry.id = 'terminal-retry'; retry.hidden = true;
+    p.append(head, description, mount, loader, retry);
+    root.append(p);
+    if (S.demo) {
+      t.unavailable = '隔离演示不开放真实 PTY；本地 xterm 资源未加载，不请求缺失的 vendor 文件。';
+      loader.textContent = t.unavailable;
+      mount.replaceChildren(empty(t.unavailable));
+      return;
+    }
+    loadTerminalResources().then((ok) => {
+      if (S.page !== 'terminal' || !mount.isConnected) return;
+      if (!ok || !window.HaosTerminalUI) {
+        const reason = t.unavailable || '终端组件加载失败，可重试加载资源。';
+        loader.textContent = reason;
+        mount.replaceChildren(empty(reason));
+        retry.hidden = false;
+        return;
       }
-    });
-    append(form, append(node('div', 'form-grid'), field('连接目标', target)), S.demo ? note('隔离演示不提供真实命令行。') : node('div'), append(node('div', 'form-actions'), connect));
-    append(p, permission, form, status, append(node('div', 'toolbar'), exitFocus, close, retry, int, term), viewport, note('终端内容不录制。Shift+Tab 可离开终端输入，或使用上方“移出终端焦点”；离开此页会断开连接。'));
-    if (dropped) p.append(note(`先前选择的终端目标 ${text(dropped)} 已不在可选列表（容器已停止、身份未识别或没有 shell），已改回宿主；请重新选择目标。`, 'warning'));
-    root.append(p); updateTarget(); updateTerminalControls();
-    loadTerminalResources().then(() => { if (S.page === 'terminal' && target.isConnected && !t.ws && !t.connecting) { updateTarget(); updateTerminalControls(); } });
-  }
-  const TERMINAL_RESUME_WINDOW = 50000;
-  const TERMINAL_RESUME_INTERVAL = 1000;
-  const TERMINAL_RESIZE_DELAY = 200;
-  const TERMINAL_RESUME_GONE = '连接中断，正在尝试接回会话…';
-  const TERMINAL_RESUME_FAILED = '会话无法接回，请重新连接';
-  const TERMINAL_REASONS = {
-    ticket: '授权已失效，请重新点击连接', limit: '终端会话数量已达上限，请先断开其他终端',
-    container_missing: '容器不存在，请到容器页刷新列表', container_not_running: '容器未运行，请先启动容器',
-    container_unmanaged: '容器身份未经确认，不能进入终端', container_identity: '容器身份无效',
-    unavailable: '维护服务暂不可用，请稍后重试', closed: '连接已中断，请重新连接',
-  };
-  function terminalTargetLabel(target) {
-    if (target === 'host') return '宿主（root）';
-    const c = list(S.state?.containers).find((v) => String(v.id) === String(target));
-    return `容器 ${text(c?.name || target)}`;
-  }
-  function startTerminal(ticket, target, generation) {
-    const t = S.terminal;
-    try {
-      t.term = new window.Terminal({ cursorBlink: false, fontFamily: 'ui-monospace, Consolas, monospace', fontSize: 13, scrollback: 2000, convertEol: false, screenReaderMode: true, theme: { background: '#0c1117', foreground: '#d6e3f3', cursor: '#72d4ec' } });
-      t.fit = new window.FitAddon.FitAddon(); t.term.loadAddon(t.fit);
-      t.term.attachCustomKeyEventHandler((event) => {
-        if (event.type === 'keydown' && event.key === 'Tab' && event.shiftKey) {
-          event.preventDefault(); $('terminal-focus-exit')?.focus(); return false;
-        }
-        return true;
+      loader.textContent = '';
+      retry.hidden = true;
+      destroyTerminalUI();
+      terminalUI = window.HaosTerminalUI.mount(mount, {
+        csrf: S.csrf,
+        initialTarget: t.target || 'host',
+        confirmAction: (title, message) => confirmAction(title, message),
+        onTargetChange: (value) => { t.target = value; },
+        onStatus: (value) => {
+          if ($('terminal-loader-status')) $('terminal-loader-status').textContent = '';
+          const banner = $('session-terminal');
+          if (!banner) return;
+          banner.hidden = !/^已连接/.test(value);
+          banner.textContent = banner.hidden ? '' : `${value} · 离开此页会断开当前窗口，会话保留在后台`;
+        },
       });
-      $('terminal-viewport').replaceChildren(); t.term.open($('terminal-viewport')); t.fit.fit();
-      t.target = target; t.resizeSent = '';
-      t.disposables.push(t.term.onData((data) => {
-        if (data.length > 16384) { announce('单次终端输入超过 16 KiB，已拒绝。'); return; }
-        sendTerminal({ type: 'input', data });
-      }));
-      t.observer = new ResizeObserver(fitTerminal); t.observer.observe($('terminal-viewport'));
-      openTerminalSocket(ticket, generation, false);
-    } catch (error) { closeTerminal(`终端初始化失败：${error.message}`); }
-  }
-  // 首次授权与断线接回共用同一条 WS：仅第一帧的票据来源不同（授权票据 / resume 票据）。
-  function openTerminalSocket(ticket, generation, resuming) {
-    const t = S.terminal; const target = t.target;
-    const url = new URL('/api/terminal', location.href); url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    // Ticket is sent once in the first frame. Never put it in URL, DOM, storage or task records.
-    const ws = new WebSocket(url.href); t.ws = ws;
-    ws.addEventListener('open', () => {
-      if (generation !== t.generation || !S.authenticated) { ws.close(); return; }
-      ws.send(JSON.stringify({ ticket })); ticket = '';
-      $('terminal-status').textContent = resuming ? TERMINAL_RESUME_GONE : '正在建立会话…';
     });
-    ws.addEventListener('message', (event) => {
-      if (generation !== t.generation) return;
-      if (typeof event.data !== 'string' || event.data.length > MAX_TEXT) { closeTerminal('终端帧无效或超过 256 KiB，连接已关闭。'); return; }
-      let message;
-      try { message = JSON.parse(event.data); } catch { closeTerminal('终端协议无法解析，连接已关闭。'); return; }
-      if (message.type === 'attached') {
-        // 每次成功连接（含接回）都会带来新的 resume 票据，始终以最新一帧为准。
-        t.resume = typeof message.resume === 'string' && message.resume && message.resume.length <= 8192 ? message.resume : '';
-        if (resuming) {
-          // 接回的 PTY 已存在，后端不会重发 ready；attached 即表示接回成功。
-          t.ready = true; t.connecting = false; clearInterval(t.resumeTimer); t.resumeTimer = 0;
-          $('terminal-status').textContent = `已连接 · ${terminalTargetLabel(target)}`;
-          announce('终端会话已接回。');
-        }
-        // 接回后的 PTY 可能保留旧尺寸：attach 之后强制重发一次当前尺寸。
-        sendTerminalResize(true); updateTerminalControls();
-      } else if (message.type === 'ready') {
-        t.ready = true; t.connecting = false;
-        $('terminal-status').textContent = `已连接 · ${terminalTargetLabel(target)}`;
-        $('session-terminal').hidden = false; $('session-terminal').textContent = `终端已连接 · ${terminalTargetLabel(target)} · 离开此页会断开`;
-        fitTerminal(); updateTerminalControls(); t.term?.focus(); announce('终端已就绪。');
-      } else if (message.type === 'output' && typeof message.data === 'string') {
-        if (message.data.length > MAX_TEXT || t.outputPending + message.data.length > 1048576) { closeTerminal('终端输出积压超过 1 MiB，已断开连接。'); return; }
-        const size = message.data.length; t.outputPending += size;
-        t.term?.write(message.data, () => { if (generation === t.generation) t.outputPending = Math.max(0, t.outputPending - size); });
-      } else if (message.type === 'closed') {
-        closeTerminal(`会话已结束${message.reason ? `：${text(message.reason)}` : ''}。`, true);
-      } else if (typeof message.error === 'string') {
-        closeTerminal(`无法连接：${TERMINAL_REASONS[message.code] || text(message.error, '后端拒绝了连接')}${TERMINAL_REASONS[message.code] ? `（${text(message.error)}）` : ''}`, true);
-      } else { closeTerminal('收到无法识别的终端数据，已断开连接。'); }
-    });
-    ws.addEventListener('error', () => {
-      if (generation !== t.generation || resuming) return;
-      const blocked = Date.now() - (S.cspBlocked?.at || 0) < 5000 && S.cspBlocked?.uri?.startsWith('ws');
-      $('terminal-status').textContent = blocked
-        ? '浏览器安全策略阻止了 WebSocket 连接（CSP connect-src）。请更新固件，或换用最新版 Chrome / Edge / Firefox。'
-        : '无法建立 WebSocket 连接：网络不通、服务未运行或被浏览器拦截。';
-    });
-    ws.addEventListener('close', (event) => {
-      // closeTerminal 会先递增 generation，因此走到这里的一律不是前端主动关闭。
-      if (generation !== t.generation) return;
-      if (!resuming) t.resumeAt = Date.now();
-      const remaining = TERMINAL_RESUME_WINDOW - (Date.now() - t.resumeAt);
-      // 1008 表示后端拒绝接回（票据已用 / 过期 / 会话失效），不再重试。
-      if (t.resume && event.code !== 1008 && remaining > 0) scheduleTerminalResume(event.code, remaining);
-      else closeTerminal(`${resuming || t.resume ? `${TERMINAL_RESUME_FAILED}；` : ''}${event.code === 1008 ? '后端拒绝了连接：授权或登录已失效，请重新连接。' : `连接已断开（${event.code}）。`}`, resuming);
-    });
-  }
-  // 断线接回：每秒重试一次，直到 50 秒窗口结束；终端画面保留，期间不发送输入。
-  function scheduleTerminalResume(code, remaining) {
-    const t = S.terminal; const generation = t.generation;
-    const ws = t.ws; t.ws = null; t.ready = false; t.connecting = true;
-    if (ws && ws.readyState < WebSocket.CLOSING) ws.close(1000, 'client closed');
-    $('terminal-status').textContent = `${TERMINAL_RESUME_GONE}（${code}，剩余 ${Math.ceil(remaining / 1000)} 秒）`;
-    updateTerminalControls();
-    clearInterval(t.resumeTimer); t.resumeTimer = setInterval(() => {
-      if (generation !== t.generation || !t.resume || !S.authenticated) { stopTerminalResume(); return; }
-      const left = TERMINAL_RESUME_WINDOW - (Date.now() - t.resumeAt);
-      if (left <= 0) { closeTerminal(`${TERMINAL_RESUME_FAILED}；接回窗口已到（${TERMINAL_RESUME_WINDOW / 1000} 秒）。`); return; }
-      if (t.ws && t.ws.readyState < WebSocket.CLOSING) return;
-      openTerminalSocket(t.resume, generation, true);
-    }, TERMINAL_RESUME_INTERVAL);
-  }
-  function stopTerminalResume() {
-    const t = S.terminal; clearInterval(t.resumeTimer); t.resumeTimer = 0;
-    const ws = t.ws; t.ws = null; if (ws && ws.readyState < WebSocket.CLOSING) ws.close(1000, 'client closed');
-    t.resume = '';
-  }
-  function sendTerminal(frame) {
-    const t = S.terminal;
-    if (!t.ready || t.ws?.readyState !== WebSocket.OPEN) return false;
-    if (t.ws.bufferedAmount > MAX_TEXT) { closeTerminal('终端发送缓冲超过 256 KiB，已关闭；不重放积压输入。'); return false; }
-    t.ws.send(JSON.stringify(frame)); return true;
-  }
-  // 只有尺寸与上次已发送的不同（或强制）时才发送 resize。
-  function sendTerminalResize(force = false) {
-    const t = S.terminal;
-    const cols = Math.min(400, Math.max(2, t.term?.cols || 0)); const rows = Math.min(200, Math.max(1, t.term?.rows || 0));
-    if (!t.term || cols < 2 || rows < 1) return;
-    const size = `${cols}x${rows}`;
-    if (!force && size === t.resizeSent) return;
-    if (sendTerminal({ type: 'resize', cols, rows })) t.resizeSent = size;
-  }
-  function fitTerminal() {
-    const t = S.terminal;
-    if (!t.term || !t.fit || !$('terminal-viewport')) return;
-    try {
-      t.fit.fit();
-      // 连续变化时用定时器合并，最多每 200 毫秒发送一次。
-      if (t.resizeTimer) return;
-      t.resizeTimer = setTimeout(() => { t.resizeTimer = 0; if (t.ready) sendTerminalResize(); }, TERMINAL_RESIZE_DELAY);
-    }
-    catch { if ($('terminal-status')) $('terminal-status').textContent = '终端尺寸适配失败；请关闭后手动重新授权，不自动新建。'; }
-  }
-  function closeTerminal(reason, backendClosed = false) {
-    const t = S.terminal; t.generation++; t.ready = false; t.connecting = false;
-    clearInterval(t.resumeTimer); t.resumeTimer = 0; t.resume = ''; t.resumeAt = 0;
-    clearTimeout(t.resizeTimer); t.resizeTimer = 0; t.resizeSent = '';
-    t.observer?.disconnect(); t.observer = null;
-    t.disposables.forEach((d) => d.dispose()); t.disposables = [];
-    const ws = t.ws; t.ws = null;
-    if (ws && ws.readyState < WebSocket.CLOSING) ws.close(1000, 'client closed');
-    t.term?.dispose(); t.term = null; t.fit = null; t.outputPending = 0;
-    $('session-terminal').hidden = true; $('session-terminal').textContent = '';
-    if ($('terminal-status')) $('terminal-status').textContent = reason || '会话已结束；未自动重连。';
-    if ($('terminal-viewport')) $('terminal-viewport').replaceChildren(empty(backendClosed ? reason : '未连接'));
-    updateTerminalControls();
-  }
-  function updateTerminalControls() {
-    const t = S.terminal;
-    ['terminal-int', 'terminal-term'].forEach((id) => { if ($(id)) $(id).disabled = !t.ready; });
-    if ($('terminal-close')) $('terminal-close').disabled = !t.ws && !t.connecting;
-    if ($('terminal-target')) $('terminal-target').disabled = !!t.ws || t.connecting;
-    if ($('terminal-connect')) {
-      const target = $('terminal-target')?.value || t.target;
-      const c = list(S.state?.containers).find((v) => String(v.id) === target);
-      const blocked = target !== 'host' && (dockerAvailable() !== true || !terminalTargetable(c));
-      const available = typeof window.Terminal === 'function' && typeof window.FitAddon?.FitAddon === 'function';
-      $('terminal-connect').disabled = blocked || !available || !!t.ws || t.connecting || !!t.unavailable || !S.csrf;
-    }
   }
 
   function renderSettings(root) {
@@ -4029,7 +3858,7 @@
   setSidebarOpen(false);
   window.addEventListener('hashchange', () => navigate());
   document.addEventListener('securitypolicyviolation', (event) => { S.cspBlocked = { at: Date.now(), uri: String(event.blockedURI || ''), directive: String(event.effectiveDirective || '') }; });
-  window.addEventListener('pagehide', () => { disposeSSH?.(); disposeSSH = null; S.active = false; closeTerminal('页面已关闭。'); });
+  window.addEventListener('pagehide', () => { disposeSSH?.(); disposeSSH = null; S.active = false; destroyTerminalUI(); });
   window.addEventListener('pageshow', () => { if (!S.active) { S.active = true; bootstrap(); } });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && S.authenticated) { fetchMetrics(); fetchState(false); } });
   setInterval(() => {

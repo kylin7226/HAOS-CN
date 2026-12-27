@@ -218,7 +218,23 @@ CI 运行 `51783452824`）已 URL OTA 装板到 A 槽并 mark-good：板端确�
 刷新保留当前条数、切换子页重置；任务弹窗默认展示最新 20 条并提供「显示更多」。
 本地 568 项测试通过（3 项跳过）；fixture 浏览器在 390px 与 320px 检查 11 个页面无横向溢出、
 无非复选框控件小于 36px、无 console 错误，并验证 311 条指标分页/刷新/切页、文件卡片与
-编辑器/确认弹窗、33 条任务分页、抽屉滚动锁及 favicon 200。尚未构建新镜像，移动端适配未板端验证。
+编辑器/确认弹窗、33 条任务分页、抽屉滚动锁及 favicon 200。
+dev 镜像 `18.5.dev518975954430001`（提交 `4454ae7`，CI 运行 `51897595443`）已通过管理器
+URL OTA 装板到 B 槽并 mark-good（A 槽保留 `18.5.dev517834528240001`，自动配置备份
+`pre-ota.url_install-20261226-132721`，slug `fa70ff51`）；重启后 Core `2026.12.3` 与
+Supervisor/Docker/SSH/NTP 正常。板端 390/320 浏览器回归 11 页无横向溢出、无非复选框控件
+小于 36px、无 console 错误与网络失败：真实 283 条指标初始 30 条、再显示 30 条后刷新保持 60 条、
+显示全部 283 条、切页重置 30 条，CPU 子页 62 条同样分页；文件页 11 行卡片布局与重命名/
+删除确认弹窗取消正常；任务弹窗 50 条按 20/40/50 分批显示；抽屉滚动锁、同源 favicon 200
+与 `viewport-fit=cover` 均通过。
+2026-12-27 终端能力修订（A1 正常终端体验 + A2 持久会话与独立页面）：持久 PTY 会话、最多 2 个会话与
+空闲回收、多窗口接入/回放、重命名/关闭/断开、独立 `/terminal` 页面、复制/粘贴面板、移动端快捷键栏、
+字号调整、全屏、自动重连及正确 shell 环境；授权前预检会话上限与容器状态，失败保留当前连接；CSP 仅放开
+xterm 运行所需的 `style-src-elem`/`style-src-attr` 内联样式（脚本仍严格同源）；管理器与独立终端在演示/
+未登录状态不加载 xterm 资源。本地 571 项测试通过（3 项跳过），fixture 浏览器验证管理器与独立页面的
+宿主终端命令/环境/缩放、会话上限与错误保留、重命名/关闭确认、粘贴、快捷键栏、字号 13↔14px、全屏、
+复制选中（含选区高亮与剪贴板内容）、双窗口同时接入与双向广播、断线自动恢复（含一次授权失败重试）、
+320/390 移动端无横向溢出且控件 ≥36px、演示/未登录禁用提示，均无 console/CSP 异常；尚未构建新镜像与板端验证。
 文件页提供命名 root（data/overlay/boot 可写，etc/root 只读视图）内的浏览、文本编辑、
 新建/重命名/删除（不递归）、分块上传与流式下载，逐段 `openat`/`O_NOFOLLOW` 拒绝符号链接、
 `..` 与特殊文件，保存用乐观并发校验与原子替换，boot（vfat）写入需额外确认；
@@ -254,7 +270,7 @@ Python 3.12.15/AArch64、全部十个分发包版本、加载路径和原生扩�
 | 功能 | 当前代码能力与未完成边界 |
 | --- | --- |
 | 宿主/网络/逐服务环境 | hostname/timezone/NTP 支持生产写入 `/mnt/overlay` 持久化文件并回读，失败恢复旧文件，NTP 变更重启 `systemd-timesyncd` 失败时回滚；网络 IPv4 通过独立入口经官方 `ha network update` 修改，须预览令牌、显式二次确认、120 秒宿主计时回退和新连接确认，确认令牌随 `network.status` 下发；IPv6 支持 `auto/manual(映射官方 static)/disabled` 与静态地址、前缀、网关、DNS（接口表显示 IPv6 字段，确认结果回读 `readback_ok/mismatches`）；管理器自身配置仍只读并给出原因。NTP 服务重启与宿主时区写入往返已在 dev 镜像板端验证；hostname/NTP 写入、IPv4/IPv6 网络变更仅隔离测试验证，未装板 |
-| SSH/TTY | 生产后端 `ssh_live.py` 原子写入 `/root/.ssh/authorized_keys`（0600、root:root）并启停官方 Dropbear（固定 22222、仅公钥认证），CONFIG 来源冲突禁写；事务到期 / 重启由 broker 守护回退，trial/final 须从真实新 SSH 连接执行 `haos-manager ssh-confirm`（journal 公钥认证记录核对新连接与指纹，允许 1 秒整秒误差），停用须重新输入管理员密码并撤销全部会话。停用跨重启持久：停用时写入数据分区的 `/mnt/data/haos-manager/ssh-disabled`（根文件系统只读，`/etc` 不可写），官方 `dropbear.service` 的管理器 drop-in 以 `ConditionFileNotEmpty=!` 该标记为开机条件（并要求数据分区先挂载），开机 `haos-manager restore` 对账按已提交状态停止服务并补写标记（仅对经管理器事务明确提交的状态生效；宿主公钥与提交状态不一致则拒绝自动停止）。网页支持浏览器端 tweetnacl-js 1.0.3 Ed25519 密钥对生成（纯 HTTP 可用，不依赖 WebCrypto；私钥仅下载一次、不上传，指纹由宿主预览显示）与 `.pub` 上传。网页终端经 WebSocket 转发 broker PTY：应用层心跳、慢客户端 `pause/resume` 背压、PTY 回收有界、断开后 60 秒内可用一次性票据接回。实机权限与官方导入流程已单独核对；生产写入、新连接确认与重启持久化的板端结果见下文「验证状态」；救援 TTY 保持只读 |
+| SSH/TTY | 生产后端 `ssh_live.py` 原子写入 `/root/.ssh/authorized_keys`（0600、root:root）并启停官方 Dropbear（固定 22222、仅公钥认证），CONFIG 来源冲突禁写；事务到期 / 重启由 broker 守护回退，trial/final 须从真实新 SSH 连接执行 `haos-manager ssh-confirm`（journal 公钥认证记录核对新连接与指纹，允许 1 秒整秒误差），停用须重新输入管理员密码并撤销全部会话。停用跨重启持久：停用时写入数据分区的 `/mnt/data/haos-manager/ssh-disabled`（根文件系统只读，`/etc` 不可写），官方 `dropbear.service` 的管理器 drop-in 以 `ConditionFileNotEmpty=!` 该标记为开机条件（并要求数据分区先挂载），开机 `haos-manager restore` 对账按已提交状态停止服务并补写标记（仅对经管理器事务明确提交的状态生效；宿主公钥与提交状态不一致则拒绝自动停止）。网页支持浏览器端 tweetnacl-js 1.0.3 Ed25519 密钥对生成（纯 HTTP 可用，不依赖 WebCrypto；私钥仅下载一次、不上传，指纹由宿主预览显示）与 `.pub` 上传。网页终端经 WebSocket 转发 broker 持久 PTY 会话：应用层心跳、慢客户端背压、最多 2 个会话、空闲 30 分钟回收，浏览器断开只取消订阅，支持多窗口接入、重命名/关闭与独立 `/terminal` 页面。实机权限与官方导入流程已单独核对；生产写入、新连接确认与重启持久化的板端结果见下文「验证状态」；救援 TTY 保持只读 |
 | HA/Core/Supervisor/addon | 经现有公开 CLI，受管对象按官方版本更新；新增 `core.upgrade` 指定 Core 版本升级（目标须高于当前，不提供降级与自动更新锁定——上游 CLI 无锁定项），`supervisor.channels/channel` 读取与切换 Supervisor 自身更新通道（回读不一致恢复原通道），`jobs.status` 读取 Supervisor 后台任务进度，`health.history` 每 5 分钟健康采样历史（最多 128 条）与 `repair.history` 修复审计；Core 更新、宿主 OTA、独立容器重建与 Core 指定版本升级前自动创建仅含 `homeassistant` 配置目录的备份，备份未在 90 秒内出现在备份列表即阻止操作（结果带 `backup_*` 字段，界面不提供跳过）；动作回读无法证明完成则 unknown；Supervisor 非 active 时仍暴露修复/重启入口，Core 可单独启动/重启；容器页提供 `official.versions` 读取官方 `version_latest`，加载项列表、info/status/logs 与 start/stop/restart/update 已接入并脱敏嵌套 options，运行中的受管 addon 容器可直接进入终端并预选；CLI 5.6.0 不提供 addon options 写命令，明确禁用。本轮新增能力仅隔离测试，板端结果见下文 |
 | 独立容器 | 新接管须完整且当前 boot/TTL 有效的受管清单；仅本地已批准 ARM64 digest 的镜像替换，不自动 pull，不支持任意配置/env/端口/卷/设备编辑；失败恢复旧容器，不回退共享数据 |
 | 监控 | rkmon 用户态补丁复用解析器，不调用会写 MPP 的原 Snapshot；CPU/内存/NPU/MPP/RGA/devfreq/温控与网络磁盘计数，缺失保留 N/A；容器资源由双样本固定引擎接口采集；字节单位统一换算为 KiB/MiB/GiB（内存使用量并显示百分比），总览新增 `/mnt/data`、`/mnt/boot`、`/mnt/overlay` 容量/已用/使用率/可用监控，风扇档位与温控设备状态监控；Go 模块测试与离线 AArch64 交叉构建已在本地通过，未在 Buildroot 镜像构建或板端对照 |
@@ -317,9 +333,11 @@ A/B 面板另读取 `fw_printenv` 的 `BOOT_ORDER`、`BOOT_A_LEFT`、`BOOT_B_LEF
 不含任何凭据；总览近期事件复用同一审计来源，不生成虚构记录。
 
 ROOT 终端经登录会话和明确风险确认后一键连接（不重复输入密码），授权短时一次性且不出现在 URL 中，拒绝原因以固定中文原因帧返回；授权先本地预留
-一次性票再向 broker 申请，broker 失败时回滚本地票，不残留半签发授权。断线关闭 PTY
-和关联进程组，但不保证收回人为脱离会话的作业。终端拥有真实 root 权限，普通参数
-白名单不能限制其中的任意命令；仅审计会话生命周期，不录制输入输出。
+一次性票再向 broker 申请，broker 失败时回滚本地票，不残留半签发授权；会话上限与容器目标状态在签发授权前预检，失败保留当前连接。
+PTY 会话由 broker 保留，浏览器断开只取消订阅，可重连或从独立 `/terminal` 页面/另一窗口接入同一会话，支持重命名、显式关闭与结束进程组；
+最多同时保留 2 个会话，空闲 30 分钟自动回收。终端提供复制/粘贴面板、移动端快捷键栏、字号调整、全屏与自动重连，shell 使用
+`TERM=xterm-256color`、`COLORTERM=truecolor`、`HOME=/root` 等固定环境；终端拥有真实 root 权限，普通参数白名单不能限制其中的任意命令；
+仅审计会话生命周期，不落盘录制输入输出，仅在内存保留最近 200,000 字符用于回放。
 受管 Core/addon 的正常操作经官方 HA CLI，加载项面板提供列表、受控启停/重启/更新与脱敏日志，
 不读取或修改 addon options；CLI/Supervisor 不可达时禁用对应操作，不获取 token 绕过鉴权、
 不通过 Docker 直接重建受管容器。addon 列表中仅当对应受管容器运行中且 Docker 可用时显示
@@ -1129,9 +1147,8 @@ r4 的提交、推送和构建以实际授权与 CI 结果为准，本轮不执�
   成功，板端能看到 stable 候选版本；stable 镜像本身尚未在板端安装。
 - 管理器容器页的加载项列表/受控生命周期/日志、运行中 addon 容器的「进入容器」预选及终端连接；
   目前仅通过隔离 fixture 与本地演示浏览器检查，未在实机 HA/Supervisor 与真实容器上验证。
-- 管理器移动端适配（安全区与 `100dvh`、抽屉滚动锁、触控目标、文件/指标卡片布局、硬件指标
-  分页、任务弹窗分页与同源 favicon）：仅通过本地单元测试与 320/390 fixture 浏览器回归，
-  尚未随新 dev 镜像装板验证。
+- 管理器终端 A1/A2（持久会话、多窗口、独立 `/terminal`、复制/粘贴/快捷键栏/字号/全屏/自动重连）；
+  目前仅通过本地单元测试与 fixture 浏览器验证，尚未随新镜像在板端验证。
 - 管理器文件页的浏览/编辑/上传/下载与 mkdir/rename/delete；2026-12-26 已在板端验证
   data/overlay 写入、boot vfat 临时文件写入删除、root broker 写权限、乐观并发冲突、
   只读 root 与受保护目录拒绝；尚未在实机确认 overlay 绑定挂载（`/etc/default`、`/etc/dropbear`、

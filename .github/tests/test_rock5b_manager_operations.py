@@ -1995,7 +1995,7 @@ let settled = null;
 const context = {
   S, $, console, disposeSSH: null, confirmResolve: null,
   api: () => new Promise((resolve) => { resolveState = resolve; }),
-  updateBackendTasks() {}, renderPage() {}, updateGlobal() {}, closeTerminal() {}, loginControls() {}, finishConfirm() {},
+  updateBackendTasks() {}, renderPage() {}, updateGlobal() {}, destroyTerminalUI() {}, loginControls() {}, finishConfirm() {},
   settleTask(task, result) { const resolve = task.resolve; task.resolve = null; if (resolve) resolve(result); settled = result; },
   resetTerminalResources() {}
 };

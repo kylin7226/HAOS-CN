@@ -11,7 +11,7 @@ from .auth import Throttle, private_json, verify_password
 from .files import FILE_MUTATIONS, FILE_OPERATIONS
 from .metrics import Metrics
 from .protocol import MAX_MESSAGE, peer_uid, read_message, send_message
-from .terminal import Terminal, TerminalRefused
+from .terminal import TerminalManager, TerminalRefused
 from .tasks import Tasks
 
 OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.images", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "network.status", "network.preview", "network.apply", "network.confirm", "official.versions", "repair.status", "repair.check", "repair.apply", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ssh.confirm_disable", "ssh.purge_keys", "ota.status", "ota.check", "ota.install", "ota.url_install", "backups.list", "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "slots.status", "slots.switch", "diagnostics.read", "manager.credentials", "manager.listener", "images.list", "images.preview", "images.clean", "journal.status", "journal.preview", "journal.clean", "mirrors.status", "mirrors.preview", "mirrors.apply", "auth.list", "auth.reset", "core.safe_restart", "store.list", "store.add", "store.remove", "recorder.status", "recorder.preview", "recorder.apply", "time.sync", "netcheck.run", "supervisor.recover", "disk.scan", "disk.prune", "recorder.maintain", "core.upgrade", "supervisor.channels", "supervisor.channel", "health.history", "repair.history", "jobs.status"))
@@ -33,6 +33,8 @@ class Broker:
         self.server = None
         self.clients = 0
         self.tasks = None
+        self.terminals = TerminalManager()
+        self.terminal_reaper = None
         # The broker owns the audit log; operations only receive a bounded reader.
         self.operations.audit_history = self.audit_history
 
@@ -51,6 +53,23 @@ class Broker:
                 self.throttle.failed()
                 raise ValueError("用户名或密码无效")
             return {"authenticated": True}
+
+    async def terminal_target(self, target):
+        if target == "host":
+            return ["/bin/sh", "-l"], "宿主（root）"
+        item = await self.operations.dispatch("container.inspect", {"id": target})
+        if item.get("ok") is not True:
+            raise TerminalRefused("container_missing", "容器不存在或信息不可读")
+        if item.get("status") != "running":
+            raise TerminalRefused("container_not_running", "容器未运行，请先启动容器")
+        if item.get("category") not in ("managed", "independent"):
+            raise TerminalRefused("container_unmanaged", "容器身份未经确认，不允许进入终端")
+        identity = item.get("id")
+        if not isinstance(identity, str) or len(identity) != 64 or any(ch not in "0123456789abcdef" for ch in identity):
+            raise TerminalRefused("container_identity", "容器身份无效")
+        name = item.get("name")
+        title = name if isinstance(name, str) and name else "容器 " + identity[:12]
+        return ["/usr/bin/docker", "exec", "-it", identity, "/bin/sh"], title
 
     def audit(self, operation, success):
         path = self.state_dir / "audit.jsonl"
@@ -158,38 +177,84 @@ class Broker:
             elif operation == "terminal.grant":
                 if params.get("confirm") is not True:
                     raise TerminalRefused("confirm", "必须明确确认 ROOT 风险")
+                owner = params.get("owner")
+                if not isinstance(owner, str) or not owner or len(owner) > 128:
+                    raise TerminalRefused("owner", "终端身份无效")
                 self.tickets = {key: val for key, val in self.tickets.items() if val["expires"] > time.monotonic()}
                 if len(self.tickets) >= 8:
                     raise TerminalRefused("limit", "终端授权数量超限，请稍后重试")
-                target = params.get("target")
-                if not isinstance(target, str) or not target or len(target) > 64:
-                    raise TerminalRefused("target", "终端目标无效")
+                session_id = params.get("session")
+                if session_id is not None:
+                    if not isinstance(session_id, str) or not session_id or len(session_id) > 64:
+                        raise TerminalRefused("session", "终端会话无效")
+                    session = self.terminals.get(session_id, owner)
+                    if session is None:
+                        raise TerminalRefused("session_missing", "终端会话不存在或已结束")
+                    if session.closed:
+                        raise TerminalRefused("session_closed", session.exit_reason or "会话已结束")
+                    target = session.target
+                else:
+                    target = params.get("target")
+                    if not isinstance(target, str) or not target or len(target) > 64:
+                        raise TerminalRefused("target", "终端目标无效")
+                    # Validate capacity and container state before issuing a ticket so the
+                    # browser keeps its current connection when a new session is refused.
+                    await self.terminals.ensure_capacity()
+                    await self.terminal_target(target)
                 ticket = secrets.token_urlsafe(32)
-                self.tickets[ticket] = {"target": target, "expires": time.monotonic() + 30}
+                self.tickets[ticket] = {"target": target, "owner": owner, "session": session_id, "expires": time.monotonic() + 30}
                 self.audit("terminal.grant", True)
                 result = {"ticket": ticket}
             elif operation == "terminal.open":
                 grant = self.tickets.pop(params.get("ticket"), None)
                 if not grant or grant["expires"] <= time.monotonic():
                     raise TerminalRefused("ticket", "终端授权已失效，请重新连接")
-                if grant["target"] == "host":
-                    argv = ["/bin/sh", "-l"]
+                owner = grant["owner"]
+                session = None
+                if grant.get("session"):
+                    session = self.terminals.get(grant["session"], owner)
+                    if session is None:
+                        raise TerminalRefused("session_missing", "终端会话不存在或已结束")
+                    if session.closed:
+                        raise TerminalRefused("session_closed", session.exit_reason or "会话已结束")
                 else:
-                    item = await self.operations.dispatch("container.inspect", {"id": grant["target"]})
-                    if item.get("ok") is not True:
-                        raise TerminalRefused("container_missing", "容器不存在或信息不可读")
-                    if item.get("status") != "running":
-                        raise TerminalRefused("container_not_running", "容器未运行，请先启动容器")
-                    if item.get("category") not in ("managed", "independent"):
-                        raise TerminalRefused("container_unmanaged", "容器身份未经确认，不允许进入终端")
-                    identity = item.get("id")
-                    if not isinstance(identity, str) or len(identity) != 64 or any(ch not in "0123456789abcdef" for ch in identity):
-                        raise TerminalRefused("container_identity", "容器身份无效")
-                    argv = ["/usr/bin/docker", "exec", "-it", identity, "/bin/sh"]
+                    argv, title = await self.terminal_target(grant["target"])
+                    session = await self.terminals.create(argv, owner, grant["target"], title)
                 self.audit("terminal.open", True)
-                await Terminal(argv).run(reader, writer)
-                self.audit("terminal.close", True)
+                await session.attach(reader, writer, owner)
                 return
+            elif operation == "terminal.list":
+                owner = params.get("owner")
+                if not isinstance(owner, str) or not owner or len(owner) > 128:
+                    raise TerminalRefused("owner", "终端身份无效")
+                result = {"sessions": await self.terminals.list(owner)}
+            elif operation == "terminal.close":
+                owner = params.get("owner")
+                if not isinstance(owner, str) or not owner or len(owner) > 128:
+                    raise TerminalRefused("owner", "终端身份无效")
+                session_id = params.get("session")
+                if not isinstance(session_id, str) or not session_id or len(session_id) > 64:
+                    raise TerminalRefused("session", "终端会话无效")
+                await self.terminals.close(session_id, owner)
+                self.audit("terminal.close", True)
+                result = {"closed": True}
+            elif operation == "terminal.close_owner":
+                owner = params.get("owner")
+                if not isinstance(owner, str) or not owner or len(owner) > 128:
+                    raise TerminalRefused("owner", "终端身份无效")
+                await self.terminals.close_owner(owner)
+                self.audit("terminal.close", True)
+                result = {"closed": True}
+            elif operation == "terminal.rename":
+                owner = params.get("owner")
+                if not isinstance(owner, str) or not owner or len(owner) > 128:
+                    raise TerminalRefused("owner", "终端身份无效")
+                session_id = params.get("session")
+                if not isinstance(session_id, str) or not session_id or len(session_id) > 64:
+                    raise TerminalRefused("session", "终端会话无效")
+                title = self.terminals.rename(session_id, owner, params.get("title"))
+                self.audit("terminal.rename", True)
+                result = {"title": title}
             elif operation in {"manager.credentials", "manager.listener"}:
                 result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
                 self.audit(operation, result.get("ok") is True)
@@ -287,11 +352,14 @@ class Broker:
         await asyncio.to_thread(self.operations.ssh.expire)
         guard = asyncio.create_task(self._ssh_guard())
         health = asyncio.create_task(self._health_loop())
+        self.terminal_reaper = asyncio.create_task(self.terminals.reaper())
         try:
             async with self.server:
                 await self.server.serve_forever()
         finally:
             guard.cancel()
             health.cancel()
-            await asyncio.gather(guard, health, return_exceptions=True)
+            self.terminal_reaper.cancel()
+            await asyncio.gather(guard, health, self.terminal_reaper, return_exceptions=True)
+            await self.terminals.close_all()
             await self.metrics.close()

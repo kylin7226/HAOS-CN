@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import hmac
 import json
 import os
@@ -17,10 +18,10 @@ from .terminal import TerminalRefused
 
 COOKIE = "haos_manager_session"
 FILE_BODY_LIMIT = 512 * 1024
-TERMINAL_PARK_SECONDS = 60
-TERMINAL_RESUME_WAIT_SECONDS = 10
 TERMINAL_KEEPALIVE_SECONDS = 30
-CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'{ws}; "
+TERMINAL_SOCKET_LIMIT = 4
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; "
+       "style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; connect-src 'self'{ws}; "
        "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 SECURITY_HEADERS = {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
 
@@ -35,7 +36,6 @@ class WebAPI:
         self.broker_path = broker_path
         self.sessions = Sessions()
         self.terminal_grants = {}
-        self.terminal_parked = {}
         self.sockets = {}
         self.file_uploads = {}
         self.assets = Path("/usr/share/haos-manager")
@@ -108,49 +108,23 @@ class WebAPI:
         response.set_cookie(COOKIE, token, secure=False, httponly=True, samesite="Strict", path="/", max_age=self.sessions.absolute)
         return response
 
+    @staticmethod
+    def owner(token):
+        return hashlib.sha256(token.encode()).hexdigest()
+
     async def revoke(self, token):
         self.sessions.revoke(token)
+        if not token:
+            return
         for ticket, grant in list(self.terminal_grants.items()):
             if grant["session"] == token:
                 del self.terminal_grants[ticket]
-        for ticket, parked in list(self.terminal_parked.items()):
-            if parked["session"] == token:
-                await self._drop_parked(ticket)
+        try:
+            await asyncio.wait_for(self.call("terminal.close_owner", {"owner": self.owner(token)}), 5)
+        except (ValueError, OSError, TimeoutError, KeyError, TypeError):
+            pass
         for ws in list(self.sockets.get(token, ())):
             await ws.close(code=1008, message=b"session revoked")
-
-    async def _drop_parked(self, ticket):
-        parked = self.terminal_parked.pop(ticket, None)
-        if not parked:
-            return
-        parked["state"] = "closed"
-        if parked["expiry"]:
-            parked["expiry"].cancel()
-        if parked["writer"]:
-            parked["writer"].close()
-            try:
-                await parked["writer"].wait_closed()
-            except OSError:
-                pass
-
-    async def _park_terminal(self, ticket):
-        entry = self.terminal_parked.get(ticket)
-        if not entry:
-            return False
-
-        async def expire():
-            await asyncio.sleep(TERMINAL_PARK_SECONDS)
-            await self._drop_parked(ticket)
-
-        try:
-            await send_message(entry["writer"], {"type": "pause"})
-        except (OSError, ValueError, TimeoutError):
-            await self._drop_parked(ticket)
-            return False
-        # 先发 pause 再登记 parked，保证接回方发送 resume 一定排在 pause 之后。
-        entry["state"] = "parked"
-        entry["expiry"] = asyncio.create_task(expire())
-        return True
 
     async def revoke_all(self):
         for token in list(self.sessions.entries):
@@ -303,32 +277,116 @@ class WebAPI:
         from aiohttp import web
         token, _ = self.session(request, csrf=True)
         data = await self.body(request)
-        self.terminal_grants = {key: value for key, value in self.terminal_grants.items() if value["expires"] > time.monotonic() and self.sessions.get(value["session"], touch=False)}
+        self.terminal_grants = {key: value for key, value in self.terminal_grants.items()
+                                if value["expires"] > time.monotonic() and self.sessions.get(value["session"], touch=False)}
         if len(self.terminal_grants) >= 8:
             raise ValueError("终端授权数量超限")
+        target = data.get("target")
+        session_id = data.get("session")
+        if target is not None and (not isinstance(target, str) or not target or len(target) > 64):
+            raise ValueError("终端目标无效")
+        if session_id is not None and (not isinstance(session_id, str) or not session_id or len(session_id) > 64):
+            raise ValueError("终端会话无效")
+        local_target = target if isinstance(target, str) else (session_id or "")
         # Reserve the local one-time ticket first; if the broker grant fails the
         # local ticket is rolled back so no half-issued authorization survives.
-        ticket = self.sessions.grant(token, data.get("target"))
         try:
-            result = await self.call("terminal.grant", {"target": data.get("target"), "confirm": True})
+            ticket = self.sessions.grant(token, local_target)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        params = {"target": target, "confirm": True, "owner": self.owner(token)}
+        if session_id is not None:
+            params["session"] = session_id
+        try:
+            result = await self.call("terminal.grant", params)
+        except ValueError as exc:
+            self.sessions.tickets.pop(ticket, None)
+            return web.json_response({"error": str(exc)}, status=400)
+        except (OSError, TimeoutError):
+            self.sessions.tickets.pop(ticket, None)
+            return web.json_response({"error": "维护服务不可用，请稍后重试"}, status=503)
         except BaseException:
             self.sessions.tickets.pop(ticket, None)
             raise
         self.terminal_grants[ticket] = {"session": token, "broker": result["ticket"], "expires": time.monotonic() + 30}
         return web.json_response({"ticket": ticket})
 
+    async def terminal_sessions(self, request):
+        from aiohttp import web
+        token, _ = self.session(request)
+        try:
+            result = await self.call("terminal.list", {"owner": self.owner(token)})
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except (OSError, TimeoutError):
+            return web.json_response({"error": "维护服务不可用，请稍后重试"}, status=503)
+        return web.json_response({"result": result})
+
+    async def terminal_targets(self, request):
+        from aiohttp import web
+        self.session(request)
+        try:
+            state = await self.call("snapshot")
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except (OSError, TimeoutError):
+            return web.json_response({"error": "维护服务不可用，请稍后重试"}, status=503)
+        targets = [{"id": "host", "label": "宿主（root）"}]
+        for container in state.get("containers", []) if isinstance(state, dict) else []:
+            if not isinstance(container, dict):
+                continue
+            if (container.get("status") != "running"
+                    or container.get("category") not in ("managed", "independent")
+                    or container.get("name") == "hassio_observer"):
+                continue
+            identity = container.get("id")
+            if not isinstance(identity, str) or len(identity) != 64 or any(ch not in "0123456789abcdef" for ch in identity):
+                continue
+            name = container.get("name")
+            targets.append({"id": identity, "label": name if isinstance(name, str) and name else "容器 " + identity[:12]})
+        return web.json_response({"result": {"targets": targets}})
+
+    async def terminal_close(self, request):
+        from aiohttp import web
+        token, _ = self.session(request, csrf=True)
+        data = await self.body(request)
+        session_id = data.get("session")
+        if not isinstance(session_id, str) or not session_id or len(session_id) > 64:
+            return web.json_response({"error": "终端会话无效"}, status=400)
+        try:
+            result = await self.call("terminal.close", {"owner": self.owner(token), "session": session_id})
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except (OSError, TimeoutError):
+            return web.json_response({"error": "维护服务不可用，请稍后重试"}, status=503)
+        return web.json_response({"result": result})
+
+    async def terminal_rename(self, request):
+        from aiohttp import web
+        token, _ = self.session(request, csrf=True)
+        data = await self.body(request)
+        session_id = data.get("session")
+        if not isinstance(session_id, str) or not session_id or len(session_id) > 64:
+            return web.json_response({"error": "终端会话无效"}, status=400)
+        try:
+            result = await self.call("terminal.rename", {
+                "owner": self.owner(token), "session": session_id, "title": data.get("title")})
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except (OSError, TimeoutError):
+            return web.json_response({"error": "维护服务不可用，请稍后重试"}, status=503)
+        return web.json_response({"result": result})
+
     async def terminal(self, request):
         from aiohttp import web, WSMsgType
         if request.headers.get("Origin") != self.request_origin(request) or request.query_string:
             raise ValueError("终端必须精确同源，授权不能放入 URL")
         token, _ = self.session(request)
-        # 已持有 resume 票据的会话可多占一个名额：接回时原 WebSocket 可能尚未注销。
-        if sum(len(items) for items in self.sockets.values()) >= 2 + any(item["session"] == token for item in self.terminal_parked.values()):
-            raise ValueError("终端会话数量已达上限")
+        if sum(len(items) for items in self.sockets.values()) >= TERMINAL_SOCKET_LIMIT:
+            raise ValueError("终端连接数量已达上限")
         ws = web.WebSocketResponse(max_msg_size=16384, heartbeat=15, compress=False)
         self.sockets.setdefault(token, set()).add(ws)
         writer = None
-        resume_ticket, parked = None, False
         try:
             await ws.prepare(request)
             first = await asyncio.wait_for(ws.receive(), 5)
@@ -338,40 +396,19 @@ class WebAPI:
             if not isinstance(data, dict) or not isinstance(data.get("ticket"), str):
                 raise TerminalRefused("ticket", "终端授权格式无效，请重新连接")
             ticket = data.get("ticket")
-            entry = self.terminal_parked.get(ticket)
-            resuming = entry is not None and entry["session"] == token and self.sessions.get(token, touch=False)
-            # 接回复用原 PTY 连接并顶替原 WebSocket，不占新的会话名额。
-            if not resuming and sum(len(items) for items in self.sockets.values()) - 1 >= 2:
-                raise TerminalRefused("limit", "终端会话数量已达上限，请先关闭其他终端")
-            resumed = None
-            if resuming:
-                # 浏览器可能在原连接的断开处理完成前就发起接回：最多等待 10 秒让其登记为 parked。
-                deadline = time.monotonic() + TERMINAL_RESUME_WAIT_SECONDS
-                while entry["state"] == "attached" and time.monotonic() < deadline:
-                    await asyncio.sleep(0.1)
-                if entry["state"] == "parked" and self.terminal_parked.pop(ticket, None) is entry:
-                    resumed = entry
-            if resumed is not None:
-                resumed["expiry"].cancel()
-                reader, writer = resumed["reader"], resumed["writer"]
-                await send_message(writer, {"type": "resume"})
-            else:
-                if ticket not in self.terminal_grants:
-                    raise TerminalRefused("ticket", "终端授权已失效，请重新连接")
-                try:
-                    self.sessions.consume(ticket, token)
-                except ValueError as exc:
-                    raise TerminalRefused("ticket", "终端授权已过期或已使用，请重新连接") from exc
-                grant = self.terminal_grants.pop(ticket)
-                try:
-                    reader, writer = await connect(self.broker_path)
-                    await send_message(writer, {"operation": "terminal.open", "params": {"ticket": grant["broker"]}})
-                except (OSError, ValueError, TimeoutError) as exc:
-                    raise TerminalRefused("unavailable", "维护服务不可用，请稍后重试") from exc
-            resume_ticket = secrets.token_urlsafe(32)
-            self.terminal_parked[resume_ticket] = {
-                "session": token, "reader": reader, "writer": writer, "expiry": None, "state": "attached"}
-            await ws.send_json({"type": "attached", "resume": resume_ticket})
+            if ticket not in self.terminal_grants:
+                raise TerminalRefused("ticket", "终端授权已失效，请重新连接")
+            try:
+                self.sessions.consume(ticket, token)
+            except ValueError as exc:
+                raise TerminalRefused("ticket", "终端授权已过期或已使用，请重新连接") from exc
+            grant = self.terminal_grants.pop(ticket)
+            try:
+                reader, writer = await connect(self.broker_path)
+                await send_message(writer, {"operation": "terminal.open", "params": {"ticket": grant["broker"]}})
+            except (OSError, ValueError, TimeoutError) as exc:
+                raise TerminalRefused("unavailable", "维护服务不可用，请稍后重试") from exc
+            await ws.send_json({"type": "attached"})
 
             async def upstream():
                 window, frames, amount = time.monotonic(), 0, 0
@@ -398,11 +435,6 @@ class WebAPI:
                 try:
                     done, _ = await asyncio.wait({pending}, timeout=5)
                     if not done:
-                        # 浏览器接收缓慢：暂停 PTY 读取让输出停留在内核缓冲，而不是直接断开。
-                        await send_message(writer, {"type": "pause"})
-                        done, _ = await asyncio.wait({pending}, timeout=120)
-                        await send_message(writer, {"type": "resume"})
-                    if not done:
                         raise ValueError("终端客户端长时间无响应")
                     await pending
                 finally:
@@ -419,8 +451,7 @@ class WebAPI:
                     if data.get("type") == "closed" or "error" in data:
                         return
 
-            async def expiry():
-                # 会话有效期间每 30 秒向 broker 发应用层心跳，PTY 空闲不再触发 15 分钟读超时。
+            async def keepalive():
                 last = time.monotonic()
                 while self.sessions.get(token, touch=False):
                     await asyncio.sleep(2)
@@ -434,23 +465,18 @@ class WebAPI:
 
             upstream_task = asyncio.create_task(upstream())
             downstream_task = asyncio.create_task(downstream())
-            expiry_task = asyncio.create_task(expiry())
-            tasks = [upstream_task, downstream_task, expiry_task]
-            parked = False
+            keepalive_task = asyncio.create_task(keepalive())
+            tasks = [upstream_task, downstream_task, keepalive_task]
             done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             failure = None
             for task in done:
                 if not task.cancelled() and task.exception() is not None and failure is None:
                     failure = task.exception()
-            browser_gone = upstream_task in done and downstream_task not in done
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             if failure is not None:
                 raise failure
-            if browser_gone:
-                # 浏览器先断开而 PTY 仍在：保留会话 60 秒，同一登录会话可用 resume 票据接回。
-                parked = await self._park_terminal(resume_ticket)
         except TerminalRefused as exc:
             await self._terminal_failure(ws, exc.code, str(exc))
         except (ValueError, KeyError, OSError, TimeoutError, TypeError):
@@ -459,14 +485,12 @@ class WebAPI:
             self.sockets[token].discard(ws)
             if not self.sockets[token]:
                 del self.sockets[token]
-            if resume_ticket and not parked:
-                # 未进入 parked 的票据随连接作废；已登记给接回方的 writer 由接回方负责关闭。
-                entry = self.terminal_parked.pop(resume_ticket, None)
-                if entry:
-                    entry["state"] = "closed"
-                if writer:
-                    writer.close()
+            if writer:
+                writer.close()
+                try:
                     await writer.wait_closed()
+                except OSError:
+                    pass
             await ws.close()
         return ws
 
@@ -509,9 +533,14 @@ class WebAPI:
         app.router.add_post("/api/manager/credentials", self.manager_credentials)
         app.router.add_post("/api/manager/listener", self.manager_listener)
         app.router.add_post("/api/terminal/grant", self.terminal_grant)
+        app.router.add_get("/api/terminal/sessions", self.terminal_sessions)
+        app.router.add_get("/api/terminal/targets", self.terminal_targets)
+        app.router.add_post("/api/terminal/close", self.terminal_close)
+        app.router.add_post("/api/terminal/rename", self.terminal_rename)
         app.router.add_get("/api/terminal", self.terminal)
         app.router.add_get("/", lambda request: web.FileResponse(self.assets / "index.html"))
-        for name in ("app.js", "keygen.js", "style.css", "favicon.svg"):
+        app.router.add_get("/terminal", lambda request: web.FileResponse(self.assets / "terminal.html"))
+        for name in ("app.js", "keygen.js", "style.css", "favicon.svg", "terminal.html", "terminal.js", "terminal.css", "terminal-client.js"):
             app.router.add_get("/" + name, lambda request, filename=name: web.FileResponse(self.assets / filename))
         app.router.add_static("/vendor", self.assets / "vendor", follow_symlinks=False)
         return app

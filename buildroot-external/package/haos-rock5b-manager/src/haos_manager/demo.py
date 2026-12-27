@@ -97,7 +97,7 @@ def serve(port=8765, vendor=None):
                 self.send_header("Content-Length", str(len(content)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Security-Policy", f"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws://127.0.0.1:{port}; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+                self.send_header("Content-Security-Policy", f"default-src 'self'; script-src 'self'; style-src 'self'; style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:{port}; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
                 for key, value in (extra or {}).items():
                     self.send_header(key, value)
                 self.end_headers()
@@ -142,7 +142,7 @@ def serve(port=8765, vendor=None):
                 path = urlsplit(self.path).path
                 if path == "/api/bootstrap":
                     self.respond(200, {"initialized": scenario["name"] != "uninitialized", "authenticated": scenario["name"] not in ("uninitialized", "login"), "demo": True, "csrf": csrf})
-                elif path in ("/api/state", "/api/metrics", "/api/terminal") and scenario["name"] in ("uninitialized", "login"):
+                elif path in ("/api/state", "/api/metrics", "/api/terminal", "/api/terminal/sessions", "/api/terminal/targets") and scenario["name"] in ("uninitialized", "login"):
                     self.respond(401, {"error": "隔离演示当前未授权；不接收真实凭据"})
                 elif path == "/api/state":
                     data = self.dispatch("snapshot", {})
@@ -151,7 +151,7 @@ def serve(port=8765, vendor=None):
                     self.respond(200, data)
                 elif path == "/api/metrics":
                     self.respond(200, _metrics_snapshot(scenario["name"]))
-                elif path == "/api/terminal":
+                elif path in ("/api/terminal", "/api/terminal/sessions", "/api/terminal/targets"):
                     self.respond(503, {"error": "演示不开放宿主 PTY；真实 PTY 已由隔离测试验证"})
                 elif path == "/api/files/roots":
                     if scenario["name"] in ("uninitialized", "login"):
@@ -159,7 +159,7 @@ def serve(port=8765, vendor=None):
                     else:
                         self.respond(200, {"result": self.dispatch("files.roots", {})})
                 else:
-                    allowed = {"/": "index.html", "/app.js": "app.js", "/keygen.js": "keygen.js", "/style.css": "style.css", "/favicon.svg": "favicon.svg", "/vendor/xterm.js": "vendor/xterm.js", "/vendor/xterm.css": "vendor/xterm.css", "/vendor/addon-fit.js": "vendor/addon-fit.js", "/vendor/nacl-fast.min.js": "vendor/nacl-fast.min.js"}
+                    allowed = {"/": "index.html", "/terminal": "terminal.html", "/app.js": "app.js", "/keygen.js": "keygen.js", "/style.css": "style.css", "/favicon.svg": "favicon.svg", "/terminal.html": "terminal.html", "/terminal.js": "terminal.js", "/terminal.css": "terminal.css", "/terminal-client.js": "terminal-client.js", "/vendor/xterm.js": "vendor/xterm.js", "/vendor/xterm.css": "vendor/xterm.css", "/vendor/addon-fit.js": "vendor/addon-fit.js", "/vendor/nacl-fast.min.js": "vendor/nacl-fast.min.js"}
                     file = assets / allowed[path] if path in allowed else None
                     if vendor is not None and path in ("/vendor/xterm.js", "/vendor/xterm.css", "/vendor/addon-fit.js", "/vendor/nacl-fast.min.js"):
                         file = Path(vendor) / path.rsplit("/", 1)[1]
@@ -219,7 +219,7 @@ def serve(port=8765, vendor=None):
                     elif self.path == "/api/logout":
                         scenario["name"] = "login"
                         self.respond(200, {"success": True})
-                    elif self.path == "/api/terminal/grant":
+                    elif self.path in ("/api/terminal/grant", "/api/terminal/close", "/api/terminal/rename"):
                         self.respond(503, {"error": "隔离演示禁用真实宿主终端；不会启动 root shell"})
                     else:
                         raise ValueError("隔离演示不接收真实登录凭据")
