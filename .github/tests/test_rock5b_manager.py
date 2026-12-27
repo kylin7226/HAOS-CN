@@ -1209,7 +1209,7 @@ class RuntimeDependencyTests(unittest.TestCase):
         from haos_manager import cli
         from types import SimpleNamespace
         for machine in ("x86_64", "armv7l", "arm64"):
-            with self.subTest(machine=machine), patch.object(cli.sys, "version_info", (3, 12, 15)), patch.object(cli.os, "uname", return_value=SimpleNamespace(machine=machine)), patch.object(cli.Path, "read_text", side_effect=AssertionError("must not read installed locks")) as read, patch.object(cli.importlib, "import_module", side_effect=AssertionError("must not import aiohttp")) as load:
+            with self.subTest(machine=machine), patch.object(cli.sys, "version_info", (3, 12, 16)), patch.object(cli.os, "uname", return_value=SimpleNamespace(machine=machine)), patch.object(cli.Path, "read_text", side_effect=AssertionError("must not read installed locks")) as read, patch.object(cli.importlib, "import_module", side_effect=AssertionError("must not import aiohttp")) as load:
                 with self.assertRaisesRegex(ValueError, "运行环境"):
                     cli.dependencies()
                 read.assert_not_called()

@@ -100,7 +100,7 @@ def audit_python(target, lock):
     expected = {item["name"]: item["version"] for item in packages}
     if (len(packages) != 10 or expected != PYTHON_VERSIONS
             or lock.get("install_directory") != "/usr/lib/haos-manager-python"
-            or lock.get("environment", {}).get("python_full_version") != "3.12.15"
+            or lock.get("environment", {}).get("python_full_version") != "3.12.16"
             or lock.get("environment", {}).get("platform_machine") != "aarch64"):
         raise ValueError("私有 Python 固定依赖锁不完整")
     private = checked_path(target, "usr/lib/haos-manager-python")

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "buildroot_repository": "https://github.com/home-assistant/buildroot",
-  "buildroot_commit": "5c344b3789e3f6d620cf11ffab60e522a875cc79",
+  "buildroot_commit": "c3ac9875ad93f900966d2fcba705665be6fe77c7",
   "provider": "Unmodified official host-python-* Buildroot packages; no host pip install",
   "frontend": "pkg-python.mk: python3 -m build -n -w (PEP517, no build isolation or dependency installation)",
   "implicit_dependencies": ["host-python3", "host-python-pypa-build", "host-python-installer"],

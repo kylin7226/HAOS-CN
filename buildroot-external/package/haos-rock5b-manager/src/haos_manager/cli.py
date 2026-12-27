@@ -19,8 +19,8 @@ DEFAULT_PASSWORD = "HaosP@ssw0rd"
 
 
 def dependencies():
-    if sys.version_info[:3] != (3, 12, 15) or os.uname().machine != "aarch64":
-        raise ValueError("需要已验证的 Python 3.12.15 / AArch64 运行环境")
+    if sys.version_info[:3] != (3, 12, 16) or os.uname().machine != "aarch64":
+        raise ValueError("需要已验证的 Python 3.12.16 / AArch64 运行环境")
     prefix = Path("/usr/lib/haos-manager-python")
     lock = json.loads(Path("/usr/share/haos-manager/dependencies/python.lock.json").read_text())
     expected = {item["name"]: item["version"] for item in lock["packages"]}

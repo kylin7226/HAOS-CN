@@ -14,10 +14,10 @@ from packaging.utils import canonicalize_name
 
 ROOT = Path(__file__).resolve().parent
 ENVIRONMENT = {
-    'python_version': '3.12', 'python_full_version': '3.12.15',
+    'python_version': '3.12', 'python_full_version': '3.12.16',
     'sys_platform': 'linux', 'os_name': 'posix', 'platform_machine': 'aarch64',
     'platform_python_implementation': 'CPython', 'implementation_name': 'cpython',
-    'implementation_version': '3.12.15', 'extra': '',
+    'implementation_version': '3.12.16', 'extra': '',
 }
 
 
@@ -46,7 +46,7 @@ def check_metadata(directory=ROOT):
     versions = {canonicalize_name(p['name']): p['version'] for p in runtime}
     host_versions = {canonicalize_name(p['name']): p['version'] for p in build_packages}
     require(versions.get('aiohttp') == '3.14.5', 'aiohttp must remain 3.14.5')
-    require(python['interpreter']['version'] == '3.12.15', 'Wrong Python version')
+    require(python['interpreter']['version'] == '3.12.16', 'Wrong Python version')
     require(python['install_directory'] == '/usr/lib/haos-manager-python',
             'Python installation must be private')
     require(build['buildroot_commit'] == python['buildroot_commit'],

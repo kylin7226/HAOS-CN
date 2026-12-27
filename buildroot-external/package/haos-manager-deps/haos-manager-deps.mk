@@ -5,7 +5,7 @@
 ################################################################################
 
 # Verified against home-assistant/buildroot at
-# 5c344b3789e3f6d620cf11ffab60e522a875cc79. Do not change the global Python
+# c3ac9875ad93f900966d2fcba705665be6fe77c7 (19.0 dev). Do not change the global Python
 # installation commands: even pyinstaller.py's cleanup must be private.
 HAOS_MANAGER_PYTHON_DIR = $(TARGET_DIR)/usr/lib/haos-manager-python
 HAOS_MANAGER_DEPS_PKGDIR = $(BR2_EXTERNAL_HAOS_PATH)/package/haos-manager-deps
@@ -25,12 +25,12 @@ HAOS_MANAGER_BUILD_VERSION_PINS = \
 # These macros are expanded at recipe execution, after external.mk has loaded
 # every package .mk. No include inside a Python package may change pkgname.
 define HAOS_MANAGER_PYTHON_CHECK_VERSION
-	test "$(PYTHON3_VERSION)" = "3.12.15"
+	test "$(PYTHON3_VERSION)" = "3.12.16"
 	$(foreach pin,$(HAOS_MANAGER_BUILD_VERSION_PINS),\
 		test "$($(word 1,$(subst :, ,$(pin)))_VERSION)" = \
 			"$(word 2,$(subst :, ,$(pin)))"$(sep))
 	$(HOST_DIR)/bin/python3 -I -c \
-		'import sys; assert sys.version_info[:3] == (3, 12, 15), sys.version'
+		'import sys; assert sys.version_info[:3] == (3, 12, 16), sys.version'
 endef
 
 define HAOS_MANAGER_PYTHON_CHECK_WHEEL
