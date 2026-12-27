@@ -1,4 +1,4 @@
-From cf2832e80630fab1009886486205f4ff45e1353c Mon Sep 17 00:00:00 2001
+From 3d698e21709cd16ca0ffbf39f0a23b091e219c37 Mon Sep 17 00:00:00 2001
 From: rkvenc forward-port <forward-port@local>
 Date: Wed, 22 Jul 2026 08:15:51 -0700
 Subject: [PATCH 065/109] video: rockchip: rga: reject missing multi-plane

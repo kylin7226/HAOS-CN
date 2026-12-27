@@ -1,4 +1,4 @@
-From d8c86a4b0f1980e62f6f0250b5206e7213aecd7f Mon Sep 17 00:00:00 2001
+From a25ad3757ed7661c929f5fff23dd6791534af54a Mon Sep 17 00:00:00 2001
 From: rkvenc forward-port <forward-port@local>
 Date: Sat, 1 Aug 2026 22:03:37 -0700
 Subject: [PATCH 087/109] video: rockchip: fix defects found reviewing the

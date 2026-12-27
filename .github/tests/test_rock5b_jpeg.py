@@ -18,8 +18,8 @@ DTS = "arch/arm64/boot/dts/rockchip/rk3588-rock-5b.dtsi"
 BSP = "b4ef083dc0c3608e744deabb43dc6b781aadbe6e"
 MPP_COMMIT = "9b56348cc61393c84662e6d6dd78feae67773a36"
 
-# Exact v6.18.58 upstream file, kept here as the small offline application seed.
-# https://github.com/gregkh/linux/blob/v6.18.58/arch/arm64/boot/dts/rockchip/rk3588-rock-5b.dtsi
+# Exact v6.18.68 upstream file, kept here as the small offline application seed.
+# https://github.com/gregkh/linux/blob/v6.18.68/arch/arm64/boot/dts/rockchip/rk3588-rock-5b.dtsi
 UPSTREAM_BOARD = '''// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 
 /dts-v1/;
@@ -194,7 +194,7 @@ class JpegTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(UPSTREAM_BOARD.encode()).hexdigest(),
                          "b9f70777574d69eb242b6ea99ea64efc20387d2b1b4670995777fb8266f2c6ea")
         self.assertIn(BSP, KERNEL.read_text())
-        self.assertIn("v6.18.58", KERNEL.read_text())
+        self.assertIn("v6.18.68", KERNEL.read_text())
         self.assertIn(MPP_COMMIT, MPP.read_text())
         self.assertIn("CONFIG_ROCKCHIP_MPP_VEPU2_JPEG=y", (BOARD / "kernel.config").read_text())
         self.assertIn("CONFIG_ROCKCHIP_MPP_VEPU2_JPEG", self.after[DIR + "Makefile"])

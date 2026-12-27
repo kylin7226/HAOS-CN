@@ -1,4 +1,4 @@
-From c2a4c33893092a7e9bbe02c43f494a030970a1ca Mon Sep 17 00:00:00 2001
+From 3a663958f1b13b23631f2b58f765eb49acb0983a Mon Sep 17 00:00:00 2001
 From: rkvenc forward-port <forward-port@local>
 Date: Fri, 3 Jul 2026 19:42:49 -0700
 Subject: [PATCH 005/109] iommu: add Verisilicon IOMMU provider and Rockchip

@@ -1,4 +1,4 @@
-From 02086f4d095c8ec9c7270bd671c47cb35368e9eb Mon Sep 17 00:00:00 2001
+From f528cde1e9e80f8946aac9b92cb8f24be9ff6933 Mon Sep 17 00:00:00 2001
 From: Yu Qiaowei <cerf.yu@rock-chips.com>
 Date: Mon, 13 Oct 2025 21:05:08 +0800
 Subject: [PATCH 030/109] video: rockchip: rga3: fix incorrect check in
