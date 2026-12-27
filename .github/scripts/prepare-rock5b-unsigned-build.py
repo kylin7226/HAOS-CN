@@ -11,6 +11,20 @@ PREPARE_SIGNING = '''function prepare_rauc_signing() {
         "${BR2_EXTERNAL_HAOS_PATH}"/scripts/generate-signing-key.sh "${cert}" "${key}"
     fi
 }'''
+PREPARE_SIGNING_DEV = r"""function prepare_rauc_signing() {
+    if [ -f "${RAUC_KEY}" ] && [ -f "${RAUC_CERT}" ]; then
+        return
+    fi
+
+    # Generate a key pair only when both default files are missing, so an existing key or certificate is never overwritten
+    if [ "${RAUC_KEY}" != "${RAUC_KEY_DEFAULT}" ] || [ "${RAUC_CERT}" != "${RAUC_CERT_DEFAULT}" ] \
+        || [ -e "${RAUC_KEY}" ] || [ -e "${RAUC_CERT}" ]; then
+        echo "ERROR: RAUC signing key '${RAUC_KEY}' or certificate '${RAUC_CERT}' not found." >&2
+        exit 1
+    fi
+    echo "Generating a self-signed certificate for development"
+    "${BR2_EXTERNAL_HAOS_PATH}"/scripts/generate-signing-key.sh "${RAUC_CERT}" "${RAUC_KEY}"
+}"""
 CERTIFICATE_ONLY = '''function prepare_rauc_signing() {
     test -s /build/cert.pem || return 1
     if [ -e /build/key.pem ] || [ -L /build/key.pem ]; then
@@ -33,7 +47,14 @@ def prepare(tree):
     external = tree / "buildroot-external"
     if (external / "board/radxa/rock5b/genimage.cfg").exists():
         raise ValueError("A board-specific genimage configuration needs an explicit signing review")
-    replacements = [(external / "scripts/rauc.sh", PREPARE_SIGNING, CERTIFICATE_ONLY),
+    signing = external / "scripts/rauc.sh"
+    signing_content = signing.read_text()
+    matches = [candidate for candidate in (PREPARE_SIGNING, PREPARE_SIGNING_DEV)
+               if signing_content.count(candidate) == 1]
+    if len(matches) != 1 or sum(signing_content.count(candidate)
+                               for candidate in (PREPARE_SIGNING, PREPARE_SIGNING_DEV)) != 1:
+        raise ValueError(f"Upstream signing interface changed: {signing.name}")
+    replacements = [(signing, matches[0], CERTIFICATE_ONLY),
                     (external / "genimage/genimage.cfg", RAUC_IMAGE, "")]
     changes = []
     for path, old, new in replacements:

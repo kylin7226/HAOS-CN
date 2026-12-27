@@ -26,6 +26,20 @@ UPSTREAM_SIGNING = '''function prepare_rauc_signing() {
         "${BR2_EXTERNAL_HAOS_PATH}"/scripts/generate-signing-key.sh "${cert}" "${key}"
     fi
 }'''
+UPSTREAM_SIGNING_DEV = r"""function prepare_rauc_signing() {
+    if [ -f "${RAUC_KEY}" ] && [ -f "${RAUC_CERT}" ]; then
+        return
+    fi
+
+    # Generate a key pair only when both default files are missing, so an existing key or certificate is never overwritten
+    if [ "${RAUC_KEY}" != "${RAUC_KEY_DEFAULT}" ] || [ "${RAUC_CERT}" != "${RAUC_CERT_DEFAULT}" ] \
+        || [ -e "${RAUC_KEY}" ] || [ -e "${RAUC_CERT}" ]; then
+        echo "ERROR: RAUC signing key '${RAUC_KEY}' or certificate '${RAUC_CERT}' not found." >&2
+        exit 1
+    fi
+    echo "Generating a self-signed certificate for development"
+    "${BR2_EXTERNAL_HAOS_PATH}"/scripts/generate-signing-key.sh "${RAUC_CERT}" "${RAUC_KEY}"
+}"""
 UPSTREAM_RAUC_IMAGE = '''image "${IMAGE_NAME}.raucb" {
 \tinclude("image-raucb-${BOOT_SPL_TYPE}.cfg")
 }'''
@@ -121,6 +135,17 @@ class UnsignedBuildTests(TemporaryTree):
         with self.assertRaisesRegex(ValueError, "Upstream signing interface changed"):
             unsigned.prepare(tree)
         self.assertEqual(snapshot(tree), before)
+
+    def test_dev_19_signing_interface_is_supported(self):
+        tree, signing, genimage = self.make_tree()
+        old = signing.read_text()
+        signing.write_text(old.replace(UPSTREAM_SIGNING, UPSTREAM_SIGNING_DEV))
+        before_signing, before_genimage = signing.read_text(), genimage.read_text()
+        unsigned.prepare(tree)
+        self.assertEqual(signing.read_text(),
+                         before_signing.replace(UPSTREAM_SIGNING_DEV, unsigned.CERTIFICATE_ONLY))
+        self.assertEqual(genimage.read_text(), before_genimage.replace(UPSTREAM_RAUC_IMAGE, ""))
+        self.assertNotIn("generate-signing-key.sh", signing.read_text())
 
     def test_changed_or_duplicate_upstream_interfaces_fail_without_partial_writes(self):
         for interface in ("signing", "genimage"):
