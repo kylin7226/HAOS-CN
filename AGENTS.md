@@ -4,8 +4,9 @@
 必须遵守的规则、改完如何验证，以及已经踩过的坑。技术细节不在这里展开，见
 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
-- 本文件最后核对：2026-12-26，实机为 `rock5b-manager` 分支的 dev 镜像
-  `18.5.dev517834528240001`（A 槽，2026-12-25 URL OTA，已 mark-good）；
+- 本文件最后核对：2026-12-27，实机为 `rock5b-manager` 分支的 dev 镜像
+  `18.5.dev520945582370001`（A 槽，2026-12-27 URL OTA，已 mark-good；B 槽保留
+  `18.5.dev518975954430001`）；
   `rock5b-port` 的 r4（18.5.0.4，仅 ELD 提示限速）已由 CI 构建并进入 stable 索引
   （板端升级页可见该候选版本），尚未装板；构建、签名和发布结果以对应 CI 为准。管理器外挂在 `rock5b-manager` 分支；
   管理器改为首次启动自动初始化（HTTP、全部网卡/IP、端口 58765，默认账号 admin），
@@ -439,7 +440,11 @@ python3 -m unittest discover -s .github/tests -v
   正确 shell 环境；授权前预检会话上限/容器目标，失败保留当前连接；CSP 放开 `style-src-elem` 与
   `style-src-attr` 内联样式以支持 xterm 动态主题/选区，脚本仍严格同源；演示与未登录状态不加载 xterm
   资源。本地 571 项测试通过（3 项跳过），fixture 浏览器验证管理器/独立页/移动端/双窗口/复制/重连/
-  演示禁用闭环且无 console/CSP 异常；尚未构建镜像与板端验证。
+  演示禁用闭环且无 console/CSP 异常；dev 镜像 `18.5.dev520945582370001`（提交 `d7c3879`，CI 运行
+  `52094558237`）已 URL OTA 装板 A 槽并 mark-good，板端静态/CSP、宿主持久会话与回放、会话上限与
+  失败保留、重命名/关闭、真实 `hassio_cli` 容器终端，以及浏览器管理器/独立页/多窗口/复制/重连/
+  全屏/移动端全流程通过，无 console/CSP 异常（HTTP 下无法通过 Clipboard API 回读剪贴板，已验证
+  选区高亮与复制状态；剪贴板内容在 localhost 安全上下文验证）。
 - 2026-12-23 管理器接入生产 SSH 写入与浏览器端密钥生成：`ssh_live.py` 经 root broker 对
   `/root/.ssh/authorized_keys` 原子写入（0600、root:root）并启停官方 Dropbear（端口固定官方
   22222），CONFIG 来源存在或不可确认时禁写；事务到期 / 重启由 broker `_ssh_guard` 自动回退，
