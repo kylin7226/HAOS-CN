@@ -1507,7 +1507,8 @@ ip -br link
 上游基线为 `home-assistant/operating-system` 提交 `4dff12b5`、Buildroot `c3ac9875`、
 内核 `6.18.68-haos`；109 个 `rk3588-fwport-0001..0109` 与本分支 5 个 `rock5b-0001..0005`
 补丁与 ysp `origin/main` 的 `forward-port-rk3588` 逐字节一致。
-板端当前镜像为 `19.0.dev521989464100001`（B 槽，`BOOT_ORDER=B A`，A/B left 3/3）。
+板端当前镜像为 `19.0.dev522493252700001`（B 槽，`BOOT_ORDER=B A`，A/B left 3/3）；
+上一轮镜像为 `19.0.dev522332376860001`（A 槽）。
 宿主 Python 为 3.12.16，Core/Supervisor 容器为 3.14.10。
 
 与 18.5 的三个差异及对应修订：
@@ -1530,18 +1531,20 @@ ip -br link
   私有协议统一改用带超时的 `close_writer()`，超时后调用 `transport.abort()`； broker
   读帧显式限定 10 秒。
 
-三通道回归清单（修订前基线）：
+三通道回归清单（最终镜像 `19.0.dev522493252700001`）：
 
 | 通道 | 入口 | 回归范围 |
 |------|------|----------|
-| SSH | `ssh -i ~/.ssh/id_ed25519 -p 22222 root@192.168.199.229` | 登录、`/version`/RAUC 槽位、Python 与媒体栈只读检查、管理接口密码 scrypt 校验 |
-| 串口 | `/dev/ttyACM1` → `/dev/ttyS2`（57600 7N1 / 1500000 8N1） | `stty speed`、`/proc/cmdline`、`ROOT LOGIN ON ttyS2`、内核与 MPP/RGA/DRM 设备节点 |
-| Web | `http://192.168.199.229:58765` | 46 项 API、11 页桌面与 390/320 移动端回归、同源 `Origin` + 会话 cookie/`X-CSRF-Token`、限流与 broker 上限边界 |
+| SSH | `ssh -i ~/.ssh/id_ed25519 -p 22222 root@192.168.199.229` | 登录、`ha supervisor info`、`rauc status`、Python 与媒体栈只读检查、管理接口密码 scrypt 校验 |
+| 串口 | `/dev/ttyACM1` → `/dev/ttyS2`（1500000 8N1） | 1500000n8 开机阶段内核日志、自动 root 登录、`stty speed` 1500000、`/proc/cmdline`、`ROOT LOGIN ON ttyS2`、MPP/RGA/DRM 设备节点 |
+| Web | `http://192.168.199.229:58765` | 46 项 API（42 项成功，4 项既有预览限制）、11 页桌面与 390/320 移动端回归、同源 `Origin` + 会话 cookie/`X-CSRF-Token`、限流与 broker 上限边界 |
 
-本地离线单测 `python3 -m unittest discover -s .github/tests` 与
+本地离线单测 `python3 -m unittest discover -s .github/tests`（575 项，3 跳过）与
 `buildroot-external/package/haos-manager-deps/verify-lock.py` 通过。
-`8d2f0df` 已由 CI `52233237686`（内核校验 `52233237719`）构建为
-`19.0.dev522332376860001` 并 URL OTA 装板 A 槽；1500000n8 开机阶段串口日志与
-`stty -F /dev/ttyS2 speed` 已实机确认，但 `ha` CLI 因上述 `Config.in` 缺失未进镜像，
-需随后续修订重建复验。GPU 渲染、风扇手动档位、NPU 推理、Frigate、1080p/2K/4K
-三分辨率与回滚亦未在本轮实机覆盖。
+`8d2f0df` 由 CI `52233237686`（内核校验 `52233237719`）构建为
+`19.0.dev522332376860001` 并 URL OTA 装板 A 槽；该镜像确认 1500000n8 生效，但
+`ha` CLI 因上述 `Config.in` 缺失未进镜像。`5a54537` 补齐注册与 CI 门禁后由 CI
+`52249325270`（内核校验 `52249325286`）构建为 `19.0.dev522493252700001` 并 URL OTA
+装板 B 槽，确认 `/usr/bin/ha` 与 6 项依赖接口恢复；新槽位首次软重启需重试约 3 次
+才稳定启动（与既有 Rock 5B 引导区更新后重启问题一致）。
+GPU 渲染、风扇手动档位、NPU 推理、Frigate、1080p/2K/4K 三分辨率与回滚亦未在本轮实机覆盖。
