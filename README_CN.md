@@ -126,9 +126,10 @@ Rock 5B 的适配在分支 `rock5b-port` 上开发，可选宿主管理界面在
 （`rock5b-dev` 为开发版，`rock5b-stable` 为稳定版）。适配内容、构建方法、刷写步骤
 和当前验证状态见 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
-> 实机当前为 `rock5b-dev-19` 分支的 19.0 dev 镜像 `19.0.dev523026564860001`（A 槽，经
-> URL OTA 安装并重启验证：`ha` CLI、Python 3.12.16、私有 Python 扩展、MPP/RGA/Panthor/RKNPU
-> 与管理器 HTTP 服务正常；B 槽保留 `19.0.dev522493252700001` 可回滚）。18.5 稳定线当前为
+> 实机当前为 `rock5b-dev-19` 分支的 19.1 dev 镜像 `19.1.dev523296158610001`（B 槽，提交
+> `4f48369`、CI `52329615861`，经 URL OTA 安装并显式重启验证：`ha` CLI、Python 3.12.16、
+> MPP/RGA/Panthor/RKNPU 与管理器 HTTP 服务正常；A 槽保留 `19.0.dev523026564860001` 可回滚）。
+> 18.5 稳定线当前为
 > r3（18.5.0.3），已完成断电冷启动复核；r4（18.5.0.4）已构建并进入 stable 索引，尚未装板。
 > 媒体实测证据来自 r2：宿主 FFmpeg 8.1.3 的 H.264/HEVC 三分辨率编解码、RGA 缩放和 MJPEG
 > 共 28 条硬件链路、72 项检查通过；四个 VP9/AV1 8/10bit 小样本另通过 32 项检查，但 AV1

@@ -104,10 +104,11 @@ development channel, `rock5b-stable` the stable one). The port overview, build
 instructions, flashing steps and current verification status are documented in the
 [Rock 5B port notes](buildroot-external/board/radxa/rock5b/README.md) (Chinese).
 
-> The device currently runs the `rock5b-dev-19` 19.0 dev image
-> `19.0.dev523026564860001` (slot A, URL OTA verified and rebooted: `ha` CLI, Python 3.12.16,
-> private Python extensions, MPP/RGA/Panthor/RKNPU and the manager HTTP service all work;
-> slot B keeps `19.0.dev522493252700001` for rollback). The 18.5 stable line remains at r3
+> The device currently runs the `rock5b-dev-19` 19.1 dev image
+> `19.1.dev523296158610001` (slot B, built from commit `4f48369` / CI `52329615861` and
+> URL OTA verified and rebooted: `ha` CLI, Python 3.12.16, MPP/RGA/Panthor/RKNPU and the
+> manager HTTP service all work; slot A keeps `19.0.dev523026564860001` for rollback). The
+> 18.5 stable line remains at r3
 > (18.5.0.3) with cold-boot verification; r4 (18.5.0.4) is built and listed in the stable
 > index but not flashed. Media evidence comes from r2: host FFmpeg 8.1.3 passed 28 hardware
 > paths / 72 checks covering H.264/HEVC at three resolutions, RGA scaling and MJPEG; four

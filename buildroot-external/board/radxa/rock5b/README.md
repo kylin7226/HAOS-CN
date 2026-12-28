@@ -6,14 +6,14 @@
 同时包含两者）。其余文件（`scripts/`、`ota/`、`meta`、
 Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里维护。
 
-> **验证状态**：实机当前为 `rock5b-dev-19` 分支的 19.0 dev 镜像
-> `19.0.dev523026564860001`（A 槽，提交 `73acf1a`，CI `52302656486`，2026-12-28
-> 经管理器 URL OTA 安装并重启进入 A 槽，`BOOT_ORDER=A B`、A/B left 3/3 均 good；
-> B 槽保留 `19.0.dev522493252700001` 可回滚）；内核 `6.18.68-haos`，宿主 Python 3.12.16，
-> 私有 Python 十个分发包原生扩展导入通过，MPP/RGA/Panthor/RKNPU 与管理器 HTTP 服务正常，
-> Supervisor 与 Core 容器全部运行；管理器 11 页桌面与 390/320 移动端浏览器回归、
-> 46 项板端 API（42 项成功，4 项既有预览限制）与终端/文件/任务/设置生产页核对通过。
-> 19.0 dev 构建基线为上游 `4dff12b5`、Buildroot `c3ac9875`（Python 3.12.16）。
+> **验证状态**：实机当前为 `rock5b-dev-19` 分支的 19.1 dev 镜像
+> `19.1.dev523296158610001`（B 槽，提交 `4f48369`，CI `52329615861`，2026-12-28
+> 经管理器 URL OTA 安装并显式重启进入 B 槽，`BOOT_ORDER=B A`、A/B left 3/3 均 good；
+> A 槽保留 `19.0.dev523026564860001` 可回滚）；内核 `6.18.68-haos`，宿主 Python 3.12.16，
+> MPP/RGA 设备节点与 Panthor/RKNPU 模块、管理器 HTTP 服务正常，Supervisor 与 Core 容器
+> 全部运行；管理器 11 页桌面与 390/320 移动端浏览器回归、46 项板端 API（42 项成功，4 项
+> 既有预览限制）、终端确认弹窗、只读文件编辑区、8 个日志来源与 8 个 TTY 核对通过。
+> 19.1 dev 构建基线为上游 `d62fce62`、Buildroot `c3ac9875`（Python 3.12.16）。
 > 以下 18.5 记录保留作为既往验证依据。
 >
 > 既往 18.5 记录：实机曾为正式 r3（18.5.0.3），已完成断电冷启动复核：jq 正则恢复、
@@ -1562,3 +1562,26 @@ A/B 均 good，B 槽保留 `19.0.dev522493252700001`。板端验证：46 项 API
 无 HTTP ≥400；TTY 只读发现、只读文件下载、任务抽屉操作中文名、设置页生产模式（无演示场景
 控件、凭据/端口表单禁用）核对通过。本地 `python3 -m pytest .github/tests -q` 572 项通过、
 3 项跳过（1197 subtests），`python3 -m unittest discover -s .github/tests` 575 项（3 跳过）。
+
+### 19.1 dev 管理器交互与文档修订（2026-12-28）
+
+提交 `4f48369`（`rock5b: align manager interactions, demo scenarios and docs`）由 CI
+`52329615861` 构建为 `19.1.dev523296158610001`（bundle SHA256
+`8789a5bd34d20e6a7e1abbc69c94f961d25e784de4652b5ab069b9888fc7da95`，`.img.xz` SHA256
+`2779aff6299e1f783a1c5b944ce0963f09d059619316abd2cb4f447ae3b8b12d`；构建基线为上游
+`d62fce624693fff7491793fc0d2f3a32395174bf`、Buildroot
+`c3ac9875ad93f900966d2fcba705665be6fe77c7`，内核 `6.18.68-haos`），经管理器 URL OTA
+安装到 B 槽并显式重启；重启后 `BOOT_ORDER=B A`、`BOOT_A_LEFT=3`、`BOOT_B_LEFT=3`、
+A/B 均 good，A 槽保留 `19.0.dev523026564860001` 可回滚。本提交修正：`demo.sshproof`
+中文操作名、OTA 示例版本、只读文件编辑区禁用写入并提供下载、演示设置页 11 个场景（补
+“指标采集恢复”）、`log_sources` 8 项名称与前端/手册对齐、终端新建会话（管理器弹窗与
+独立 `/terminal` 页原生确认）在请求授权前确认且取消不创建/不卡死，以及清理文档默认密码
+明文与过期陈述。板端验证：`ha` CLI、串口 1500000n8、Supervisor/Core/Docker/SSH/NTP 服务
+正常；46 项 API（42 项成功，4 项既有预览限制）、8 个日志来源、8 个 TTY（`ttyS2` 当前
+控制台）、SSH 22222 与 50 条审计正常；`app.js`/`terminal-client.js`/`keygen.js`/
+`terminal.js` SHA256 与仓库一致；终端持久会话、容器终端、断线重连、多窗口、独立页与
+移动端浏览器全流程通过（含首次新建确认弹窗取消与勾选确认）；11 页桌面 1440×800 与
+390/320 移动端回归无横向溢出、无 JS/console 错误、无 HTTP ≥400；只读文件编辑区
+`textarea.readOnly` 生效、保存禁用并提供下载；TTY 面板 8 行正常。本地
+`python3 -m pytest .github/tests -q` 572 项通过、3 项跳过（1197 subtests），
+`python3 -m unittest discover -s .github/tests` 575 项（3 跳过）。
