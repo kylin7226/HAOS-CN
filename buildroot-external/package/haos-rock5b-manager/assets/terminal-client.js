@@ -556,14 +556,29 @@
 
     async function createSession() {
       if (state.connecting || state.disposed) return;
+      const target = targetSelect.value || state.target || 'host';
       state.connecting = true;
+      updateControls();
+      setStatus('等待确认新建终端会话…');
+      let confirmed = false;
+      try {
+        confirmed = await confirmAction('新建终端会话', `将在“${targetLabel(target)}”上打开新的终端会话（root shell）。会话在后台保留，空闲 30 分钟自动回收，最多同时保留 2 个会话；关闭会话会结束其中进程。确认打开？`);
+      } catch (error) { confirmed = false; }
+      if (!confirmed || state.disposed) {
+        state.connecting = false;
+        updateControls();
+        if (!state.ws && !state.activeId) {
+          setStatus('未新建终端会话。');
+          setPlaceholder('尚未打开终端会话；选择目标后点击“新建会话”。');
+        }
+        return;
+      }
       state.switching = true;
       state.intentional = false;
       state.reconnectDeadline = 0;
       updateControls();
       setStatus('正在新建终端会话…');
       try {
-        const target = targetSelect.value || state.target || 'host';
         const data = await requestJson('/api/terminal/grant', 'POST', { target, confirm: true });
         if (state.disposed) return;
         if (!data.ticket) throw new Error('未获得终端授权');

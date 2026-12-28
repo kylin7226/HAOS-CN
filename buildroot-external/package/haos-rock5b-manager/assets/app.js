@@ -70,7 +70,8 @@
     'ssh.snapshot': '读取 SSH 状态', 'ssh.preview': '检查 SSH 变更', 'ssh.apply': '应用 SSH 变更', 'ssh.rollback': '撤销未完成的 SSH 变更',
     'ssh.confirm_disable': '确认停用 SSH', 'manager.credentials': '修改登录账号或密码', 'manager.listener': '修改监听端口', 'snapshot': '读取宿主快照',
     'health.history': '读取健康历史', 'repair.history': '读取修复历史', 'jobs.status': '读取后台任务', 'recorder.maintain': '整理历史数据库',
-    'core.upgrade': '升级 Core 到指定版本', 'supervisor.channel': '切换 Supervisor 更新通道'
+    'core.upgrade': '升级 Core 到指定版本', 'supervisor.channel': '切换 Supervisor 更新通道',
+    'demo.sshproof': '模拟新连接确认'
   };
   const opLabel = (operation) => OP_LABELS[operation] || text(operation, '未提供操作');
   const validToken = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value);
@@ -1105,6 +1106,7 @@
           editorPanel.append(button('下载该文件', () => filesDownload(ed.root, ed.path)));
         }
         const area = node('textarea', 'file-editor'); area.value = ed.content; area.spellcheck = false;
+        area.readOnly = !ed.editable;
         area.setAttribute('aria-label', `文件内容 ${ed.path}`);
         const saveButton = button(ed.create ? '创建文件' : '保存', () => filesSave(), 'primary', !ed.editable || (!ed.dirty && !ed.create) || f.busy);
         area.addEventListener('input', () => {
@@ -1915,14 +1917,14 @@
     const urlPanel = node('div'); const urlForm = node('form');
     const urlInput = input('url', '', 2048); urlInput.placeholder = 'https://github.com/…/haos_rock5b_…raucb';
     const shaInput = input('text', '', 64); shaInput.placeholder = '64 位 SHA256（必填）'; shaInput.autocomplete = 'off';
-    const verInput = input('text', '', 64); verInput.placeholder = '例如 18.5.0.4 或 18.5.dev20261222'; verInput.autocomplete = 'off';
+    const verInput = input('text', '', 64); verInput.placeholder = '例如 19.0.0.4 或 19.0.dev523026564860001'; verInput.autocomplete = 'off';
     const urlOut = node('div'); let urlBusy = false;
     const urlSubmit = button('从 HTTPS 地址下载并安装', async () => {
       if (urlBusy || !S.csrf || !S.authenticated) return;
       const url = urlInput.value.trim(); const sha256 = shaInput.value.trim().toLowerCase(); const version = verInput.value.trim();
       if (!/^https:\/\//i.test(url) || url.length > 2048) { urlOut.replaceChildren(note('仅接受 HTTPS 地址，最长 2048 字符。', 'danger')); return; }
       if (!/^[0-9a-f]{64}$/.test(sha256)) { urlOut.replaceChildren(note('SHA256 必须是 64 位十六进制摘要。', 'danger')); return; }
-      if (!/^(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){1,3}(?:\.dev[0-9]{1,30})?$/.test(version)) { urlOut.replaceChildren(note('版本格式无效（例如 18.5.0.4 或 18.5.dev20261222）。', 'danger')); return; }
+      if (!/^(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){1,3}(?:\.dev[0-9]{1,30})?$/.test(version)) { urlOut.replaceChildren(note('版本格式无效（例如 19.0.0.4 或 19.0.dev523026564860001）。', 'danger')); return; }
       if (!await confirmAction('URL OTA 安装 · 高风险确认', '管理器将以 root 权限从该 HTTPS 地址下载 .raucb，拒绝私有/回环地址（重定向的每一跳同样校验），校验 SHA256 后直接调用 RAUC 安装。该路径绕过标准 stable OTA 索引与 pending 记录；共享 boot/SPL 与数据不在 A/B 保护范围内，dev 包仅供测试。安装后不会自动重启，请自行确认 RAUC 状态与槽位。', { url, sha256, version })) return;
       urlBusy = true; syncUrl();
       try { await runAt(urlOut, 'ota.url_install', { url, sha256, version, confirm: true }, 'URL OTA 安装'); }
@@ -3901,7 +3903,7 @@
     if (S.demo) {
       const demo = panel('隔离演示 · 故障场景');
       demo.append(note('仅演示后端支持 demo.scenario。此控件不在真实会话出现，不停止真实 HA / Docker。'));
-      const scenario = select([['normal', '正常场景'], ['ha-offline', 'HA / Core 不可达'], ['cli-offline', 'CLI 不可达'], ['supervisor-offline', 'Supervisor 不可达'], ['docker-offline', 'Docker 不可达'], ['metrics-offline', '指标采集不可达'], ['npu-partial', 'NPU 缺核'], ['rebuild-failure', '独立容器重建失败'], ['uninitialized', '未初始化入口'], ['login', '只读登录入口']]);
+      const scenario = select([['normal', '正常场景'], ['ha-offline', 'HA / Core 不可达'], ['cli-offline', 'CLI 不可达'], ['supervisor-offline', 'Supervisor 不可达'], ['docker-offline', 'Docker 不可达'], ['metrics-offline', '指标采集不可达'], ['metrics-recovered', '指标采集恢复'], ['npu-partial', 'NPU 缺核'], ['rebuild-failure', '独立容器重建失败'], ['uninitialized', '未初始化入口'], ['login', '只读登录入口']]);
       const output = node('div'); const apply = button('切换演示场景', async () => {
         apply.disabled = true;
         const result = await runAt(output, 'demo.scenario', { name: scenario.value }, '演示场景切换');

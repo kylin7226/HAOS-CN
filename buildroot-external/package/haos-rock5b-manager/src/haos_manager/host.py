@@ -760,9 +760,9 @@ class Host:
                                 "reason": "no verified dynamic service consumer; arbitrary environment injection is prohibited"}
         extra = {"fields": descriptors, "log_sources": [
             {"id": key, "name": name} for key, name in (
-                ("host", "宿主 journal"), ("kernel", "内核"), ("core", "Home Assistant Core"),
+                ("host", "宿主日志"), ("kernel", "内核"), ("core", "Home Assistant Core"),
                 ("supervisor", "Supervisor"), ("docker", "Docker 服务"), ("ssh", "SSH"),
-                ("journal", "Journal"), ("manager", "管理器"))]}
+                ("journal", "系统 Journal"), ("manager", "管理器"))]}
         if self.fixture:
             return {"revision": self.revision, **copy.deepcopy(self.settings), **extra}
         return {"revision": self.revision,

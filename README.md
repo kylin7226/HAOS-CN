@@ -104,41 +104,35 @@ development channel, `rock5b-stable` the stable one). The port overview, build
 instructions, flashing steps and current verification status are documented in the
 [Rock 5B port notes](buildroot-external/board/radxa/rock5b/README.md) (Chinese).
 
-> The device currently runs stable r3 (18.5.0.3), verified by a cold-boot check: jq regex
-> support, `/version` returning 200, `haos-rock5b-update` ready and slot mark-good all
-> passed. r4 on `rock5b-port` (an ELD message rate-limit) is source-only and not built or
-> flashed; real-device OTA upgrade/rollback remains unverified. Media evidence comes from
-> r2: host FFmpeg 8.1.3 passed 28 hardware paths / 72 checks covering H.264/HEVC at three
-> resolutions, RGA scaling and MJPEG; four VP9/AV1 8/10-bit samples passed 32 more checks,
-> but AV1 10-bit looped input hit an MPP assertion and the r3 AV1/decoder boundary fixes
-> have not been re-verified on hardware. GPU rendering, AFBC, high-resolution 10-bit,
-> concurrency, long-run stability and real-device OTA/rollback remain unverified. The media
-> refresh and scoped kernel RGA backport were built and released in r2; signing runs on a
-> separate runner with build-specific rolling-release assets/checksums and has run in CI.
-> The fork is not connected to Supervisor's OS update index. The optional host manager
-> add-on is packaged only when `BR2_PACKAGE_HAOS_ROCK5B_MANAGER=y`; its dev image is built
-> by `rock5b-manager-build` and has not been verified on hardware. On first boot the manager
-> initializes automatically: it listens on all interfaces/IPs over HTTP port 58765 with default
-> account `admin` and default password `HaosP@ssw0rd`; the settings page can change account,
-> password and port, and an existing v1 listener config migrates to wildcard HTTP while keeping
-> its port and account. HTTP credentials are for trusted local networks only and the default
-> password should be changed immediately; auto-init and settings changes are verified only in
-> isolated tests, not on hardware. Its container page provides
-> add-on listing, controlled start/stop/restart/update/logs via the official HA CLI, add-on
-> install/uninstall and version selection, and an "enter container" shortcut to the terminal for
-> running managed add-on containers. It also provides backup/restore, host reboot/shutdown,
-> Docker/SSH/NTP service control, read-only public CLI diagnostics, approved-image selection for
-> independent containers, and HTTPS-URL OTA installation (public HTTPS only, no redirects, 2 GiB
-> limit, SHA256 verified, RAUC install without automatic reboot; it bypasses the standard stable
-> OTA index and shared boot/SPL/data are not A/B protected). Real Dropbear/authorized_keys SSH
-> writes remain disabled and read-only; network writes and swap/boot-slot/data-disk views remain
-> read-only diagnostics. All new manager features are verified only in isolated tests. Its files
-> page provides browsing, text editing, create/rename/delete (no recursion), chunked upload and
-> streaming download inside named roots (data/overlay/boot writable, etc/root read-only views),
-> with symlink/`..`/special-file rejection, optimistic-concurrency atomic saves and extra
-> confirmation for boot (vfat) writes; this is verified only in isolated fixtures/temp dirs, not
-> on hardware. See the port notes for
-> pinned versions and the 1080p/2K/4K30 validation matrix.
+> The device currently runs the `rock5b-dev-19` 19.0 dev image
+> `19.0.dev523026564860001` (slot A, URL OTA verified and rebooted: `ha` CLI, Python 3.12.16,
+> private Python extensions, MPP/RGA/Panthor/RKNPU and the manager HTTP service all work;
+> slot B keeps `19.0.dev522493252700001` for rollback). The 18.5 stable line remains at r3
+> (18.5.0.3) with cold-boot verification; r4 (18.5.0.4) is built and listed in the stable
+> index but not flashed. Media evidence comes from r2: host FFmpeg 8.1.3 passed 28 hardware
+> paths / 72 checks covering H.264/HEVC at three resolutions, RGA scaling and MJPEG; four
+> VP9/AV1 8/10-bit samples passed 32 more checks, but AV1 10-bit looped input hit an MPP
+> assertion and the r3 AV1/decoder boundary fixes have not been re-verified on hardware. GPU
+> rendering, AFBC, high-resolution 10-bit, concurrency, long-run stability and real-device
+> OTA/rollback remain unverified. The optional host manager add-on is packaged only when
+> `BR2_PACKAGE_HAOS_ROCK5B_MANAGER=y`; its dev images are built by `rock5b-image-build` on
+> `rock5b-dev-19` and have been verified on hardware. On first boot the manager initializes
+> automatically: it listens on all interfaces/IPs over HTTP port 58765 with default account
+> `admin` and a default password provided through release/deployment channels (not recorded
+> here); the settings page can change account, password and port, and an existing v1 listener
+> config migrates to wildcard HTTP while keeping its port and account. HTTP credentials are
+> for trusted local networks only and the password should be changed immediately. The manager
+> provides container and add-on management via the official HA CLI, backup/restore, host
+> power, service control, public CLI diagnostics, approved-image selection for independent
+> containers, hostname/timezone/NTP writes, IPv4/IPv6 network changes with a 120-second host
+> rollback and new-connection confirmation, SSH public-key management (enable/disable with
+> transaction confirmation; port fixed at 22222, public-key auth only), files management
+> (browse/edit/upload/download in named roots), persistent terminal sessions, and HTTPS-URL
+> OTA installation (public HTTPS only with every redirect hop validated, 2 GiB limit, SHA256
+> verified, RAUC install without automatic reboot; it bypasses the standard stable OTA index
+> and shared boot/SPL/data are not A/B protected). The manager user guide is
+> `buildroot-external/package/haos-rock5b-manager/USER-GUIDE.md` (Chinese). See the port notes
+> for pinned versions, verification records and the 1080p/2K/4K30 validation matrix.
 
 ---
 

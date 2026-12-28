@@ -7,13 +7,14 @@
 Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里维护。
 
 > **验证状态**：实机当前为 `rock5b-dev-19` 分支的 19.0 dev 镜像
-> `19.0.dev521778782410001`（A 槽，提交 `942ac1d`，CI `52177878241`，2026-12-28
-> 签名 `.raucb` 经 SHA256 校验与 RAUC 验签安装，重启后 A 槽 `booted/good`，
-> B 槽保留 `18.5.dev521311882630001` 可回滚）；内核 `6.18.68-haos`，宿主 Python 3.12.16，
+> `19.0.dev523026564860001`（A 槽，提交 `73acf1a`，CI `52302656486`，2026-12-28
+> 经管理器 URL OTA 安装并重启进入 A 槽，`BOOT_ORDER=A B`、A/B left 3/3 均 good；
+> B 槽保留 `19.0.dev522493252700001` 可回滚）；内核 `6.18.68-haos`，宿主 Python 3.12.16，
 > 私有 Python 十个分发包原生扩展导入通过，MPP/RGA/Panthor/RKNPU 与管理器 HTTP 服务正常，
-> Supervisor 与 Core 容器全部运行。19.0 dev 构建基线为上游 `4dff12b5`、Buildroot
-> `c3ac9875`（Python 3.12.16），首次完整构建因管理器 Python 版本门禁失败，已随 `942ac1d`
-> 修正。以下 18.5 记录保留作为既往验证依据。
+> Supervisor 与 Core 容器全部运行；管理器 11 页桌面与 390/320 移动端浏览器回归、
+> 46 项板端 API（42 项成功，4 项既有预览限制）与终端/文件/任务/设置生产页核对通过。
+> 19.0 dev 构建基线为上游 `4dff12b5`、Buildroot `c3ac9875`（Python 3.12.16）。
+> 以下 18.5 记录保留作为既往验证依据。
 >
 > 既往 18.5 记录：实机曾为正式 r3（18.5.0.3），已完成断电冷启动复核：jq 正则恢复、
 > `/version` 返回 200、`haos-rock5b-update` ready、A 槽 mark-good；`rock5b-port` 的
@@ -145,7 +146,7 @@ jobs/supervisor/core/storage）、加载项安装/卸载与版本选择（按 CL
 A/B 保护内）。真实 SSH 生产写入与浏览器端密钥生成已接入，并已分别在 2026-12-25、2026-12-26 板端验证；
 系统页新增 A/B 启动槽位面板（RAUC 状态、U-Boot `BOOT_ORDER` 与剩余启动次数）和一键切换并重启
 （复用 `haos-rock5b-update ready` 门禁，写入 `BOOT_ORDER` 并回读后经公开 HA CLI 重启），
-仍仅在隔离演示浏览器检查渲染与门禁禁用状态，未板端验证；swap/数据盘仍仅只读诊断。
+A/B 槽位读取已随板端 API 回归验证，槽位切换重启动作未在板端执行；swap/数据盘仍仅只读诊断。
 随后又补齐官方 `ha os info` 槽位版本与 `version_pending`、CONFIG USB / `haos-config` 导入冲突提示、
 swap 与数据盘只读显示、`ha mounts/time/resolution info` 只读诊断、总览本地硬盘空间监控、系统风扇
 （`pwm-fan` cooling device `cur_state` 0–6）监控（2026-12-25 起改为只读，原手动档位写入路径已删除）、
@@ -153,7 +154,7 @@ swap 与数据盘只读显示、`ha mounts/time/resolution info` 只读诊断、
 官方修复建议（`ha resolution info` / `healthcheck` / `suggestion apply`）与 Core 检查/Supervisor 修复入口、
 以及直接读取官方 `version_latest` 的 Core / 加载项版本选用；独立容器仍须本地已批准 ARM64 digest，
 不按官方版本自动拉取可变 tag。本轮新增的网络写入、修复建议、官方版本选用与各项只读汇总
-均仅通过隔离测试与公开 CLI 源码核对，尚未构建镜像或装板验证。
+均已随 19.0 dev 镜像与后续 18.5 dev 镜像在板端逐项验证，详见下文「验证状态」。
 2026-12-24 参照冬瓜 HAOS 伴侣页面与 SSH 实测，补入 8 项可移植能力（21 个操作）：
 Docker 悬空镜像清理（在用/HA 标签/已批准 digest 保护 + 预览令牌）、Docker 镜像源换源
 （daemon.json 经 `haos-manager-docker-conf.service` 种子 + `etc-docker-daemon.json.mount`
@@ -261,20 +262,20 @@ SSH/NTP 正常，6 个容器运行。板端验证通过：终端静态资源 200
 `..` 与特殊文件，保存用乐观并发校验与原子替换，boot（vfat）写入需额外确认；
 2026-12-23 本地全仓 500 项通过（3 项跳过）。
 首次启动由 `haos-manager-restore.service` 自动执行 `haos-manager restore`：配置与凭据均缺失时
-创建默认账号 `admin` / `HaosP@ssw0rd`、监听全部网卡和 IP 的 HTTP 端口 58765；已有 v1 监听配置
+创建默认账号 `admin` 与默认口令（本文件不记载，首次凭据由发布/部署安全渠道提供）、监听全部网卡和 IP 的 HTTP 端口 58765；已有 v1 监听配置
 自动迁移为通配 HTTP 并保留端口与账号；配置与凭据只存在其一或为符号链接时拒绝覆盖。管理设置页
 可修改账号/密码（注销全部网页会话）和 HTTP 端口（约 2 秒后重启监听，失败尝试回退旧配置）；
 HTTP 凭据在本地网络明文传输，默认密码应立即修改。2026-12-23 已在 dev 镜像板端验证自动初始化、
 通配监听、默认账号登录与基础状态/指标接口；Supervisor 修复入口已于 2026-12-25 在板端验证，
-设置页账号/密码/端口变更与 hostname/NTP 写入仍仅在隔离测试中验证（宿主时区写入已于
-2026-12-26 在板端往返验证）。
+hostname 写入与设置页账号/密码/端口变更仍仅在隔离测试中验证；宿主时区写入往返与
+NTP 服务重启已于 2026-12-26 在板端验证。
 完整 AArch64 打包、私有依赖原生导入与 systemd 启动已由 dev 镜像在板端初步验证；
 板端故障救援、设置页写操作与未列出的维护操作仍未验证。本机没有
 完整 Buildroot/AArch64 交叉环境（Go 1.27.3 已本地核验，仅用于 vendor 摘要生成），
 未在本地运行真实 HTTP/WSS 服务。不要把 fixture 或旧镜像硬件结果
 当作全部管理器功能验收；源码位于 `rock5b-manager` 分支并推送 fork，dev 镜像由
 `rock5b-manager-build` 触发构建，构建终态与板端验收以 CI 和实测为准；
-镜像本身不携带初始化状态文件或凭据，默认账号密码由首次启动自动生成，登录后应立即在管理设置页修改。
+镜像本身不携带初始化状态文件或凭据，默认账号为 `admin`，默认口令由发布/部署安全渠道提供（本文件不记载），登录后应立即在管理设置页修改。
 
 依赖归档门禁已通过：18.5 基线于 2026-12-09 本地核验 Python 3.12.15、aiohttp 3.14.5、
 setuptools 80.9.0、Cython 3.1.2 及其余运行时/构建/前端共 33 个归档与许可证字节
@@ -325,7 +326,7 @@ systemctl status haos-manager-restore.service haos-manager.socket haos-manager.s
 ```
 
 默认监听所有网卡和 IP 的 HTTP 端口 58765（systemd socket 通配地址、IPv6 dual-stack，
-`BindIPv6Only=both`，不绑定单一接口），默认账号 `admin`、默认密码 `HaosP@ssw0rd`；浏览器访问
+`BindIPv6Only=both`，不绑定单一接口），默认账号 `admin`（默认口令本文件不记载，首次凭据由发布/部署安全渠道提供）；浏览器访问
 `http://<板子IP>:58765` 后请在「管理设置」页修改账号、密码和端口。仅适用于可信本地网络，
 HTTP 登录凭据在局域网内明文传输。凭据位于 `/mnt/data/haos-manager/private/`，网页只能读取
 `web/` 下的监听配置；不能取得 Docker socket、HA token 或凭据数据库。
@@ -417,9 +418,9 @@ U-Boot 启动次数与门禁、切换写回读与重启、拒绝不安全切换�
 Go 采集器模块测试已本地离线通过，dev 镜像指标接口已板端初步验证；板端采集对照、网络
 及生产 SSH 宿主计时守护与硬件恢复尚未完成或未板端验证。
 SSH 页与浏览器端 tweetnacl 密钥生成已在隔离演示浏览器检查：生成密钥对并填入公钥、复制/下载/显示私钥、
-预览差异、应用事务、两阶段模拟确认与刷新均无 console 错误；生产确认命令、停用密码确认与 CONFIG 冲突
-页面的浏览器验收尚未完成。A/B 槽位面板已在隔离演示浏览器检查渲染、刷新与门禁禁用状态，
-真实 RAUC / U-Boot 读取与切换重启未板端验证。
+预览差异、应用事务、两阶段模拟确认与刷新均无 console 错误；生产确认命令、停用密码确认与 CONFIG 冲突页面后续已随生产 SSH 板端验证补齐（见下文）；
+A/B 槽位面板已在隔离演示浏览器检查渲染、刷新与门禁禁用状态，真实 RAUC / U-Boot 读取已随
+板端 API 回归验证，切换重启动作未在板端执行。
 原有测试覆盖补丁系列及配置符号、媒体包版本与静态
 产物审计、FFmpeg 异步帧/EOS 所有权、JPEG 请求/IRQ/DMA 边界与 HAL 选择、RGA
 预检/staging/CSC/版本策略，以及延迟签名、证书隔离、发布与 OTA 安装门禁。
@@ -962,7 +963,7 @@ cd /mnt/data && curl -sf -m 60 -O http://<电脑IP>:8765/<文件名>
   已重新核对该运行终态 success，并在使用者刷入的 r2 上完成下述实机复验；本次未独立
   重新核对完整发行资产或 bundle 验签。r3 正式 full 已构建发布并装板；r4 正式 full
   构建终态以 CI 为准。管理器外挂在 `rock5b-manager` 分支，由 `rock5b-manager-build`
-  触发 dev full 构建，尚未板端验证。
+  触发 dev full 构建；管理器后续已由 `rock5b-manager` / `rock5b-dev-19` 多轮 CI 构建并在板端验证，见下文「验证状态」。
 
 ### 已在实机上确认
 
@@ -1548,3 +1549,16 @@ ip -br link
 装板 B 槽，确认 `/usr/bin/ha` 与 6 项依赖接口恢复；新槽位首次软重启需重试约 3 次
 才稳定启动（与既有 Rock 5B 引导区更新后重启问题一致）。
 GPU 渲染、风扇手动档位、NPU 推理、Frigate、1080p/2K/4K 三分辨率与回滚亦未在本轮实机覆盖。
+
+### 19.0 dev 管理器界面与文档修订（2026-12-28）
+
+提交 `73acf1a`（`rock5b: clarify manager web UI wording and rewrite user guide`）由 CI
+`52302656486` 构建为 `19.0.dev523026564860001`（bundle SHA256
+`c8a20b0f2c95d01275b22c9ba56177e2ff06a79b11eb63b3d399a1052331ae01`，`.img.xz` SHA256
+`6e209cc91298a4af221f1b9bd10835b63480b2d0539108eaff8913aad054e8b5`），经管理器
+URL OTA 安装到 A 槽并显式重启；重启后 `BOOT_ORDER=A B`、`BOOT_A_LEFT=3`、`BOOT_B_LEFT=3`、
+A/B 均 good，B 槽保留 `19.0.dev522493252700001`。板端验证：46 项 API（42 项成功，4 项既有
+预览限制）、11 页桌面 1440×800 与 390/320 移动端浏览器回归无横向溢出、无 JS/console 错误、
+无 HTTP ≥400；TTY 只读发现、只读文件下载、任务抽屉操作中文名、设置页生产模式（无演示场景
+控件、凭据/端口表单禁用）核对通过。本地 `python3 -m pytest .github/tests -q` 572 项通过、
+3 项跳过（1197 subtests），`python3 -m unittest discover -s .github/tests` 575 项（3 跳过）。
