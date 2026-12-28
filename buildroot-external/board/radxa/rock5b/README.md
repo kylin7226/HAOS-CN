@@ -1514,8 +1514,11 @@ ip -br link
 
 - 19.0 dev 把 `/usr/bin/ha` 从 rootfs-overlay 移到 `BR2_PACKAGE_HA_CLI`（经
   `/run/supervisor/supervisor/host/supervisor.sock` 直连 Supervisor）。`rock5b_defconfig`
-  原先未启用，导致 6 项依赖 `ha` 的管理接口返回 `host command unavailable`；补齐
-  `BR2_PACKAGE_HA_CLI=y`。
+  原先未启用，且本仓 `configs/../Config.in` 基于 18.5、缺少上游 19.0 dev 新增的
+  `package/ha-cli/Config.in` 注册行，导致启用项会被 `make rock5b_defconfig` 静默丢弃；
+  两处一并补齐，并在 CI 的已解析配置审计中加入 `BR2_PACKAGE_HA_CLI=y` 门禁。
+  缺少 `ha` 时 6 项依赖它的管理接口返回 `host command unavailable`，且自动备份列表
+  不可读会拦下 OTA（需显式 `skip_backup`）。
 - systemd 256 的 `getty-generator` 不把 `console=` 的波特率传给 `agetty`，上游默认
   `--keep-baud 115200,57600,38400,9600` 在 SIPEED UARTx4 HS 上落到 57600 7N1，与
   `cmdline.txt` 的 `console=ttyS2,1500000n8` 不一致。新增
@@ -1537,5 +1540,8 @@ ip -br link
 
 本地离线单测 `python3 -m unittest discover -s .github/tests` 与
 `buildroot-external/package/haos-manager-deps/verify-lock.py` 通过。
-上述三项修订后的 CI、OTA 及 1500000n8 开机阶段串口日志采集仍待执行；
-GPU 渲染、风扇手动档位、NPU 推理、Frigate、1080p/2K/4K 三分辨率与回滚亦未在本轮实机覆盖。
+`8d2f0df` 已由 CI `52233237686`（内核校验 `52233237719`）构建为
+`19.0.dev522332376860001` 并 URL OTA 装板 A 槽；1500000n8 开机阶段串口日志与
+`stty -F /dev/ttyS2 speed` 已实机确认，但 `ha` CLI 因上述 `Config.in` 缺失未进镜像，
+需随后续修订重建复验。GPU 渲染、风扇手动档位、NPU 推理、Frigate、1080p/2K/4K
+三分辨率与回滚亦未在本轮实机覆盖。
