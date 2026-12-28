@@ -4,9 +4,15 @@
 必须遵守的规则、改完如何验证，以及已经踩过的坑。技术细节不在这里展开，见
 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
-- 本文件最后核对：2026-12-27，实机为 `rock5b-manager` 分支的 dev 镜像
-  `18.5.dev520945582370001`（A 槽，2026-12-27 URL OTA，已 mark-good；B 槽保留
-  `18.5.dev518975954430001`）；
+- 本文件最后核对：2026-12-28，实机为 `rock5b-dev-19` 分支的 19.0 dev 镜像
+  `19.0.dev521778782410001`（A 槽，提交 `942ac1d`，CI `52177878241`，2026-12-28
+  RAUC 验签 OTA 装板并 mark-good；B 槽保留 `18.5.dev521311882630001` 可回滚）；
+  内核为 ysp 6.18.68 前向移植系列（109 个 `rk3588-fwport-*` + 5 个 `rock5b-*`），
+  上游 `home-assistant/operating-system` dev `4dff12b5`，Buildroot `c3ac9875`
+  使用 Python 3.12.16；管理器私有依赖锁与门禁已同步到 3.12.16，573 项本地单测通过。
+  19.0 dev 首次完整镜像构建（CI `52143641037`）因 Python 版本门禁 `test "3.12.16" =
+  "3.12.15"` 失败，annotation 中的 `setuptools_scm` 报错只是干扰信息；修复见 `942ac1d`。
+  以下 18.5 历史记录保留作为既往验证依据；构建、签名和发布结果以对应 CI 为准。
   `rock5b-port` 的 r4（18.5.0.4，仅 ELD 提示限速）已由 CI 构建并进入 stable 索引
   （板端升级页可见该候选版本），尚未装板；构建、签名和发布结果以对应 CI 为准。管理器外挂在 `rock5b-manager` 分支；
   管理器改为首次启动自动初始化（HTTP、全部网卡/IP、端口 58765，默认账号 admin），
