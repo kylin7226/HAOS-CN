@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from .auth import Sessions
 from .broker import OPERATIONS
-from .protocol import connect, read_message, rpc, send_message
+from .protocol import close_writer, connect, read_message, rpc, send_message
 from .terminal import TerminalRefused
 
 COOKIE = "haos_manager_session"
@@ -491,11 +491,7 @@ class WebAPI:
             if not self.sockets[token]:
                 del self.sockets[token]
             if writer:
-                writer.close()
-                try:
-                    await writer.wait_closed()
-                except OSError:
-                    pass
+                await close_writer(writer)
             await ws.close()
         return ws
 

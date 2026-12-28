@@ -30,14 +30,27 @@ async def send_message(writer, data):
     await asyncio.wait_for(writer.drain(), 10)
 
 
+async def close_writer(writer, timeout=2):
+    if writer is None:
+        return
+    writer.close()
+    try:
+        await asyncio.wait_for(writer.wait_closed(), timeout)
+    except TimeoutError:
+        abort = getattr(getattr(writer, "transport", None), "abort", None)
+        if abort is not None:
+            abort()
+    except OSError:
+        pass
+
+
 async def connect(path, uid=0):
     info = os.stat(path, follow_symlinks=False)
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != uid or info.st_mode & 0o007:
         raise ValueError("私有 socket 身份或权限无效")
     reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(path, limit=MAX_MESSAGE + 1), 5)
     if peer_uid(writer.get_extra_info("socket")) != uid:
-        writer.close()
-        await writer.wait_closed()
+        await close_writer(writer)
         raise ValueError("私有服务身份无效")
     return reader, writer
 
@@ -51,5 +64,4 @@ async def rpc(path, operation, params=None, uid=0):
             raise ValueError(result["error"])
         return result["result"]
     finally:
-        writer.close()
-        await writer.wait_closed()
+        await close_writer(writer)

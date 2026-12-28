@@ -4,7 +4,7 @@ import math
 import re
 import time
 
-from .protocol import connect, read_message, send_message
+from .protocol import close_writer, connect, read_message, send_message
 
 
 def validate_snapshot(data):
@@ -97,8 +97,7 @@ class Metrics:
                 self.history.append({"sample_time": time.time(), "metrics": []})
             finally:
                 if writer:
-                    writer.close()
-                    await writer.wait_closed()
+                    await close_writer(writer)
             await asyncio.sleep(max(0, 2 - (time.monotonic() - start)))
 
     def snapshot(self):

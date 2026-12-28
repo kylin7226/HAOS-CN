@@ -10,7 +10,7 @@ import time
 from .auth import Throttle, private_json, verify_password
 from .files import FILE_MUTATIONS, FILE_OPERATIONS
 from .metrics import Metrics
-from .protocol import MAX_MESSAGE, peer_uid, read_message, send_message
+from .protocol import MAX_MESSAGE, close_writer, peer_uid, read_message, send_message
 from .terminal import TerminalManager, TerminalRefused
 from .tasks import Tasks
 
@@ -155,16 +155,12 @@ class Broker:
 
     async def handle(self, reader, writer):
         if peer_uid(writer.get_extra_info("socket")) != self.client_uid or self.clients >= 12:
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except OSError:
-                pass
+            await close_writer(writer)
             return
         self.clients += 1
         operation = ""
         try:
-            request = await read_message(reader)
+            request = await read_message(reader, timeout=10)
             operation = request.get("operation")
             params = request.get("params", {})
             if not isinstance(operation, str) or not isinstance(params, dict):
@@ -300,11 +296,7 @@ class Broker:
                 pass
         finally:
             self.clients -= 1
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except OSError:
-                pass
+            await close_writer(writer)
 
     async def _ssh_guard(self):
         while True:

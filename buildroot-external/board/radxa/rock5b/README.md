@@ -42,6 +42,7 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 | `partition-spl-spl.cfg` | 引导区布局：镜像起点 0 处 16M 的 SPL 区域，不进入分区表 |
 | `image-spl-spl.cfg` | SPL 区域内容：`u-boot-rockchip.bin` 写在镜像偏移 32 KiB 处 |
 | `rootfs-overlay/` | Rock 5B 宿主更新工具、校验服务和仅检查的定时器，以及板级 Supervisor 启动脚本（只读挂载非官方扩展，接管正常 OS 更新入口，保留官方镜像）；独立管理器的服务、初始化命令和运行目录规则仅由选中 `haos-rock5b-manager` 软件包时安装，不放在板级 overlay 中 |
+| `rootfs-overlay/usr/lib/systemd/system/serial-getty@.service.d/1500000n8.conf` | 把 `agetty` 固定为 `-8 1500000`，与 `cmdline.txt` 的 `console=ttyS2,1500000n8` 对齐；systemd 256 的 getty-generator 不传递控制台波特率，上游默认的 `--keep-baud 115200,57600,38400,9600` 会在 SIPEED UARTx4 HS 上落到 57600 7N1 |
 
 板级构建配置位于 [`configs/rock5b_defconfig`](../../../configs/rock5b_defconfig)，要点：
 
@@ -1500,3 +1501,41 @@ ip -br link
   `ROCK5B_REVISION` 去重，同一官方 18.5 源码递增为 `rock5b-18.5-r3`，对应 `18.5.0.3`。
   不受旧标签阻止或覆盖旧资产；r2 实机短流已验，r3 已构建发布并装板完成冷启动复核，
   r4 发行终态以 CI 和五项资产核验为准，不以推送代替发布；管理器分支 dev 构建不占修订号。
+
+### 19.0 dev 三通道回归与差异（2026-12-28）
+
+上游基线为 `home-assistant/operating-system` 提交 `4dff12b5`、Buildroot `c3ac9875`、
+内核 `6.18.68-haos`；109 个 `rk3588-fwport-0001..0109` 与本分支 5 个 `rock5b-0001..0005`
+补丁与 ysp `origin/main` 的 `forward-port-rk3588` 逐字节一致。
+板端当前镜像为 `19.0.dev521989464100001`（B 槽，`BOOT_ORDER=B A`，A/B left 3/3）。
+宿主 Python 为 3.12.16，Core/Supervisor 容器为 3.14.10。
+
+与 18.5 的三个差异及对应修订：
+
+- 19.0 dev 把 `/usr/bin/ha` 从 rootfs-overlay 移到 `BR2_PACKAGE_HA_CLI`（经
+  `/run/supervisor/supervisor/host/supervisor.sock` 直连 Supervisor）。`rock5b_defconfig`
+  原先未启用，导致 6 项依赖 `ha` 的管理接口返回 `host command unavailable`；补齐
+  `BR2_PACKAGE_HA_CLI=y`。
+- systemd 256 的 `getty-generator` 不把 `console=` 的波特率传给 `agetty`，上游默认
+  `--keep-baud 115200,57600,38400,9600` 在 SIPEED UARTx4 HS 上落到 57600 7N1，与
+  `cmdline.txt` 的 `console=ttyS2,1500000n8` 不一致。新增
+  `serial-getty@.service.d/1500000n8.conf` 固定 `-8 1500000`；旧镜像登录串口时仍需
+  先试 57600 7N1 再试 1500000 8N1，且串口必须串行使用（`flock` + `TIOCEXCL`、
+  逐字符输入）。
+- Python 3.12 的 `StreamWriter.wait_closed()` 在客户端异常断开时可能挂起，使 broker
+  `handle()` 无法递减客户端计数，12 个孤儿连接即耗尽上限并让管理界面全部返回 403。
+  私有协议统一改用带超时的 `close_writer()`，超时后调用 `transport.abort()`； broker
+  读帧显式限定 10 秒。
+
+三通道回归清单（修订前基线）：
+
+| 通道 | 入口 | 回归范围 |
+|------|------|----------|
+| SSH | `ssh -i ~/.ssh/id_ed25519 -p 22222 root@192.168.199.229` | 登录、`/version`/RAUC 槽位、Python 与媒体栈只读检查、管理接口密码 scrypt 校验 |
+| 串口 | `/dev/ttyACM1` → `/dev/ttyS2`（57600 7N1 / 1500000 8N1） | `stty speed`、`/proc/cmdline`、`ROOT LOGIN ON ttyS2`、内核与 MPP/RGA/DRM 设备节点 |
+| Web | `http://192.168.199.229:58765` | 46 项 API、11 页桌面与 390/320 移动端回归、同源 `Origin` + 会话 cookie/`X-CSRF-Token`、限流与 broker 上限边界 |
+
+本地离线单测 `python3 -m unittest discover -s .github/tests` 与
+`buildroot-external/package/haos-manager-deps/verify-lock.py` 通过。
+上述三项修订后的 CI、OTA 及 1500000n8 开机阶段串口日志采集仍待执行；
+GPU 渲染、风扇手动档位、NPU 推理、Frigate、1080p/2K/4K 三分辨率与回滚亦未在本轮实机覆盖。

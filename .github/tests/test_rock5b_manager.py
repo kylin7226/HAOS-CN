@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "buildroot-external/package/haos-rock5b-manager"
@@ -22,7 +22,7 @@ sys.path.insert(0, str(PACKAGE / "src"))
 from haos_manager.auth import Sessions, Throttle, atomic_json, password_record, private_json, verify_password
 from haos_manager.cli import listener_config, normalize_listener_config
 from haos_manager.metrics import Metrics, history_sample, validate_snapshot
-from haos_manager.protocol import read_message
+from haos_manager.protocol import close_writer, read_message
 
 
 class AuthenticationTests(unittest.TestCase):
@@ -297,14 +297,14 @@ class MetricsCollectionTests(unittest.IsolatedAsyncioTestCase):
                         patch("haos_manager.metrics.history_sample", wraps=history_sample) as compact, \
                         patch("haos_manager.metrics.time.time", return_value=data["sample_time"] + 2), \
                         patch("haos_manager.metrics.time.monotonic", side_effect=[0, 0.25, 0.5, 2, 3]), \
-                        patch("haos_manager.metrics.asyncio.sleep", new=AsyncMock(side_effect=[None, asyncio.CancelledError])) as sleep:
+                        patch("haos_manager.metrics.asyncio.sleep", new=AsyncMock(side_effect=[None, asyncio.CancelledError])) as sleep, \
+                        patch("haos_manager.metrics.close_writer", new=AsyncMock()) as close:
                     with self.assertRaises(asyncio.CancelledError):
                         await metrics.collect()
                 compact.assert_called_once_with(data)
                 self.assertEqual(connect.await_count, 2)
                 send.assert_awaited_once_with(writer, {"operation": "snapshot"})
-                writer.close.assert_called_once_with()
-                writer.wait_closed.assert_awaited_once_with()
+                close.assert_awaited_once_with(writer)
                 self.assertEqual(sleep.await_args_list, [call(1.5), call(1)])
                 self.assertEqual(metrics.current, data)
                 self.assertEqual(list(metrics.history), [history_sample(data), {"sample_time": data["sample_time"] + 2, "metrics": []}])
@@ -837,6 +837,46 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(broker.clients, 0)
             writer.close.assert_called_once_with()
             writer.wait_closed.assert_awaited_once_with()
+            mine.close()
+            peer.close()
+
+    async def test_close_writer_bounds_hung_wait_closed_and_aborts_transport(self):
+        from unittest.mock import AsyncMock, Mock
+        writer = Mock()
+        async def hang():
+            await asyncio.sleep(30)
+        writer.wait_closed = AsyncMock(side_effect=hang)
+        writer.transport = Mock(abort=Mock())
+        start = time.monotonic()
+        await close_writer(writer, timeout=0.05)
+        self.assertLess(time.monotonic() - start, 1)
+        writer.close.assert_called_once_with()
+        writer.transport.abort.assert_called_once_with()
+
+    async def test_broker_handle_releases_client_when_wait_closed_hangs(self):
+        import socket
+        from functools import partial
+        from unittest.mock import AsyncMock, Mock
+        from haos_manager.broker import Broker
+        class Operations:
+            async def dispatch(self, operation, params):
+                return {"ok": True}
+        with tempfile.TemporaryDirectory() as directory:
+            broker = Broker(Path(directory), os.geteuid(), Operations(), fixture=True)
+            peer, mine = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            async def hang():
+                await asyncio.sleep(30)
+            writer = Mock(get_extra_info=lambda name: peer,
+                          wait_closed=AsyncMock(side_effect=hang))
+            writer.write = Mock()
+            writer.drain = AsyncMock()
+            writer.transport = Mock(abort=Mock())
+            reader = asyncio.StreamReader()
+            reader.feed_eof()
+            with patch("haos_manager.broker.close_writer", new=partial(close_writer, timeout=0.05)):
+                await asyncio.wait_for(broker.handle(reader, writer), 3)
+            self.assertEqual(broker.clients, 0)
+            writer.transport.abort.assert_called_once_with()
             mine.close()
             peer.close()
 
