@@ -395,6 +395,11 @@ python3 -m unittest discover -s .github/tests -v
   `mali_csffw.bin`（`BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF`）作为后备。驱动内建时在
   根文件系统挂载前初始化，读不到固件，也不会重试。所以板级片段里写的是
   `CONFIG_MALI_VALHALL=m`，两个工作流会检查 `valhall_kbase.ko` 被编译并安装进镜像。
+- **`MALI_VALHALL` 不是主线 Kconfig 符号，`make olddefconfig` 会把它从 `.config` 里丢掉，**
+  于是 kbase 的 `obj-$(CONFIG_MALI_VALHALL)` 展开为空、什么都不编译。`mali-valhall.mk`
+  用 `MALI_VALHALL_MODULE_MAKE_OPTS` 把它和 `MALI_VALHALL_PLATFORM_NAME` 一起放在 kbuild
+  命令行上传入（命令行变量优先于 `.config`）；kernel-verify 与 image-build 因此检查板级
+  片段里的这一项，而不是检查内核解析后的 `.config`。
 - **没接显示器时 HDMI 音频会刷屏。** 容器里的 PulseAudio 会反复打开两路 HDMI 声卡，
   而没接显示器时 HDMI 音频驱动每次都返回 `-ENODEV`，内核日志每秒增加约一千行，串口
   无法正常使用。板级补丁 `rock5b-0001` 把这条日志限制为每分钟 10 条。遇到类似的刷屏，
