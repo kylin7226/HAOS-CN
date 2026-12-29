@@ -142,7 +142,7 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
    |------|----------|
    | 视频编解码（MPP） | `ROCKCHIP_MPP_SERVICE`、`ROCKCHIP_MPP_PROC_FS`、`ROCKCHIP_MPP_RKVENC2`、`ROCKCHIP_MPP_VEPU2_JPEG`、`ROCKCHIP_MPP_RKVDEC2`、`ROCKCHIP_MPP_IEP2`、`ROCKCHIP_MPP_AV1DEC` |
    | 2D 加速 | `ROCKCHIP_MULTI_RGA`、`ROCKCHIP_RGA_ASYNC`、`ROCKCHIP_RGA_DEBUG_FS` |
-   | GPU | `DRM_PANTHOR`（编译为模块）；关闭主线的 Rocket NPU 驱动 `DRM_ACCEL_ROCKET` |
+   | GPU | `MALI_VALHALL`（树外模块，来自 `package/mali-valhall`）；关闭主线的 `DRM_PANTHOR` 和 Rocket NPU 驱动 `DRM_ACCEL_ROCKET` |
    | IOMMU 与内存共享 | `IOMMU_SUPPORT`、`IOMMU_API`、`IOMMU_DMA`、`ROCKCHIP_IOMMU`、`DMA_SHARED_BUFFER`、`DMA_CMA`（256 MB）、`DMABUF_HEAPS_SYSTEM`、`DMABUF_HEAPS_CMA` |
    | 风扇与温控 | `PWM`、`PWM_ROCKCHIP`、`SENSORS_PWM_FAN`、`THERMAL`、`CPU_THERMAL`、`THERMAL_GOV_STEP_WISE`、`ROCKCHIP_THERMAL`、`ARM_SCMI_PROTOCOL`；CPU 频率策略设为 `performance` |
    | NPU 的依赖 | `MODULES`、`MODULE_UNLOAD`、`PM_DEVFREQ`、`DEVFREQ_GOV_SIMPLE_ONDEMAND`、`DEVFREQ_GOV_PERFORMANCE` |
@@ -169,9 +169,10 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 
 - **NPU 驱动是树外模块。** `rknpu.ko` 不在内核源码树里，由软件包 `rknpu` 在内核编译
   完成后针对镜像使用的内核单独编译。
-- **GPU 驱动是模块，固件在根文件系统里。** Panthor 编译为模块 `panthor.ko`，由 udev 在
-  根文件系统挂载后加载。`rock5b_defconfig` 中的 `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF`
-  负责把它要读取的 Mali CSF 固件装进系统。
+- **GPU 驱动是树外模块，CSF 固件打包在模块里。** 厂商 Mali Valhall kbase 编译为
+  `valhall_kbase.ko`，由 udev 在根文件系统挂载后加载，设备节点是 `/dev/mali0`。驱动自带
+  Mali CSF 固件（`mali_csffw.h`），`rock5b_defconfig` 中的
+  `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF` 作为后备保留。
 
 ## 构建配置上的变更
 
@@ -183,7 +184,7 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 - 补丁目录、内核配置片段、设备树名、镜像钩子、启动脚本、U-Boot 配置片段，都改为指向
   本板级的文件。
 - Supervisor 机型设为 `qemuarm-64`，os-agent 的板名设为 `rock5b`。
-- 新增软件包：`ROCKCHIP_MPP`、`LIBRGA`、`RKNPU`、`FFMPEG_ROCKCHIP`、
+- 新增软件包：`ROCKCHIP_MPP`、`LIBRGA`、`MALI_VALHALL`、`RKNPU`、`FFMPEG_ROCKCHIP`、
   `LINUX_FIRMWARE_ARM_MALI_CSF`、`LINUX_FIRMWARE_RTL_8169`（有线网卡 `r8169` 请求的固件
   `rtl_nic/rtl8125b-2.fw`）。
 
@@ -220,6 +221,7 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 |--------|----------------|----------|------|
 | `rockchip-mpp` | rockchip-linux/mpp，固定提交 `9b56348c`（非发布标签） | CMake 仅构建共享 MPP，依赖 `libdrm`、C++、线程 | 含 VP9/AV1 修复，pkg-config 仍报告 1.3.10；JPEG 选择修复已随 r2 完成正常短流复验 |
 | `librga` | airockchip/librga，提交 `2b32edcb`（版本 1.10.6） | 直接安装上游的预编译库和头文件，并自行生成 `librga.pc` | 2D 加速的用户态库。该版本没有发布标签，所以固定到提交 |
+| `mali-valhall` | rockchip-linux/kernel `develop-6.12`，提交 `470f9dcc`（Arm DDK g29p1），源码随包存放 | 作为树外内核模块，针对镜像内核编译 | GPU 内核驱动，加载后创建 `/dev/mali0`，配套 libmali 用户态；替代主线 Panthor |
 | `ffmpeg-rockchip` | nyanmisaka/ffmpeg-rockchip，8.1 维护提交 `3214b34b`（RELEASE 8.1.3） | 从源码编译，显式依赖 MPP、RGA、libdrm、zlib，关闭外部库自动探测 | 必选 H.264/HEVC/VP9/AV1 硬解、H.264/HEVC/MJPEG 硬编及 RGA 过滤器；与 Buildroot FFmpeg 互斥，r2 正常短流已复验，AV1 10bit 循环输入出现 MPP 断言 |
 | `rknpu` | lurenJBD/rk3588-rknn-core，提交 `a6bcdb12` | 作为树外内核模块，针对镜像内核编译 | NPU 内核驱动，加载后表现为一个额外的 `/dev/dri/card*`，不创建 `/dev/rknpu` |
 | `librknnrt` | airockchip/rknn-toolkit2，标签 `v2.3.2` | 只下载运行库、头文件和许可证共 5 个文件，直接安装 | NPU 用户态运行库。**可选，默认未启用**，由应用容器自带 |
@@ -375,20 +377,24 @@ python3 -m unittest discover -s .github/tests -v
 - **stable 构建按官方基线和自有修订号去重。** `rock5b-<官方版本>-r<修订号>` 已包含
   镜像、签名包、构建信息、校验清单及 `rock5b-ota.json` 五个资产时，定时任务直接跳过。
   同基线修正需在板级 `meta` 递增 `ROCK5B_REVISION`；旧 Release 和资产保持不动。
-- **只编译单个模块时，它依赖的模块不会被一起编译。** `CONFIG_DRM_PANTHOR=m` 依赖的
-  `gpu_sched`、`drm_gpuvm`、`drm_shmem_helper` 在 Linux 6.18 中也是模块。用
-  `make <路径>/<名称>.ko` 单独编译 `panthor.ko` 时这三个模块不会生成，链接阶段报
-  一串符号未定义，看起来像是内核源码有问题。校验模块时要像镜像构建一样执行 `make modules`。
+- **只编译单个模块时，它依赖的模块不会被一起编译。** 内核树内模块（如 `panthor.ko`）
+  依赖的 `gpu_sched`、`drm_gpuvm`、`drm_shmem_helper` 在 Linux 6.18 中也是模块。用
+  `make <路径>/<名称>.ko` 单独编译时这些依赖模块不会生成，链接阶段报一串符号未定义，
+  看起来像是内核源码有问题。校验模块时要像镜像构建一样执行 `make modules`。
+- **Mali GPU 的 kbase 与 Panthor 互斥。** 两者都匹配 `&gpu` 设备树节点，同一块 GPU
+  只能绑定一个驱动。启用厂商 `MALI_VALHALL`（`package/mali-valhall`，Rockchip
+  develop-6.12 BSP 源码，Arm DDK g29p1）时，主线 `DRM_PANTHOR` 关闭；kbase 的
+  `of_device_id` 只列 `arm,mali-valhall`，主线设备树写的是 `arm,mali-valhall-csf`，
+  包内的 `mali_kbase_core_linux.c` 已补上这一条 compatible。
 - **写文档时如实标注验证状态。** 不要把「CI 编译通过」写成「已验证」。
 - **Buildroot 的哈希校验文件必须以包名命名。** 文件名要写成 `<包名>.hash`，文件里每条
   校验值的归档名必须与实际下载的文件名一致。命名不对时 Buildroot 会静默跳过校验，
   构建照样成功，所以「构建通过」不能证明下载内容经过校验。
-- **启用 Panthor 时必须同时启用 Mali CSF 固件，并把驱动编译为模块。** 只打开
-  `CONFIG_DRM_PANTHOR` 时驱动会被编译进去，但 GPU 仍不会初始化：一是缺少固件
-  （由 `rock5b_defconfig` 中的 `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF` 安装，不要去掉）；
-  二是驱动内建时在根文件系统挂载前初始化，读不到固件，也不会重试。实机上表现为
-  `dmesg` 里有固件加载失败的记录，`/sys/class/drm/` 下没有 GPU 对应的 `card`。所以板级
-  片段里写的是 `CONFIG_DRM_PANTHOR=m`，两个工作流会检查 `panthor.ko` 被编译并安装进镜像。
+- **Mali 驱动要编译为模块，CSF 固件随驱动走。** kbase 初始化时读取 Mali CSF 固件，
+  模块自带一份 `mali_csffw.h`（`CONFIG_MALI_CSF_INCLUDE_FW`），根文件系统的
+  `mali_csffw.bin`（`BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF`）作为后备。驱动内建时在
+  根文件系统挂载前初始化，读不到固件，也不会重试。所以板级片段里写的是
+  `CONFIG_MALI_VALHALL=m`，两个工作流会检查 `valhall_kbase.ko` 被编译并安装进镜像。
 - **没接显示器时 HDMI 音频会刷屏。** 容器里的 PulseAudio 会反复打开两路 HDMI 声卡，
   而没接显示器时 HDMI 音频驱动每次都返回 `-ENODEV`，内核日志每秒增加约一千行，串口
   无法正常使用。板级补丁 `rock5b-0001` 把这条日志限制为每分钟 10 条。遇到类似的刷屏，

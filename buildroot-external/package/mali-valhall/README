@@ -1,0 +1,30 @@
+# mali-valhall — vendor Mali Valhall kbase (out-of-tree kernel module)
+
+Source: `drivers/gpu/arm/valhall` from the Rockchip BSP kernel, repository
+`rockchip-linux/kernel`, branch `develop-6.12`, commit
+`470f9dccbdc42e7b8a824d0a5c5640a10e9457d2` (Arm Mali DDK `g29p1-11eac0`).
+License: GPL-2.0 (with Linux-syscall-note), see `LICENSE`.
+
+The tree is vendored here (317 files, ~7 MB) so the CI build needs no extra
+download. Directories kept: the driver root, `arbiter`, `backend`, `context`,
+`csf`, `debug`, `device`, `gpu`, `hw_access`, `hwcnt`, `ipa`, `mmu`, `tl`,
+`thirdparty` and `platform/devicetree`. The BSP-only `platform/rk` glue (it
+needs `soc/rockchip/rockchip_system_monitor.h` and friends) and the KUTF test
+suites are not used; the generic `devicetree` platform is selected by
+`CONFIG_MALI_VALHALL_PLATFORM_NAME="devicetree"`.
+
+Build: standard Kbuild out-of-tree module (`Kbuild` + `Makefile`), assembled by
+Buildroot's `kernel-module` infrastructure as `valhall_kbase.ko` against the
+kernel the image uses, the same way `rknpu` is built. The Mali CSF firmware is
+compiled into the module (`mali_csffw.h`, `CONFIG_MALI_CSF_INCLUDE_FW=y`), so
+the module does not depend on the root filesystem firmware at probe time.
+
+Device binding: the module's `of_device_id` table matches `arm,mali-valhall`;
+the mainline `rk3588-base.dtsi` `&gpu` node lists
+`"rockchip,rk3588-mali", "arm,mali-valhall-csf"`, so the table needs the
+`-csf` spelling as well (see the forward-port notes in the board README).
+
+Status: the 6.12 BSP source is used as-is for the first build; the
+6.12 → 6.18 forward-port deltas (kernel API changes and new compiler warnings,
+the Makefile builds with `-Werror`) are resolved in the CI kernel build and
+recorded in the board README.

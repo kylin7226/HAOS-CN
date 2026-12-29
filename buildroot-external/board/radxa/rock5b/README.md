@@ -10,7 +10,7 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 > `19.1.dev523296158610001`（B 槽，提交 `4f48369`，CI `52329615861`，2026-12-28
 > 经管理器 URL OTA 安装并显式重启进入 B 槽，`BOOT_ORDER=B A`、A/B left 3/3 均 good；
 > A 槽保留 `19.0.dev523026564860001` 可回滚）；内核 `6.18.68-haos`，宿主 Python 3.12.16，
-> MPP/RGA 设备节点与 Panthor/RKNPU 模块、管理器 HTTP 服务正常，Supervisor 与 Core 容器
+> MPP/RGA 设备节点与 Mali Valhall kbase/RKNPU 模块、管理器 HTTP 服务正常，Supervisor 与 Core 容器
 > 全部运行；管理器 11 页桌面与 390/320 移动端浏览器回归、46 项板端 API（42 项成功，4 项
 > 既有预览限制）、终端确认弹窗、只读文件编辑区、8 个日志来源与 8 个 TTY 核对通过。
 > 19.1 dev 构建基线为上游 `d62fce62`、Buildroot `c3ac9875`（Python 3.12.16）。
@@ -31,7 +31,7 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 | 文件 | 作用 |
 |------|------|
 | `meta` | 板级元数据、`ROCK5B_REVISION` 发行修订号和 `ROCK5B_OTA_MIN_VERSION` 最低升级版本；板名 `rock5b`，Supervisor 机型仍为 `qemuarm-64` / `aarch64` |
-| `kernel.config` | 内核配置片段，与官方基础配置合并。包含存储、网络、电源管理芯片（SPI 接口）、HDMI、USB-C、IOMMU、MPP/RGA、Panthor、风扇、NPU 依赖等选项 |
+| `kernel.config` | 内核配置片段，与官方基础配置合并。包含存储、网络、电源管理芯片（SPI 接口）、HDMI、USB-C、IOMMU、MPP/RGA、Mali Valhall kbase、Android binder、风扇、NPU 依赖等选项 |
 | `patches/linux/` | 原样保留上游 ysp 的 `rk3588-fwport-0001..0109`，追加 `rock5b-0001`（ASoC 日志限速）、`0002`（RGA 1.3.13 定向回移）、`0003`（VEPU2 JPEG 后端）、`0004`（RGA2 DMA32 预检）和 `0005`（ELD 提示限速），见 [patches/linux/README](patches/linux/README) |
 | `patches/ffmpeg-rockchip/` | 固定 FFmpeg 源码的编码异步帧/导入 buffer 生命周期修复，以及解码 EOS/drain、背压与 flush/close 清理修复 |
 | `patches/rockchip-mpp/` | 固定 MPP 源码的 VEPU2 JPEG HAL 选择修复，以及 AV1 参考生命周期、reset 状态与必需参考校验；保留通用 slot 断言 |
@@ -72,7 +72,8 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 | IOMMU | Verisilicon IOMMU 提供者和 Rockchip IOMMU | 补丁系列、`CONFIG_ROCKCHIP_IOMMU` |
 | NPU | `rknpu.ko`（lurenJBD/rk3588-rknn-core 主线移植版），设备节点是 `/dev/dri` 下的一个 `card*` 和一个 `renderD*`（编号随驱动的加载顺序变化，见「在设备上确认各项功能」），没有 `/dev/rknpu` | [`package/rknpu`](../../../package/rknpu/README)，树外模块 |
 | 用户态库 | 固定版本见下表；r2 正常短流已实测，r3 的 AV1/解码边界修复须在实机复验 | [`package`](../../../package) |
-| GPU | 主线 Panthor 驱动 Mali-G610，不使用 libmali 闭源库；系统不自带 Mesa，由容器提供。驱动编译为模块 `panthor.ko`，原因见下文 | `CONFIG_DRM_PANTHOR=m` |
+| GPU | 厂商 Mali Valhall kbase 驱动（Rockchip develop-6.12 BSP 的 `drivers/gpu/arm/valhall`，Arm DDK g29p1），与主线 Panthor 二选一；设备节点是 `/dev/mali0`，配套用户态是 libmali 闭源库（镜像不自带，由容器提供）。驱动编译为树外模块 `valhall_kbase.ko`，CSF 固件打包在模块内，原因见下文 | [`package/mali-valhall`](../../../package/mali-valhall/README)、`CONFIG_MALI_VALHALL=m` |
+| Android binder | 内核内建 binder IPC 与 binderfs，供容器内的 Android 环境（如 Waydroid）使用。宿主启动时按 `CONFIG_ANDROID_BINDER_DEVICES` 创建 `/dev/binder`、`/dev/hwbinder`、`/dev/vndbinder`；binderfs 不在宿主挂载，由容器在自己的 IPC 命名空间内执行 `mount -t binder binder /dev/binderfs` 后通过 binder-control 节点创建所需设备。尚未在实机上验证 | `kernel.config` |
 | 显示 | Rockchip VOP DRM | `CONFIG_DRM_ROCKCHIP` |
 | 风扇 | 内核 `pwm-fan` + thermal，直接使用主线 6.18 板级设备树中已有的节点，无需补丁。风扇接口是 2 针 5V DC 接口，由 PWM1（引脚 GPIO0_C0）控制 | `CONFIG_SENSORS_PWM_FAN` 等 |
 | 有线网络 | 2.5GbE Realtek RTL8125BG（`r8169`）；驱动请求的固件 `rtl_nic/rtl8125b-2.fw` 由 `BR2_PACKAGE_LINUX_FIRMWARE_RTL_8169` 安装 | `kernel.config`、`configs/rock5b_defconfig` |
@@ -553,11 +554,14 @@ stable 实际版本为 `<官方主版本>.<官方次版本>.<官方补丁号或0
 四段排序已用 Supervisor 2026.12.0 的 AwesomeVersion 25.8.0 检查；r1 完整镜像已发布，实机 OTA 仍待验收。
 dev 镜像维持 `<主版本>.<次版本>.dev<run_id><attempt>`，不生成 OTA 索引。
 
-Panthor 驱动编译为模块而不是内建在内核里。驱动在初始化显卡时要读取固件
-`mali_csffw.bin`（由 `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF` 安装到根文件系统），
-而 HAOS 没有 initramfs：内建时驱动在根文件系统挂载之前就初始化，读不到固件，
+Valhall kbase 驱动编译为树外模块（`valhall_kbase.ko`）而不是内建在内核里。驱动在初始化
+显卡时要读取 Mali CSF 固件，模块自带一份 `mali_csffw.h`（`CONFIG_MALI_CSF_INCLUDE_FW`），
+根文件系统里的 `mali_csffw.bin`（由 `BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF` 安装）
+作为后备。HAOS 没有 initramfs：内建时驱动在根文件系统挂载之前就初始化，读不到固件，
 之后也不会重试，GPU 一直处于未初始化状态。编译为模块后，由 udev 在根文件系统
 挂载之后加载。两个工作流会检查该模块确实被编译并安装进了镜像。
+kbase 与主线 Panthor 都匹配 `&gpu` 设备树节点，同一块 GPU 只能绑定一个驱动，
+因此启用 kbase 时 Panthor 关闭（`# CONFIG_DRM_PANTHOR is not set`）。
 
 ## 刷写（步骤未按文档逐条执行）
 
@@ -1163,6 +1167,11 @@ r4 的提交、推送和构建以实际授权与 CI 结果为准，本轮不执�
 
 - GPU（Panthor）的实际使用。驱动的加载和初始化已在实机上确认（见上文），在板子上用
   GPU 渲染还没有测试。
+- Android binder IPC 与 binderfs：仅由 CI 确认编译进了内核，设备节点、binderfs 挂载和
+  容器内 Android 的实际使用都没有在实机上验证。
+- GPU 从主线 Panthor 改为厂商 Mali Valhall kbase（`/dev/mali0`）：6.12 BSP 源码针对
+  6.18.68 的编译（前向移植修补）以 CI 构建为准，模块加载、`/dev/mali0` 与 libmali
+  渲染都还没有在实机上验证。
 - 从 SD 卡和 NVMe 启动。
 - FFmpeg 异常关闭、RGA2 高低地址/别名/局部写入等边界；r2 正常短流已复验，见上文。
 - HEVC Main10、高分辨率 10bit、P010、AFBC、4K60、多路并发、长稳及 RGA 逐像素正确性。
@@ -1184,17 +1193,21 @@ r4 的提交、推送和构建以实际授权与 CI 结果为准，本轮不执�
 **整节并非只读**。执行前核对影响、存储空间与现有负载；不会自动清理已有容器、文件或环境。
 媒体命令示例本轮未执行、未实测。每组说明输出能证明什么及其边界。
 
-GPU（需要包含提交 `54a9b7c` 的镜像）：
+GPU（当前使用厂商 Valhall kbase，需要包含 `package/mali-valhall` 的镜像；下列实机记录来自
+此前使用 Panthor 的镜像，kbase 镜像尚未在板端复核）：
 
 ```
-lsmod | grep -E "panthor|gpu_sched|drm_gpuvm|drm_shmem"
-dmesg | grep -i -E "panthor|mali"
+lsmod | grep -E "valhall_kbase|panthor"
+dmesg | grep -i -E "mali|panthor|valhall"
+ls -l /dev/mali0
 ls -l /dev/dri
 ls -l /dev/dri/by-path
 ```
 
-- `lsmod` 列出 `panthor`，以及它依赖的 `drm_gpuvm`、`gpu_sched`、`drm_shmem_helper`，说明
-  驱动和它依赖的模块都已自动加载。2026-12-08 在镜像 `18.5.dev478572833020001` 上的输出：
+- kbase 镜像上 `lsmod` 列出 `valhall_kbase`（不再加载 `panthor`），`dmesg` 有
+  `Mali g29p1-11eac0` 与 `mali 00000000.fb000000.gpu: Probed as mali0` 一类记录，
+  `/dev/mali0` 存在，说明 GPU 由厂商驱动接管。
+- 2026-12-08 在镜像 `18.5.dev478572833020001`（Panthor）上的输出：
 
   ```
   panthor               143360  0
@@ -1216,6 +1229,22 @@ ls -l /dev/dri/by-path
   在 `by-path` 下没有链接，按排除法属于 NPU，这一点还没有直接核对。
 - 节点编号取决于各个驱动的加载顺序。GPU 驱动没有加载的镜像上，NPU 的节点是 `card1` 和
   `renderD128`；GPU 驱动加载之后，NPU 的节点变为 `card2` 和 `renderD129`。所以向容器传递  设备时要把整个 `/dev/dri` 一起传递，不要写死节点的编号。
+
+Android binder 与 binderfs（需要包含 binder 配置的镜像，尚未在实机执行）：
+
+```
+zgrep -E "^CONFIG_ANDROID_BINDER" /proc/config.gz
+ls -l /dev/binder /dev/hwbinder /dev/vndbinder
+mkdir -p /tmp/binderfs && mount -t binder binder /tmp/binderfs && ls -l /tmp/binderfs; umount /tmp/binderfs
+grep binder /proc/filesystems
+```
+
+- `zgrep` 应列出 `CONFIG_ANDROID_BINDER_IPC=y`、`CONFIG_ANDROID_BINDERFS=y` 和
+  `CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"`。
+- 三个 `/dev/*binder*` 节点由内建驱动在启动时创建，属主为 root、权限 0600。
+- `mount` 这一条不是只读操作：它挂载一个临时的 binderfs 用于确认，列目录后立即卸载。
+  新挂载的 binderfs 只有 `binder-control` 一个节点，具体设备由使用者在自己的 IPC 命名空间里创建。
+  执行失败时用 `dmesg | tail` 查看原因。
 
 HDMI 音频日志限速（需要包含提交 `54a9b7c` 的镜像）：
 

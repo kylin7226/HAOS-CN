@@ -359,7 +359,7 @@ class WorkflowTests(unittest.TestCase):
             symbols = re.search(r"for s in (CONFIG_ROCKCHIP_MPP_SERVICE.*?)\; do",
                                 script, re.S)[1].replace("\\\n", " ").split()
             (base / "build/linux-test/.config").write_text(
-                "".join(symbol + ("=m\n" if symbol == "CONFIG_DRM_PANTHOR" else "=y\n") for symbol in symbols))
+                "".join(symbol + ("=m\n" if symbol == "CONFIG_MALI_VALHALL" else "=y\n") for symbol in symbols))
             modules = base / "target/lib/modules/test/kernel/drivers"
             modules.mkdir(parents=True)
             script = script.replace("/mnt/output", str(base))
@@ -369,13 +369,13 @@ class WorkflowTests(unittest.TestCase):
             module.touch()
             result = run("bash", "-c", script, env=env)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("panthor.ko", result.stdout + result.stderr)
-            (modules / "panthor.ko.xz").touch()
+            self.assertIn("valhall_kbase.ko", result.stdout + result.stderr)
+            (modules / "valhall_kbase.ko.xz").touch()
             result = run("bash", "-c", script, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             config = base / "build/linux-test/.config"
             original = config.read_text()
-            config.write_text(original.replace("CONFIG_DRM_PANTHOR=m", "CONFIG_DRM_PANTHOR=y"))
+            config.write_text(original.replace("CONFIG_MALI_VALHALL=m", "CONFIG_MALI_VALHALL=y"))
             result = run("bash", "-c", script, env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("must be a module", result.stdout + result.stderr)

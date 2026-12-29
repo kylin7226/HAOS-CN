@@ -1,0 +1,12 @@
+config BR2_PACKAGE_MALI_VALHALL
+	bool "mali-valhall (Rockchip BSP Mali kbase)"
+	depends on BR2_LINUX_KERNEL
+	depends on BR2_aarch64
+	help
+	  Vendor Mali-G610 (Valhall, CSF) kernel driver from the Rockchip
+	  develop-6.12 BSP kernel, built out-of-tree against the image
+	  kernel. Replaces mainline Panthor and exposes /dev/mali0 for the
+	  vendor Mali (libmali) userspace; the CSF firmware is embedded in
+	  the module.
+
+	  https://github.com/rockchip-linux/kernel (develop-6.12)

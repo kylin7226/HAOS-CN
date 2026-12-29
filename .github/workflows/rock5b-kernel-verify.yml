@@ -6,8 +6,9 @@ name: Rock 5B kernel verify
 # port against Linux v6.18.68 with the pinned HAOS global patches:
 #   1. the global and board patches apply cleanly,
 #   2. the HAOS kernel base and board fragment chain resolves,
-#   3. the kernel and all of its modules build (vendor MPP/RGA/pwm-fan are built-in;
-#      Panthor is a module that needs three helper modules),
+#   3. the kernel and all of its modules build (vendor MPP/RGA/pwm-fan and Android
+#      binder IPC + binderfs are built-in; the vendor Mali Valhall kbase is an
+#      out-of-tree module built by the image build),
 #   4. the Rock 5B device tree compiles (rk3588-rock-5b.dtb), which exercises the
 #      rknpu / pwm-fan (both mainline) and vendor MPP-RGA DT nodes.
 #
@@ -135,7 +136,9 @@ jobs:
           echo "--- resolved key symbols ---"
           for s in CONFIG_ARCH_ROCKCHIP CONFIG_MEDIA_SUPPORT CONFIG_MEDIA_PLATFORM_SUPPORT \
                    CONFIG_VIDEO_DEV CONFIG_V4L2_MEM2MEM_DEV CONFIG_PCIE_ROCKCHIP_DW_HOST \
-                   CONFIG_DRM CONFIG_DRM_ROCKCHIP CONFIG_DRM_PANTHOR; do
+                   CONFIG_DRM CONFIG_DRM_ROCKCHIP CONFIG_MALI_VALHALL \
+                   CONFIG_ARM64_VA_BITS_39 \
+                   CONFIG_ANDROID_BINDER_IPC CONFIG_ANDROID_BINDERFS; do
             printf '%-34s %s\n' "${s}" "$(grep -E "^${s}=" .config || echo MISSING)"
           done
 
@@ -146,7 +149,9 @@ jobs:
           fail=0
           crit="CONFIG_ROCKCHIP_MPP_SERVICE CONFIG_ROCKCHIP_MPP_RKVENC2 \
           CONFIG_ROCKCHIP_MPP_RKVDEC2 CONFIG_ROCKCHIP_MPP_IEP2 \
-          CONFIG_ROCKCHIP_MPP_AV1DEC CONFIG_ROCKCHIP_MULTI_RGA CONFIG_DRM_PANTHOR \
+          CONFIG_ROCKCHIP_MPP_AV1DEC CONFIG_ROCKCHIP_MULTI_RGA CONFIG_MALI_VALHALL \
+          CONFIG_ARM64_VA_BITS_39 \
+          CONFIG_ANDROID_BINDER_IPC CONFIG_ANDROID_BINDERFS \
           CONFIG_PWM_ROCKCHIP CONFIG_SENSORS_PWM_FAN CONFIG_ROCKCHIP_IOMMU \
           CONFIG_ARM_SCMI_PROTOCOL CONFIG_MFD_RK8XX_SPI CONFIG_DRM_DW_HDMI_QP \
           CONFIG_ROCKCHIP_DW_HDMI_QP CONFIG_PHY_ROCKCHIP_SAMSUNG_HDPTX \
@@ -154,7 +159,7 @@ jobs:
           for s in ${crit}; do
             if grep -q "^${s}=y$" .config; then
               echo "ok    ${s}=y"
-            elif [ "${s}" = CONFIG_DRM_PANTHOR ] && grep -q "^${s}=m$" .config; then
+            elif [ "${s}" = CONFIG_MALI_VALHALL ] && grep -q "^${s}=m$" .config; then
               # Built as a module on purpose: it must load after the root fs is mounted.
               echo "ok    ${s}=m"
             else
@@ -162,11 +167,11 @@ jobs:
               fail=1
             fi
           done
-          if grep -qE '^CONFIG_DRM_ACCEL_ROCKET=(y|m)$' .config; then
-            echo "::error::CONFIG_DRM_ACCEL_ROCKET is enabled; it binds the same rknn-core DT nodes as rknpu.ko"
+          if grep -qE '^CONFIG_DRM_PANTHOR=(y|m)$' .config; then
+            echo "::error::CONFIG_DRM_PANTHOR is enabled; it binds the same &gpu DT node as valhall_kbase.ko"
             fail=1
           else
-            echo "ok    CONFIG_DRM_ACCEL_ROCKET off (rknpu.ko owns the NPU)"
+            echo "ok    CONFIG_DRM_PANTHOR off (valhall_kbase.ko owns the GPU)"
           fi
 
           echo "--- non-critical requested =y symbols from the board fragment that dropped ---"
@@ -227,23 +232,10 @@ jobs:
             exit 1
           fi
           ls -la "${dtb}"
-          ko="drivers/gpu/drm/panthor/panthor.ko"
-          if [ ! -f "${ko}" ]; then
-            echo "::error::${ko} was not produced by the modules build"
-            exit 1
-          fi
-          ls -la "${ko}"
-          # Panthor cannot load without these three, and the image build installs them as
-          # separate modules (verified on the board).
-          for name in gpu-sched.ko drm_gpuvm.ko drm_shmem_helper.ko; do
-            dep="$(find drivers/gpu/drm -type f -name "${name}" | head -n 1)"
-            if [ -z "${dep}" ]; then
-              echo "::error::${name}, which panthor.ko depends on, was not produced by the modules build"
-              exit 1
-            fi
-            ls -la "${dep}"
-          done
-          echo "Rock 5B kernel + DTB + panthor.ko and its dependencies built OK"
+          # The vendor Valhall kbase is an out-of-tree module (package/mali-valhall),
+          # so the in-tree modules build only has to produce the modules the kernel
+          # tree knows about. The image build compiles and installs valhall_kbase.ko.
+          echo "Rock 5B kernel + DTB built OK"
 
       - name: Upload resolved .config + build log (for debugging)
         if: always()
