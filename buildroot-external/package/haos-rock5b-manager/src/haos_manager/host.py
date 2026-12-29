@@ -692,6 +692,82 @@ class Host:
                 "effect": "；".join(effects[key] for key in normalized),
                 "restart_services": ["systemd-timesyncd.service"] if "ntp_servers" in normalized else []}
 
+    @staticmethod
+    def _serial_params(name: str, active_console: bool) -> dict:
+        params = {"baud": None, "format": None, "flow": None, "summary": "未配置",
+                  "source": None, "cmdline": None, "dropin": None, "driver": None}
+        try:
+            target = (Path("/sys/class/tty") / name / "device").resolve(strict=False)
+            for part in target.parts:
+                if re.fullmatch(r"[0-9a-f]{4,8}\.serial(?::[0-9]+)?(?:\.[0-9]+)?", part):
+                    params["driver"] = part
+                    break
+        except OSError:
+            pass
+        if not active_console:
+            return params
+        try:
+            with Path("/proc/cmdline").open() as stream:
+                for token in stream.read(4096).split():
+                    if not token.startswith("console="):
+                        continue
+                    spec = token.partition("=")[2]
+                    device, _, options = spec.partition(",")
+                    if Path(device).name == name:
+                        params["cmdline"] = spec
+                        match = re.fullmatch(r"(\d{4,8})([neo]?)([5678]?)([12]?)([r]?)", options)
+                        if match:
+                            params["baud"] = int(match.group(1))
+                            parity = match.group(2).upper() or "N"
+                            data = match.group(3) or "8"
+                            stop = match.group(4) or "1"
+                            params["format"] = f"{data}{parity}{stop}"
+                            if match.group(5):
+                                params["flow"] = "硬件流控"
+                        break
+        except OSError:
+            pass
+        for base in (Path("/usr/lib/systemd/system"), Path("/etc/systemd/system")):
+            directory = base / f"serial-getty@{name}.service.d"
+            try:
+                if not directory.is_dir():
+                    continue
+                for conf in sorted(directory.glob("*.conf"))[:16]:
+                    with conf.open() as stream:
+                        for line in stream.read(8192).splitlines():
+                            if line.lstrip().startswith("#"):
+                                continue
+                            if "ExecStart=" not in line or "agetty" not in line:
+                                continue
+                            command = line.partition("ExecStart=")[2].strip()
+                            baud = re.search(r"(?<![\w-])(\d{4,8})(?![\w-])", command)
+                            if baud:
+                                params["baud"] = int(baud.group(1))
+                            if params["format"] is None:
+                                data = "7" if re.search(r"(?:^|\s)-7(?:[\s-]|$)", command) else "8"
+                                parity = "E" if re.search(r"(?:^|\s)-e(?:[\s-]|$)", command) else "N"
+                                params["format"] = f"{data}{parity}1"
+                            if params["flow"] is None:
+                                params["flow"] = "无流控"
+                            params["dropin"] = f"{conf}: {command}"
+                            params["source"] = "内核命令行 + getty 配置"
+                            break
+                    if params["dropin"]:
+                        break
+                if params["dropin"]:
+                    break
+            except OSError:
+                pass
+        if params["source"] is None and params["cmdline"]:
+            params["source"] = "内核命令行"
+        if params["format"] is None:
+            params["format"] = "8N1"
+        if params["flow"] is None:
+            params["flow"] = "无流控"
+        if params["baud"] is not None:
+            params["summary"] = f"{params['baud']} {params['format']} · {params['flow']}"
+        return params
+
     def snapshot(self) -> dict:
         if self.fixture:
             return {"hostname": self.settings["host"]["hostname"], "architecture": "aarch64",
@@ -728,6 +804,7 @@ class Host:
             ttys.append({"id": path.name, "device": "/dev/" + path.name,
                          "role": "救援控制台" if rescue else "串口设备",
                          "active_console": active_console,
+                         "params": self._serial_params(path.name, active_console),
                          "readonly": True, "reason": "救援串口保持只读" if rescue else "未确认设备占用，禁止网页修改"})
         return {"hostname": socket.gethostname(), "architecture": os.uname().machine,
                 "kernel": os.uname().release, "board": board,

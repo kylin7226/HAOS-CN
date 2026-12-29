@@ -99,5 +99,83 @@ class BoardShapeTests(unittest.IsolatedAsyncioTestCase):
                          "18.5.dev513058401170001")
 
 
+class SerialParamsTests(unittest.TestCase):
+    def _params(self, *, cmdline="", dropin=None, active=True, name="ttyS2", driver=True):
+        from haos_manager import host as host_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "proc").mkdir()
+            (root / "proc" / "cmdline").write_text(cmdline, encoding="utf-8")
+            if dropin:
+                directory = root / "usr/lib/systemd/system" / f"serial-getty@{name}.service.d"
+                directory.mkdir(parents=True)
+                (directory / "1500000n8.conf").write_text(dropin, encoding="utf-8")
+            if driver:
+                target = root / "sys/devices/platform/feb50000.serial/tty" / name
+                target.mkdir(parents=True)
+                link = root / "sys/class/tty" / name / "device"
+                link.parent.mkdir(parents=True)
+                link.symlink_to(target)
+            real_path = host_mod.Path
+
+            def fake_path(value, *args, **kwargs):
+                raw = str(value)
+                return real_path(root / raw.lstrip("/") if raw.startswith("/") else value, *args, **kwargs)
+
+            with patch.object(host_mod, "Path", side_effect=fake_path):
+                return host_mod.Host._serial_params(name, active)
+
+    def test_active_rescue_console_reports_baud_format_and_getty(self):
+        result = self._params(
+            cmdline="root=/dev/rauc0 console=ttyS2,1500000n8 quiet",
+            dropin="[Service]\nExecStart=-/sbin/agetty -8 -o '-p -- \\u' 1500000 - $TERM\n",
+        )
+        self.assertEqual(result["baud"], 1500000)
+        self.assertEqual(result["format"], "8N1")
+        self.assertEqual(result["flow"], "无流控")
+        self.assertEqual(result["summary"], "1500000 8N1 · 无流控")
+        self.assertEqual(result["source"], "内核命令行 + getty 配置")
+        self.assertEqual(result["cmdline"], "ttyS2,1500000n8")
+        self.assertIn("agetty", result["dropin"])
+        self.assertEqual(result["driver"], "feb50000.serial")
+
+    def test_inactive_tty_only_reports_driver(self):
+        result = self._params(cmdline="console=ttyS2,1500000n8", active=False, name="ttyS0")
+        self.assertEqual(result["summary"], "未配置")
+        self.assertIsNone(result["baud"])
+        self.assertIsNone(result["cmdline"])
+        self.assertEqual(result["driver"], "feb50000.serial")
+
+    def test_cmdline_parity_and_flow_control(self):
+        result = self._params(cmdline="console=ttyS2,115200e8r")
+        self.assertEqual(result["baud"], 115200)
+        self.assertEqual(result["format"], "8E1")
+        self.assertEqual(result["flow"], "硬件流控")
+        self.assertEqual(result["source"], "内核命令行")
+        self.assertEqual(result["summary"], "115200 8E1 · 硬件流控")
+
+    def test_dropin_ignores_getty_login_options_and_parses_7e1(self):
+        plain = self._params(dropin="[Service]\nExecStart=-/sbin/agetty -8 -o '-p -- \\u' 1500000 - $TERM\n")
+        self.assertEqual(plain["format"], "8N1")
+        self.assertEqual(plain["baud"], 1500000)
+        seven = self._params(dropin="[Service]\nExecStart=-/sbin/agetty -7 -e 9600 - $TERM\n")
+        self.assertEqual(seven["format"], "7E1")
+        self.assertEqual(seven["baud"], 9600)
+
+    def test_dropin_ignores_commented_exec_start(self):
+        result = self._params(dropin="[Service]\n#ExecStart=-/sbin/agetty -8 -o '-p -- \\u' 1500000 - $TERM\n")
+        self.assertIsNone(result["dropin"])
+        self.assertIsNone(result["baud"])
+        self.assertEqual(result["summary"], "未配置")
+
+    def test_missing_config_files_fall_back_to_unconfigured(self):
+        result = self._params(driver=False)
+        self.assertEqual(result["summary"], "未配置")
+        self.assertEqual(result["format"], "8N1")
+        self.assertEqual(result["flow"], "无流控")
+        self.assertIsNone(result["source"])
+        self.assertIsNone(result["driver"])
+
+
 if __name__ == "__main__":
     unittest.main()

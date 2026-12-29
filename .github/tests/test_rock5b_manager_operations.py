@@ -1937,7 +1937,7 @@ vm.runInContext(source.slice(source.indexOf('  function haAllowed('), source.ind
   assert.equal(buttons[3].disabled, true);
   assert.equal(buttons[4].disabled, true);
   const warning = p.children.find((item) => item.tag === 'note' && item.kind === 'warning');
-  assert.match(warning.text, /先执行“修复 \/ 重启 Supervisor”/);
+  assert.match(warning.text, /Supervisor 当前为 failed/);
   await buttons[0].handler();
   assert.equal(calls[0].params.target, 'supervisor');
   assert.equal(calls[0].params.action, 'restart');
@@ -1967,7 +1967,7 @@ const source = fs.readFileSync(process.argv[1], 'utf8');
 const slice = source.slice(source.indexOf('  function configEditor('), source.indexOf('  function renderSystem('));
 assert.ok(!/S\.demo/.test(slice));
 assert.ok(slice.includes('d.supported !== true || d.editable !== true || d.readonly === true'));
-assert.ok(slice.includes('r.ok === true && r.supported === true && r.readonly === false'));
+assert.ok(slice.includes('preview.ok !== true || preview.supported !== true || preview.readonly !== false'));
 assert.ok(slice.includes('d.supported === true && d.editable === true && d.readonly === false'));
 const repair = source.slice(source.indexOf('  function repairPanel()'), source.indexOf('  function renderOverview('));
 assert.ok(!/innerHTML|eval\(|document\.write/.test(repair));
@@ -2240,8 +2240,8 @@ assert.equal(toggle.attrs['aria-expanded'], 'false');
                        "recorderPanel(), coreUpgradePanel(), supervisorChannelPanel()",
                        "function jobsPanel()", "function healthHistoryPanel()", "function repairHistoryPanel()",
                        "slotsPanel(), hostPowerPanel(), jobsPanel(), healthHistoryPanel(), repairHistoryPanel()",
-                       "维护期间历史写入可能短暂阻塞；该操作不可回滚；结果以 PRAGMA quick_check 为准",
-                       "当前没有 Supervisor 后台任务", "readback_ok", "mismatches",
+                       "recorder.maintain", "当前没有 Supervisor 后台任务", "readback_ok", "mismatches",
+                       "openPickerKey", "details.dataset.pickerKey", "趋势已暂停，恢复后可切换", "部分来源读取失败",
                        "ipv6_method", "ipv6_address", "ipv6_prefix_length", "ipv6_gateway", "ipv6_dns",
                        "backup_state", "操作前自动备份", "freed_bytes", "usage_after"):
             self.assertIn(marker, app)
@@ -2301,7 +2301,7 @@ vm.createContext(context);
 vm.runInContext(source.match(/  const TEMPERATURE = .*;/)[0], context);
 for (const [start, end] of [['  function text(', '  function statusBadge('],
   ['  function fresh()', '  function serviceMatch('],
-  ['  function historyPoints(', '  function trend('],
+  ['  function pointsForMetric(', '  function trendMetrics('],
   ['  function hardwareMatches(', '  function renderHardwareReadings(']]) {
   vm.runInContext(source.slice(source.indexOf(start), source.indexOf(end)), context);
 }
@@ -2340,7 +2340,7 @@ assert.equal(context.metricReading(npu[0]).value, 0);
 const compact = m => ({id: m.id, value: m.value, unit: m.unit, status: m.status});
 S.metrics.history = [{sample_time: now - 4, metrics: [compact(gpu)]},
   {sample_time: now - 2, metrics: []}, {sample_time: now, metrics: [compact(gpu)]}];
-const points = context.historyPoints(/^gpu\..*\.frequency$/);
+const points = context.pointsForMetric(gpu);
 assert.equal(points.length, 3);
 assert.equal(points[0].value, 600);
 assert.equal(points[0].unit, 'MHz');
@@ -2351,7 +2351,7 @@ S.metrics = {...S.metrics, metrics: [], status: 'unavailable', reason: '采集�
 assert.equal(context.fresh(), false);
 assert.equal(context.metricReason(null), '采集服务不可达');
 assert.equal(context.npuSummary().value, null);
-assert.equal(context.historyPoints(/^gpu\..*\.frequency$/).length, 3);
+assert.equal(context.pointsForMetric(gpu).length, 3);
 S.metrics = {version: 1, sample_time: now - 20, metrics: [gpu], history: []};
 assert.equal(context.fresh(), false);
 assert.match(context.metricReason(gpu), /过期/);

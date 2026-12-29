@@ -59,7 +59,7 @@
         csrf: bootstrap.csrf,
         standalone: true,
         initialTarget: initialTarget,
-        confirmAction: (title, message) => Promise.resolve(window.confirm(`${title}\n\n${message}`)),
+        confirmAction: () => Promise.resolve(true),
       });
       window.addEventListener('pagehide', () => {
         if (app) app.destroy();
