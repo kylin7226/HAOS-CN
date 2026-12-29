@@ -536,7 +536,7 @@ export -f make
     def test_tempio_download_precedes_all_non_config_build_stages(self):
         targets = {
             "packages": "rockchip-mpp librga ffmpeg-rockchip hassio host-tempio os-agent",
-            "kernel": "rockchip-mpp librga ffmpeg-rockchip hassio host-tempio os-agent linux rknpu",
+            "kernel": "rockchip-mpp librga ffmpeg-rockchip hassio host-tempio os-agent linux rknpu mali-valhall",
             "full": "",
         }
         override = "HOST_TEMPIO_GO_ENV=GOPROXY=https://proxy.golang.org"

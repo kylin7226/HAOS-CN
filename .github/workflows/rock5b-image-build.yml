@@ -350,9 +350,10 @@ jobs:
             # Cumulative: each stage re-lists the prior stages' targets so Buildroot
             # rebuilds them ccache-warm (only /mnt/cache/cc persists between runs, not
             # the output/ stamps). The kernel stage is the first to compile the
-            # mandatory out-of-tree rknpu.ko against the image kernel.
+            # mandatory out-of-tree modules (rknpu.ko and the vendor Mali Valhall
+            # kbase) against the image kernel.
             packages) targets="rockchip-mpp librga ffmpeg-rockchip hassio host-tempio os-agent" ;;
-            kernel)   targets="rockchip-mpp librga ffmpeg-rockchip hassio host-tempio os-agent linux rknpu" ;;
+            kernel)   targets="rockchip-mpp librga ffmpeg-rockchip hassio host-tempio os-agent linux rknpu mali-valhall" ;;
             full)     targets="" ;;
             *) echo "::error::unknown stage '${STAGE}'"; exit 1 ;;
           esac
