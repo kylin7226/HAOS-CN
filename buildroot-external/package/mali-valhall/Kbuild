@@ -119,7 +119,10 @@ ccflags-y = \
     -DMALI_COVERAGE=$(MALI_COVERAGE) \
     -DMALI_RELEASE_NAME=$(MALI_RELEASE_NAME) \
     -DMALI_JIT_PRESSURE_LIMIT_BASE=$(MALI_JIT_PRESSURE_LIMIT_BASE) \
-    -DMALI_PLATFORM_DIR=$(MALI_PLATFORM_DIR)
+    -DMALI_PLATFORM_DIR=$(MALI_PLATFORM_DIR) \
+    -DCONFIG_MALI_VALHALL_CSF_SUPPORT=1 \
+    -DCONFIG_MALI_VALHALL_DEVFREQ=1 \
+    -DCONFIG_MALI_VALHALL_REAL_HW=1
 
 ifeq ($(KBUILD_EXTMOD),)
 # in-tree
@@ -130,12 +133,14 @@ else
 endif
 
 ccflags-y += \
+    -include $(src)/mali_kbase_compat_6_18.h \
+    -I$(srctree)/include \
     -I$(srctree)/include/linux \
     -I$(srctree)/drivers/staging/android \
     -I$(src) \
     -I$(src)/platform/$(MALI_PLATFORM_DIR) \
     -I$(src)/../../../base \
-    -I$(src)/../../../../include
+    -I$(src)/include
 
 subdir-ccflags-y += $(ccflags-y)
 
