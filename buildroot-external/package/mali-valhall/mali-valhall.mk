@@ -10,8 +10,12 @@
 #
 ################################################################################
 
+# Expand pkgdir immediately: the rsync recipe expands SITE after the Buildroot
+# top-level Makefile has included docs/manual/manual.mk, and pkgdir is
+# $(dir $(lastword $(MAKEFILE_LIST)), so a lazy = would resolve to docs/manual
+# and the build dir would miss Kbuild.
 MALI_VALHALL_VERSION = 470f9dccbdc42e7b8a824d0a5c5640a10e9457d2
-MALI_VALHALL_SITE = $(pkgdir)
+MALI_VALHALL_SITE := $(pkgdir)
 MALI_VALHALL_SITE_METHOD = local
 MALI_VALHALL_LICENSE = GPL-2.0
 MALI_VALHALL_LICENSE_FILES = LICENSE
