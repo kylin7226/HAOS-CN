@@ -17,11 +17,17 @@ MALI_VALHALL_LICENSE = GPL-2.0
 MALI_VALHALL_LICENSE_FILES = LICENSE
 MALI_VALHALL_DEPENDENCIES = linux
 
-# The package Kbuild reads CONFIG_MALI_VALHALL and
-# CONFIG_MALI_VALHALL_PLATFORM_NAME from the kernel .config (see
-# board/radxa/rock5b/kernel.config), so no MODULE_MAKE_OPTS are needed. The
-# CSF firmware is embedded in the module (mali_csffw.h), so the rootfs firmware
-# is only a fallback.
+# MALI_VALHALL is not a mainline Kconfig symbol, so `make olddefconfig` drops it
+# from the kernel .config and obj-$(CONFIG_MALI_VALHALL) would expand to nothing.
+# Pass it on the kbuild command line (command-line variables win over .config),
+# together with the platform directory the Kbuild derives from
+# CONFIG_MALI_VALHALL_PLATFORM_NAME. The board kernel.config repeats both for
+# documentation and for the CI symbol check.
+MALI_VALHALL_MODULE_MAKE_OPTS = CONFIG_MALI_VALHALL=m \
+	CONFIG_MALI_VALHALL_PLATFORM_NAME=devicetree
+
+# The CSF firmware is embedded in the module (mali_csffw.h), so the rootfs
+# firmware is only a fallback.
 
 $(eval $(kernel-module))
 $(eval $(generic-package))

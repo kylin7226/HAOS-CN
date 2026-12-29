@@ -147,9 +147,10 @@ jobs:
           set -uo pipefail
           cd "${LINUX_DIR}"
           fail=0
+          frag="${GITHUB_WORKSPACE}/buildroot-external/board/radxa/rock5b/kernel.config"
           crit="CONFIG_ROCKCHIP_MPP_SERVICE CONFIG_ROCKCHIP_MPP_RKVENC2 \
           CONFIG_ROCKCHIP_MPP_RKVDEC2 CONFIG_ROCKCHIP_MPP_IEP2 \
-          CONFIG_ROCKCHIP_MPP_AV1DEC CONFIG_ROCKCHIP_MULTI_RGA CONFIG_MALI_VALHALL \
+          CONFIG_ROCKCHIP_MPP_AV1DEC CONFIG_ROCKCHIP_MULTI_RGA \
           CONFIG_ARM64_VA_BITS_39 \
           CONFIG_ANDROID_BINDER_IPC CONFIG_ANDROID_BINDERFS \
           CONFIG_PWM_ROCKCHIP CONFIG_SENSORS_PWM_FAN CONFIG_ROCKCHIP_IOMMU \
@@ -159,14 +160,20 @@ jobs:
           for s in ${crit}; do
             if grep -q "^${s}=y$" .config; then
               echo "ok    ${s}=y"
-            elif [ "${s}" = CONFIG_MALI_VALHALL ] && grep -q "^${s}=m$" .config; then
-              # Built as a module on purpose: it must load after the root fs is mounted.
-              echo "ok    ${s}=m"
             else
               echo "::error::critical symbol ${s} is NOT =y (final .config: $(grep "^${s}=" .config || echo unset))"
               fail=1
             fi
           done
+          # MALI_VALHALL is not a mainline Kconfig symbol: it is consumed by the
+          # mali-valhall package's Kbuild (passed on the kbuild command line), so it
+          # is checked in the board fragment, not in the kernel's resolved .config.
+          if grep -q '^CONFIG_MALI_VALHALL=m$' "${frag}"; then
+            echo "ok    CONFIG_MALI_VALHALL=m (package Kbuild, not a kernel Kconfig symbol)"
+          else
+            echo "::error::board fragment does not request CONFIG_MALI_VALHALL=m"
+            fail=1
+          fi
           if grep -qE '^CONFIG_DRM_PANTHOR=(y|m)$' .config; then
             echo "::error::CONFIG_DRM_PANTHOR is enabled; it binds the same &gpu DT node as valhall_kbase.ko"
             fail=1
@@ -175,7 +182,6 @@ jobs:
           fi
 
           echo "--- non-critical requested =y symbols from the board fragment that dropped ---"
-          frag="${GITHUB_WORKSPACE}/buildroot-external/board/radxa/rock5b/kernel.config"
           while IFS= read -r line; do
             case "${line}" in
               CONFIG_*=y)
