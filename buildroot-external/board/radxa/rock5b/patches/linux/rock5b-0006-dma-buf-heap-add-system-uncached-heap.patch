@@ -1,0 +1,265 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kylin7226 <kylin7226@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 16:10:00 +0800
+Subject: [PATCH] dma-buf: heap: add system-uncached heap
+
+Android graphics allocators (Mali gralloc / libdmabufheap) allocate
+SurfaceFlinger buffers from the vendor "system-uncached" DMA-BUF heap.
+Mainline 6.18 only registers "system" and "cma", so those allocations fail
+with -ENOENT and then -ENOMEM, leaving SurfaceFlinger with zero-usage
+GraphicBuffers and crashing it on "output buffer not gpu writeable".
+
+Add an opt-in DMABUF_HEAPS_SYSTEM_UNCACHED variant of the system heap.
+Its buffers use write-combined userspace/kernel mappings, skip CPU cache
+synchronization on DMA map/unmap and CPU access, and clean the dirty cache
+lines left by __GFP_ZERO before exposing freshly allocated pages.
+
+
+--- a/drivers/dma-buf/heaps/Kconfig	2026-12-30 16:15:23.508306554 +0800
++++ b/drivers/dma-buf/heaps/Kconfig	2026-12-30 16:15:26.310059739 +0800
+@@ -5,6 +5,14 @@
+ 	  Choose this option to enable the system dmabuf heap. The system heap
+ 	  is backed by pages from the buddy allocator. If in doubt, say Y.
+ 
++config DMABUF_HEAPS_SYSTEM_UNCACHED
++	bool "DMA-BUF System Uncached Heap"
++	depends on DMABUF_HEAPS_SYSTEM
++	help
++	  Add a system heap variant whose userspace and kernel mappings are
++	  write-combined and whose DMA mappings skip CPU cache synchronization.
++	  Android graphics allocators request this heap as "system-uncached".
++
+ config DMABUF_HEAPS_CMA
+ 	bool "DMA-BUF CMA Heap"
+ 	depends on DMABUF_HEAPS && DMA_CMA
+--- a/drivers/dma-buf/heaps/system_heap.c	2026-12-30 16:15:23.507181863 +0800
++++ b/drivers/dma-buf/heaps/system_heap.c	2026-12-30 16:15:31.051044692 +0800
+@@ -21,6 +21,10 @@
+ #include <linux/slab.h>
+ #include <linux/vmalloc.h>
+ 
++#ifdef CONFIG_ARM64
++#include <asm/cacheflush.h>
++#endif
++
+ struct system_heap_buffer {
+ 	struct dma_heap *heap;
+ 	struct list_head attachments;
+@@ -29,6 +33,7 @@
+ 	struct sg_table sg_table;
+ 	int vmap_cnt;
+ 	void *vaddr;
++	bool uncached;
+ };
+ 
+ struct dma_heap_attachment {
+@@ -36,6 +41,7 @@
+ 	struct sg_table table;
+ 	struct list_head list;
+ 	bool mapped;
++	bool uncached;
+ };
+ 
+ #define LOW_ORDER_GFP (GFP_HIGHUSER | __GFP_ZERO)
+@@ -90,6 +96,7 @@
+ 	a->dev = attachment->dev;
+ 	INIT_LIST_HEAD(&a->list);
+ 	a->mapped = false;
++	a->uncached = buffer->uncached;
+ 
+ 	attachment->priv = a;
+ 
+@@ -119,9 +126,10 @@
+ {
+ 	struct dma_heap_attachment *a = attachment->priv;
+ 	struct sg_table *table = &a->table;
++	unsigned long attrs = a->uncached ? DMA_ATTR_SKIP_CPU_SYNC : 0;
+ 	int ret;
+ 
+-	ret = dma_map_sgtable(attachment->dev, table, direction, 0);
++	ret = dma_map_sgtable(attachment->dev, table, direction, attrs);
+ 	if (ret)
+ 		return ERR_PTR(ret);
+ 
+@@ -134,9 +142,10 @@
+ 				      enum dma_data_direction direction)
+ {
+ 	struct dma_heap_attachment *a = attachment->priv;
++	unsigned long attrs = a->uncached ? DMA_ATTR_SKIP_CPU_SYNC : 0;
+ 
+ 	a->mapped = false;
+-	dma_unmap_sgtable(attachment->dev, table, direction, 0);
++	dma_unmap_sgtable(attachment->dev, table, direction, attrs);
+ }
+ 
+ static int system_heap_dma_buf_begin_cpu_access(struct dma_buf *dmabuf,
+@@ -150,10 +159,12 @@
+ 	if (buffer->vmap_cnt)
+ 		invalidate_kernel_vmap_range(buffer->vaddr, buffer->len);
+ 
+-	list_for_each_entry(a, &buffer->attachments, list) {
+-		if (!a->mapped)
+-			continue;
+-		dma_sync_sgtable_for_cpu(a->dev, &a->table, direction);
++	if (!buffer->uncached) {
++		list_for_each_entry(a, &buffer->attachments, list) {
++			if (!a->mapped)
++				continue;
++			dma_sync_sgtable_for_cpu(a->dev, &a->table, direction);
++		}
+ 	}
+ 	mutex_unlock(&buffer->lock);
+ 
+@@ -171,10 +182,12 @@
+ 	if (buffer->vmap_cnt)
+ 		flush_kernel_vmap_range(buffer->vaddr, buffer->len);
+ 
+-	list_for_each_entry(a, &buffer->attachments, list) {
+-		if (!a->mapped)
+-			continue;
+-		dma_sync_sgtable_for_device(a->dev, &a->table, direction);
++	if (!buffer->uncached) {
++		list_for_each_entry(a, &buffer->attachments, list) {
++			if (!a->mapped)
++				continue;
++			dma_sync_sgtable_for_device(a->dev, &a->table, direction);
++		}
+ 	}
+ 	mutex_unlock(&buffer->lock);
+ 
+@@ -189,6 +202,9 @@
+ 	struct sg_page_iter piter;
+ 	int ret;
+ 
++	if (buffer->uncached)
++		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
++
+ 	for_each_sgtable_page(table, &piter, vma->vm_pgoff) {
+ 		struct page *page = sg_page_iter_page(&piter);
+ 
+@@ -210,6 +226,7 @@
+ 	struct page **pages = vmalloc(sizeof(struct page *) * npages);
+ 	struct page **tmp = pages;
+ 	struct sg_page_iter piter;
++	pgprot_t pgprot = PAGE_KERNEL;
+ 	void *vaddr;
+ 
+ 	if (!pages)
+@@ -220,7 +237,10 @@
+ 		*tmp++ = sg_page_iter_page(&piter);
+ 	}
+ 
+-	vaddr = vmap(pages, npages, VM_MAP, PAGE_KERNEL);
++	if (buffer->uncached)
++		pgprot = pgprot_writecombine(PAGE_KERNEL);
++
++	vaddr = vmap(pages, npages, VM_MAP, pgprot);
+ 	vfree(pages);
+ 
+ 	if (!vaddr)
+@@ -320,10 +340,21 @@
+ 	return NULL;
+ }
+ 
+-static struct dma_buf *system_heap_allocate(struct dma_heap *heap,
+-					    unsigned long len,
+-					    u32 fd_flags,
+-					    u64 heap_flags)
++static void system_heap_clean_page(struct page *page, unsigned int order)
++{
++#ifdef CONFIG_ARM64
++	unsigned long start = (unsigned long)page_address(page);
++	unsigned long end = start + (PAGE_SIZE << order);
++
++	dcache_clean_poc(start, end);
++#endif
++}
++
++static struct dma_buf *system_heap_do_allocate(struct dma_heap *heap,
++					       unsigned long len,
++					       u32 fd_flags,
++					       u64 heap_flags,
++					       bool uncached)
+ {
+ 	struct system_heap_buffer *buffer;
+ 	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
+@@ -344,6 +375,7 @@
+ 	mutex_init(&buffer->lock);
+ 	buffer->heap = heap;
+ 	buffer->len = len;
++	buffer->uncached = uncached;
+ 
+ 	INIT_LIST_HEAD(&pages);
+ 	i = 0;
+@@ -361,6 +393,14 @@
+ 		if (!page)
+ 			goto free_buffer;
+ 
++		/*
++		 * __GFP_ZERO zeroed these pages through the cached linear
++		 * mapping. Clean the dirty lines before exposing the buffer
++		 * through the uncached userspace mapping.
++		 */
++		if (uncached)
++			system_heap_clean_page(page, compound_order(page));
++
+ 		list_add_tail(&page->lru, &pages);
+ 		size_remaining -= page_size(page);
+ 		max_order = compound_order(page);
+@@ -406,14 +446,39 @@
+ 	return ERR_PTR(ret);
+ }
+ 
++static struct dma_buf *system_heap_allocate(struct dma_heap *heap,
++					    unsigned long len,
++					    u32 fd_flags,
++					    u64 heap_flags)
++{
++	return system_heap_do_allocate(heap, len, fd_flags, heap_flags, false);
++}
++
+ static const struct dma_heap_ops system_heap_ops = {
+ 	.allocate = system_heap_allocate,
+ };
+ 
++#if IS_ENABLED(CONFIG_DMABUF_HEAPS_SYSTEM_UNCACHED)
++static struct dma_buf *system_uncached_heap_allocate(struct dma_heap *heap,
++						     unsigned long len,
++						     u32 fd_flags,
++						     u64 heap_flags)
++{
++	return system_heap_do_allocate(heap, len, fd_flags, heap_flags, true);
++}
++
++static const struct dma_heap_ops system_uncached_heap_ops = {
++	.allocate = system_uncached_heap_allocate,
++};
++#endif
++
+ static int __init system_heap_create(void)
+ {
+ 	struct dma_heap_export_info exp_info;
+ 	struct dma_heap *sys_heap;
++#if IS_ENABLED(CONFIG_DMABUF_HEAPS_SYSTEM_UNCACHED)
++	struct dma_heap *sys_uncached_heap;
++#endif
+ 
+ 	exp_info.name = "system";
+ 	exp_info.ops = &system_heap_ops;
+@@ -423,6 +488,16 @@
+ 	if (IS_ERR(sys_heap))
+ 		return PTR_ERR(sys_heap);
+ 
++#if IS_ENABLED(CONFIG_DMABUF_HEAPS_SYSTEM_UNCACHED)
++	exp_info.name = "system-uncached";
++	exp_info.ops = &system_uncached_heap_ops;
++	exp_info.priv = NULL;
++
++	sys_uncached_heap = dma_heap_add(&exp_info);
++	if (IS_ERR(sys_uncached_heap))
++		return PTR_ERR(sys_uncached_heap);
++#endif
++
+ 	return 0;
+ }
+ module_init(system_heap_create);

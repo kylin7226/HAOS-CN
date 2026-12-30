@@ -4,7 +4,7 @@ Buildroot applies every `*.patch` here to the kernel pinned by
 `configs/rock5b_defconfig` (`BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.18.68"`),
 in filename order: the vendored `rk3588-fwport-0001` through
 `rk3588-fwport-0109`, followed by this port's own `rock5b-0001` through
-`rock5b-0005`.
+`rock5b-0006`.
 
 ## Patches of this port
 
@@ -146,6 +146,23 @@ ratelimit window, and a connected monitor must still expose HDMI audio. The
 patch applies to the pinned `sound/core/pcm_drm_eld.c` with both `git apply`
 and `patch -p1 -F0` without fuzz or offsets. A new kernel/image build and a
 board retest are still required.
+
+`rock5b-0006-dma-buf-heap-add-system-uncached-heap.patch`:
+Android's Mali gralloc and libdmabufheap allocate SurfaceFlinger buffers from
+the vendor `system-uncached` DMA-BUF heap. Mainline 6.18 only registers
+`system` and `cma`, so the allocation fails with `-ENOENT`/`-ENOMEM` and
+SurfaceFlinger aborts with `output buffer not gpu writeable`. Add an opt-in
+`CONFIG_DMABUF_HEAPS_SYSTEM_UNCACHED` variant that registers
+`/dev/dma_heap/system-uncached`. Its buffers use write-combined userspace and
+kernel mappings, skip CPU cache synchronization on DMA map/unmap and CPU
+access, and clean the dirty cache lines left by `__GFP_ZERO` before exposing
+freshly allocated pages. The regular `system` heap is unchanged.
+
+Confirm on the board after a new kernel/image build:
+`/dev/dma_heap/system-uncached` exists, and the redroid addon starts
+SurfaceFlinger without `Could not open DMA-BUF heap named: system-uncached`
+or `output buffer not gpu writeable` errors. This has been compile-tested
+against 6.18.68 only; a full image build and board retest are still required.
 
 ## What the series provides
 
