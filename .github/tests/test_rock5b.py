@@ -384,7 +384,7 @@ class WorkflowTests(unittest.TestCase):
             result = run("bash", "-c", script, env=env)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("CONFIG_MALI_VALHALL=m", result.stdout + result.stderr)
-            frag.write_text("CONFIG_MALI_VALHALL=m\n")
+            frag.write_text("CONFIG_MALI_VALHALL=m\nCONFIG_MALI_CSF_INCLUDE_FW=y\n")
             result = run("bash", "-c", script, env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             env["STAGE"] = "full"

@@ -31,7 +31,8 @@ MALI_VALHALL_MODULE_MAKE_OPTS = CONFIG_MALI_VALHALL=m \
 	CONFIG_MALI_VALHALL_PLATFORM_NAME=devicetree \
 	CONFIG_MALI_VALHALL_CSF_SUPPORT=y \
 	CONFIG_MALI_VALHALL_DEVFREQ=y \
-	CONFIG_MALI_VALHALL_REAL_HW=y
+	CONFIG_MALI_VALHALL_REAL_HW=y \
+	CONFIG_MALI_CSF_INCLUDE_FW=y
 
 # The CSF firmware is embedded in the module (mali_csffw.h), so the rootfs
 # firmware is only a fallback.

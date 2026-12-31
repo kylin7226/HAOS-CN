@@ -174,7 +174,7 @@ jobs:
             echo "::error::board fragment does not request CONFIG_MALI_VALHALL=m"
             fail=1
           fi
-          for s in CONFIG_MALI_VALHALL_CSF_SUPPORT CONFIG_MALI_VALHALL_DEVFREQ CONFIG_MALI_VALHALL_REAL_HW; do
+          for s in CONFIG_MALI_VALHALL_CSF_SUPPORT CONFIG_MALI_VALHALL_DEVFREQ CONFIG_MALI_VALHALL_REAL_HW CONFIG_MALI_CSF_INCLUDE_FW; do
             if grep -q "^${s}=y$" "${frag}"; then
               echo "ok    ${s}=y (package Kbuild, not a kernel Kconfig symbol)"
             else
@@ -197,7 +197,7 @@ jobs:
                 case " ${crit} " in *" ${s} "*) continue ;; esac
                 # Out-of-tree kbuild variables (consumed by mali-valhall.mk), not
                 # kernel Kconfig symbols; olddefconfig always drops them.
-                case "${s}" in CONFIG_MALI_VALHALL|CONFIG_MALI_VALHALL_*) continue ;; esac
+                case "${s}" in CONFIG_MALI_VALHALL|CONFIG_MALI_VALHALL_*|CONFIG_MALI_CSF_INCLUDE_FW) continue ;; esac
                 grep -q "^${s}=y$" .config || echo "::warning::${s}=y requested by board fragment but not set in final .config (unmet dependency?)"
                 ;;
             esac

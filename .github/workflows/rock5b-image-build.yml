@@ -445,6 +445,8 @@ jobs:
             done
             grep -q '^CONFIG_MALI_VALHALL=m$' "${kfrag}" \
               || { echo "::error::board kernel.config does not request CONFIG_MALI_VALHALL=m"; fail=1; }
+            grep -q '^CONFIG_MALI_CSF_INCLUDE_FW=y$' "${kfrag}" \
+              || { echo "::error::board kernel.config does not request CONFIG_MALI_CSF_INCLUDE_FW=y"; fail=1; }
             # The Valhall kbase is a module so that it probes after the root fs (and with it
             # the Mali CSF firmware) is available; a module missing from the image leaves
             # the GPU dead exactly like the built-in form did.
