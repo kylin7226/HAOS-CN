@@ -351,7 +351,7 @@ class StableBuildTests(unittest.TestCase):
 
     def test_sync_pinned_kernel_and_uboot_without_overwriting_board_features(self):
         original = (ROOT / "buildroot-external/configs/rock5b_defconfig").read_text()
-        upstream = original.replace('VALUE="6.18.68"', 'VALUE="6.18.59"').replace(
+        upstream = original.replace('VALUE="6.18.71"', 'VALUE="6.18.59"').replace(
             'VALUE="2026.04"', 'VALUE="2026.07"')
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp)
@@ -367,8 +367,8 @@ class StableBuildTests(unittest.TestCase):
 
     def test_kernel_series_change_or_missing_pin_fails_without_writing(self):
         original = (ROOT / "buildroot-external/configs/rock5b_defconfig").read_text()
-        cases = [original.replace('VALUE="6.18.68"', 'VALUE="7.0.1"'),
-                 original.replace('BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.18.68"\n', ""),
+        cases = [original.replace('VALUE="6.18.71"', 'VALUE="7.0.1"'),
+                 original.replace('BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.18.71"\n', ""),
                  original.replace('VALUE="2026.04"', 'VALUE="main"')]
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp)

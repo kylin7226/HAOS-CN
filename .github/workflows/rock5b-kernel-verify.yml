@@ -3,7 +3,7 @@ name: Rock 5B kernel verify
 # Self-contained compile check for the Radxa Rock 5B (RK3588) kernel port.
 # It deliberately does NOT use the private desmond-dong/haos-cn-scripts repo or
 # any secret, so it can run on a fork. It validates the highest-risk parts of the
-# port against Linux v6.18.68 with the pinned HAOS global patches:
+# port against Linux v6.18.71 with the pinned HAOS global patches:
 #   1. the global and board patches apply cleanly,
 #   2. the HAOS kernel base and board fragment chain resolves,
 #   3. the kernel and all of its modules build (vendor MPP/RGA/pwm-fan and Android
@@ -45,7 +45,7 @@ permissions:
 env:
   ARCH: arm64
   CROSS_COMPILE: aarch64-linux-gnu-
-  KVER: "6.18.68"
+  KVER: "6.18.71"
   UPSTREAM_REF: 'dev'
 
 jobs:

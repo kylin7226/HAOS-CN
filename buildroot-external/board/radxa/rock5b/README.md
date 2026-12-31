@@ -66,7 +66,7 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 | 功能 | 实现 | 位置 |
 |------|------|------|
 | 引导 | U-Boot 2026.04 + ATF BL31 + DDR TPL，组合为 `u-boot-rockchip.bin` | `uboot.config`、`uboot-boot.ush` |
-| 内核 | Linux 6.18.68，LZ4 压缩，位于 A/B 两个 `hassos-kernel` 分区 | `configs/rock5b_defconfig`、`kernel.config` |
+| 内核 | Linux 6.18.71，LZ4 压缩，位于 A/B 两个 `hassos-kernel` 分区 | `configs/rock5b_defconfig`、`kernel.config` |
 | 视频编解码 | RKVENC2（H.264/H.265 编码）、RKVDEC2（H.264/H.265/VP9 解码）、IEP2、AV1 解码及 VEPU2 JPEG core0；r2 正常短流已复验，r3 已装板但其 AV1 循环/解码边界修复仍待实机复验，均基于 MPP 服务框架 | 补丁系列，内核内置 |
 | 2D 加速 | RGA3 x2 + RGA2（`multi_rga`） | 补丁系列，内核内置 |
 | IOMMU | Verisilicon IOMMU 提供者和 Rockchip IOMMU | 补丁系列、`CONFIG_ROCKCHIP_IOMMU` |

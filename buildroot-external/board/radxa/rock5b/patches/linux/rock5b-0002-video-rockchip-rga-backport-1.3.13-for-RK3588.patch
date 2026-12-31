@@ -18,7 +18,7 @@ https://github.com/rockchip-linux/kernel/commit/488af9c8a1951a475feb9d204f44363b
 https://github.com/rockchip-linux/kernel/commit/29075a4ec006b51d33c05a3ac66d3449a3d9a842
 https://github.com/rockchip-linux/kernel/commit/9bf9dbb3e6146f43ae38432861d5de9dabeab180
 
-This is a scoped backport for Linux 6.18.68; kernel cross-build and board
+This is a scoped backport for Linux 6.18.71; kernel cross-build and board
 validation remain pending. Userspace librga and NPU are unchanged.
 ---
 diff --git a/drivers/video/rockchip/rga3/include/rga.h b/drivers/video/rockchip/rga3/include/rga.h

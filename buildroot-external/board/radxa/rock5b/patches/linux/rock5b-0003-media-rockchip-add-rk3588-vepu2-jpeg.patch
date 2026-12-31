@@ -8,9 +8,9 @@ binding come from that file and the same commit's rk3588s.dtsi:
 https://github.com/rockchip-linux/kernel/blob/b4ef083dc0c3608e744deabb43dc6b781aadbe6e/arch/arm64/boot/dts/rockchip/rk3588s.dtsi
 
 Apply after the unmodified 109-patch rk3588-fwport series and rock5b-0001/0002
-on Linux v6.18.68. Retype only the existing Rock 5B core0 node; reuse its
+on Linux v6.18.71. Retype only the existing Rock 5B core0 node; reuse its
 MMU and leave vepu121_1..3 and all other mainline media nodes untouched:
-https://github.com/gregkh/linux/blob/v6.18.68/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi
+https://github.com/gregkh/linux/blob/v6.18.71/arch/arm64/boot/dts/rockchip/rk3588-base.dtsi
 
 The donor's cache-clear register is at core base + 0xc10, outside the
 mainline 0x800 codec resource. Map/reserve that one word separately rather

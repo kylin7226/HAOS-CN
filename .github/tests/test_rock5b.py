@@ -892,11 +892,11 @@ class MediaAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
             self.assertIn("packages-only", self.audit.check_kernel_config(output))
-            headers = output / "build/linux-headers-6.18.68/.config"
+            headers = output / "build/linux-headers-6.18.71/.config"
             headers.parent.mkdir(parents=True)
             headers.write_text("CONFIG_ROCKCHIP_MPP_SERVICE=y\n")
             self.assertIn("packages-only", self.audit.check_kernel_config(output))
-            config = output / "build/linux-6.18.68/.config"
+            config = output / "build/linux-6.18.71/.config"
             config.parent.mkdir()
             required = ("CONFIG_ROCKCHIP_MPP_SERVICE", "CONFIG_ROCKCHIP_MPP_VEPU2_JPEG")
             contents = "".join(f"{symbol}=y\n" for symbol in required)

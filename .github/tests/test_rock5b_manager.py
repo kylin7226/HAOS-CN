@@ -2005,7 +2005,7 @@ class IntegrationTests(unittest.TestCase):
 
     def test_kernel_and_npu_baseline_unchanged(self):
         config = (ROOT / "buildroot-external/configs/rock5b_defconfig").read_text()
-        self.assertIn('BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.18.68"', config)
+        self.assertIn('BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.18.71"', config)
         self.assertIn("BR2_PACKAGE_PYTHON3_SSL=y", config)
         npu = (ROOT / "buildroot-external/package/rknpu/rknpu.mk").read_text()
         self.assertIn("a6bcdb120b8a21255c6520f0504a13a5d37b9045", npu)
