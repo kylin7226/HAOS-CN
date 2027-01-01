@@ -144,8 +144,9 @@ Confirm on the board, with no monitor attached and PulseAudio running:
 `dmesg | grep -c "HDMI: Unknown ELD version"` must stop growing after the
 ratelimit window, and a connected monitor must still expose HDMI audio. The
 patch applies to the pinned `sound/core/pcm_drm_eld.c` with both `git apply`
-and `patch -p1 -F0` without fuzz or offsets. A new kernel/image build and a
-board retest are still required.
+and `patch -p1 -F0` without fuzz or offsets. Verified on Rock 5B with the
+6.18.71 image `19.1.dev530461001220001`: headless `dmesg | grep -c` stayed at
+10 over a 20-second sample; connected-monitor HDMI audio was not retested.
 
 `rock5b-0006-dma-buf-heap-add-system-uncached-heap.patch`:
 Android's Mali gralloc and libdmabufheap allocate SurfaceFlinger buffers from
@@ -161,8 +162,10 @@ freshly allocated pages. The regular `system` heap is unchanged.
 Confirm on the board after a new kernel/image build:
 `/dev/dma_heap/system-uncached` exists, and the redroid addon starts
 SurfaceFlinger without `Could not open DMA-BUF heap named: system-uncached`
-or `output buffer not gpu writeable` errors. This applies cleanly to 6.18.71; the
-kernel cross-build and a full image/board retest are still required.
+or `output buffer not gpu writeable` errors. Verified on Rock 5B with the
+6.18.71 image `19.1.dev530461001220001`: the node exists, Redroid 1.0.11
+reached `sys.boot_completed=1` with SurfaceFlinger on Mali-G610, and its log
+had zero DMA-BUF heap errors.
 
 ## What the series provides
 
@@ -199,8 +202,9 @@ export rather than mixing patches from two exports:
 Then re-read the series' `Kconfig` additions and update `../../kernel.config`.
 The series is developed against newer 6.18 stable releases (6.18.71 at the
 time of export); it applied to 6.18.71 with zero rejects under both
-`patch -p1 -F0` and `git apply`, and the `rock5b-kernel-verify` workflow
-re-checks that on every change.
+`patch -p1 -F0` and `git apply`, the `rock5b-kernel-verify` workflow
+re-checks that on every change, and image `19.1.dev530461001220001`
+(CI run `53046100122`) booted on Rock 5B as `6.18.71-haos`.
 
 ## Configuration
 

@@ -4,16 +4,19 @@
 必须遵守的规则、改完如何验证，以及已经踩过的坑。技术细节不在这里展开，见
 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
-- 本文件最后核对：2026-12-29，实机为 `rock5b-dev-19` 分支的 19.1 dev 镜像
-  `19.1.dev523296158610001`（B 槽，提交 `4f48369`，CI `52329615861`，2026-12-28
-  经管理器 URL OTA 安装并显式重启，`BOOT_ORDER=B A`、A/B left 3/3 均 good；A 槽保留
-  `19.0.dev523026564860001` 可回滚）；内核为 ysp 6.18.68 前向移植系列（109 个
-  `rk3588-fwport-*` + 5 个 `rock5b-*`），上游 `home-assistant/operating-system` dev
-  `d62fce62`，Buildroot `c3ac9875` 使用 Python 3.12.16；管理器私有依赖锁与门禁已同步
-  到 3.12.16，本地 `pytest` 572 项通过、3 项跳过（1197 subtests，`unittest` 575 项、
-  3 跳过）；板端 46 项 API（42 项成功，4 项既有预览限制）、终端确认弹窗/只读文件编辑区/
-  8 日志来源/TTY 与 11 页桌面/390/320 浏览器回归通过。以下 18.5 历史记录保留作为既往验证依据；
-  构建、签名和发布结果以对应 CI 为准。
+- 本文件最后核对：2027-01-01，实机为 `rock5b-dev-19` 分支的 19.1 dev 镜像
+  `19.1.dev530461001220001`（A 槽，提交 `7857389`，CI `53046100122`，2027-01-01
+  经管理器 URL OTA 安装并显式重启，`BOOT_ORDER=A B`、A/B left 3/3 均 good；B 槽保留
+  `19.1.dev530226738210001` 可回滚）；内核为 ysp 6.18.71 前向移植系列（109 个
+  `rk3588-fwport-*` + 6 个 `rock5b-*`），上游 `home-assistant/operating-system` dev
+  `22fca76e`，Buildroot `c3ac9875` 使用 Python 3.12.16；管理器私有依赖锁与门禁已同步
+  到 3.12.16，本地 `pytest` 578 项通过、3 项跳过（`unittest` 581 项、3 跳过）；
+  6.18.71 实机复核内核启动、槽位 mark-good、管理器 HTTP、Supervisor/Core、
+  go2rtc `h264/hevc/mjpeg_rkmpp` 探测 OK、Frigate healthy 且 RKNN 模型加载、
+  Redroid `sys.boot_completed=1` 与 Mali-G610 渲染，ASoC/ELD 限速与
+  `system-uncached` DMA-BUF heap 生效，dmesg 无 SError/panic。管理器 46 项 API、
+  终端与 11 页桌面/390/320 浏览器回归为 `19.1.dev523296158610001` 既往记录。
+  以下 18.5 历史记录保留作为既往验证依据；构建、签名和发布结果以对应 CI 为准。
   `rock5b-port` 的 r4（18.5.0.4，仅 ELD 提示限速）已由 CI 构建并进入 stable 索引
   （板端升级页可见该候选版本），尚未装板；构建、签名和发布结果以对应 CI 为准。管理器外挂在 `rock5b-manager` / `rock5b-dev-19` 分支；
   管理器改为首次启动自动初始化（HTTP、全部网卡/IP、端口 58765，默认账号 admin），
@@ -127,14 +130,16 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
 1. **新增板级内核补丁。** `buildroot-external/board/radxa/rock5b/patches/linux/` 下有两类
    补丁。109 个补丁 `rk3588-fwport-0001..0109` 来自上游 ysp 仓库，原样引入，没有逐个修改
    补丁原文。它们提供 RK3588 的视频编解码、图像增强、AV1 解码、RGA 驱动、IOMMU 支持，
-   以及这些驱动需要的设备树节点。另有 5 个本分支自己维护的补丁：`rock5b-0001` 给 ASoC
+   以及这些驱动需要的设备树节点。另有 6 个本分支自己维护的补丁：`rock5b-0001` 给 ASoC
    错误日志限速；`0002` 定向回移官方 RGA 1.3.12/1.3.13 CSC 修复，报告版本 1.3.13；
    `0003` 增加 VEPU2 JPEG 后端；`0004` 为 RGA2 高地址 DMA-BUF 前置兼容性预检；
-   `0005` 对无显示器时 `snd_parse_eld()` 的 `Unknown ELD version 0` 提示限速（r4，尚未构建装板）。
+   `0005` 对无显示器时 `snd_parse_eld()` 的 `Unknown ELD version 0` 提示限速；
+   `0006` 增加 `system-uncached` DMA-BUF heap。
    RK3588 保留 8bit CSC 寄存器布局和 21bit offset，不启用新芯片的 10bit 能力；原有加固、
-   Linux 6.18.58、NPU 和用户态 librga 不变。`0002` 已随 dev 镜像实测缩放；本轮新增
-   `0003/0004` 已随 r2 在 MJPEG 与强制 RGA2 正常短流复验，异常路径仍需独立验收。
-   官方三个全局内核补丁（ipv6、vlan、btusb）保持原样，先于板级补丁应用。
+   Linux 6.18.71、NPU 和用户态 librga 不变。`0002` 已随 dev 镜像实测缩放；本轮新增
+   `0003/0004` 已随 r2 在 MJPEG 与强制 RGA2 正常短流复验，异常路径仍需独立验收；
+   `0005/0006` 已随 6.18.71 镜像在 Rock 5B 上验证 ELD 限速与 `/dev/dma_heap/system-uncached`。
+   官方全局内核补丁保持原样，先于板级补丁应用。
 2. **追加内核配置片段。** 在官方基础配置和官方配置片段之后，追加板级的
    `kernel.config`，按功能分为以下几组：
 

@@ -7,13 +7,17 @@
 Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里维护。
 
 > **验证状态**：实机当前为 `rock5b-dev-19` 分支的 19.1 dev 镜像
-> `19.1.dev523296158610001`（B 槽，提交 `4f48369`，CI `52329615861`，2026-12-28
-> 经管理器 URL OTA 安装并显式重启进入 B 槽，`BOOT_ORDER=B A`、A/B left 3/3 均 good；
-> A 槽保留 `19.0.dev523026564860001` 可回滚）；内核 `6.18.68-haos`，宿主 Python 3.12.16，
-> MPP/RGA 设备节点与 Mali Valhall kbase/RKNPU 模块、管理器 HTTP 服务正常，Supervisor 与 Core 容器
-> 全部运行；管理器 11 页桌面与 390/320 移动端浏览器回归、46 项板端 API（42 项成功，4 项
-> 既有预览限制）、终端确认弹窗、只读文件编辑区、8 个日志来源与 8 个 TTY 核对通过。
-> 19.1 dev 构建基线为上游 `d62fce62`、Buildroot `c3ac9875`（Python 3.12.16）。
+> `19.1.dev530461001220001`（A 槽，提交 `7857389`，CI `53046100122`，2027-01-01
+> 经管理器 URL OTA 安装并显式重启进入 A 槽，`BOOT_ORDER=A B`、A/B left 3/3 均 good；
+> B 槽保留 `19.1.dev530226738210001` 可回滚）；内核 `6.18.71-haos`，宿主 Python 3.12.16，
+> 构建基线为上游 `22fca76e`、Buildroot `c3ac9875`。6.18.71 实机复核：管理器 HTTP 200、
+> Supervisor/Core healthy、MPP/RGA 设备节点与 Mali Valhall kbase/RKNPU 模块正常；
+> go2rtc `h264/hevc/mjpeg_rkmpp` 探测全部 OK，Frigate 容器 healthy 且 RKNN 模型加载成功，
+> Redroid `sys.boot_completed=1`、`pid_max=65535`、Mali-G610 Vulkan 渲染；ASoC/ELD
+> 限速计数稳定，`/dev/dma_heap/system-uncached` 存在且 Redroid 无 DMA-BUF heap 报错，
+> dmesg 无 SError/panic。管理器 11 页桌面与 390/320 移动端浏览器回归、46 项板端 API
+> （42 项成功，4 项既有预览限制）、终端确认弹窗、只读文件编辑区、8 个日志来源与 8 个
+> TTY 核对为此前 `19.1.dev523296158610001` 的验证记录。
 > 以下 18.5 记录保留作为既往验证依据。
 >
 > 既往 18.5 记录：实机曾为正式 r3（18.5.0.3），已完成断电冷启动复核：jq 正则恢复、
@@ -1614,3 +1618,42 @@ A/B 均 good，A 槽保留 `19.0.dev523026564860001` 可回滚。本提交修正
 `textarea.readOnly` 生效、保存禁用并提供下载；TTY 面板 8 行正常。本地
 `python3 -m pytest .github/tests -q` 572 项通过、3 项跳过（1197 subtests），
 `python3 -m unittest discover -s .github/tests` 575 项（3 跳过）。
+
+### 6.18.71 内核升级与 OTA 验证（2027-01-01）
+
+提交 `7857389`（`rock5b: upgrade kernel to ysp 6.18.71 forward-port series`）将内核从
+6.18.68 升级到 ysp forward-port 6.18.71 系列：109 个 `rk3588-fwport-*` 替换为 ysp
+`b1cc90bb`（series tip `267beb21927c`）从 `v6.18.71..rk3588-video-6.18` 导出的版本，
+6 个 `rock5b-*` 本地补丁目标文件在 6.18.68/6.18.71 间未变，官方全局补丁 + 109 个
+ysp 补丁 + 6 个本地补丁在 Linux 6.18.71 源码上经 `git apply` 与 `patch -p1 -F0`
+零 fuzz/offset 应用通过。本地 `pytest` 578 项通过、3 项跳过，`unittest` 581 项通过、
+3 项跳过，`verify-lock.py` PASS。CI 内核校验 `53046099959` 成功，镜像构建
+`53046100122` 成功。
+
+镜像 `19.1.dev530461001220001`（`overlay_commit=7857389`，上游 dev `22fca76e`、
+Buildroot `c3ac9875`、Python 3.12.16；bundle SHA256
+`e4d4cef52aded33ceae19ddaf81aed5a1d6d97b47a6a6d0a95051756767a69bc`，`.img.xz` SHA256
+`55a0767c1e69681875810ef3b2af285b79bc3c243545d0da33065927327a0d81`）经管理器
+`ota.url_install` 安装到 A 槽并显式重启，重启后执行 `rauc status mark-good booted`；
+`BOOT_ORDER=A B`、`BOOT_A_LEFT=3`、`BOOT_B_LEFT=3`，A 槽 booted/good，B 槽保留
+`19.1.dev530226738210001` 可回滚，`update_available: false`。
+
+板端复核结果：
+
+- 内核 `6.18.71-haos`（构建时间 `2027-01-01 01:10 UTC`），`ha os info` 报告 A 槽
+  `19.1.dev530461001220001`，Supervisor 与 Core 均为 `2026.12.4` 且 healthy，管理器
+  HTTP 200，`/usr/bin/ha` 存在；dmesg 无 SError/panic/Oops。
+- `/dev/mali0`、`/dev/mpp_service`、`/dev/rga`、`/dev/dma_heap/system-uncached`、
+  binder 均存在，`valhall_kbase` 与 `rknpu` 模块已加载。
+- go2rtc 1.11.0-rockchip.1：`/api/ffmpeg/hardware` 探测 `h264_rkmpp`、`h265_rkmpp`、
+  `mjpeg_rkmpp` 全部 OK；Frigate 0.18.4-rk.10 容器 healthy，`/dev/dri/renderD129`
+  别名创建成功，RKNN 模型 `deci-fp16-yolonas_s-rk3588-v2.3.2-2.rknn` 加载成功。
+- Redroid 1.0.11（`boot: manual`，重启后经 `ha addons start` 手动启动）：ADB 5555 可连，
+  `sys.boot_completed=1`、Android 17、`pid_max=65535`、`system_server` 单进程，
+  SurfaceFlinger `Vulkan device initialized: 1` 且 GPU 为 `Mali-G610`，日志中
+  DMA-BUF heap 报错为 0。
+- ASoC/ELD 限速：连续 20 秒采样 `dmesg | grep -c` 均为 `ASoC error 10 -> 10`、
+  `HDMI: Unknown ELD version 10 -> 10`。
+
+本轮未重跑 46 项管理器 API、11 页浏览器回归、长时媒体压力与 AV1/高分辨率媒体边界；
+这些仍以前述 `19.1.dev523296158610001` / r2 的既往验证记录为准。
