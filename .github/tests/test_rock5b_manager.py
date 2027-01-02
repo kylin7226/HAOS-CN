@@ -503,8 +503,14 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(other_ready["session"], session_id)
                 with self.assertRaisesRegex(ValueError, "终端身份无效"):
                     await call("terminal.grant", {"target": "host", "confirm": True})
-                with self.assertRaisesRegex(ValueError, "上限"):
-                    await call("terminal.grant", {"owner": owner, "target": "host", "confirm": True})
+                from haos_manager import terminal as terminal_module
+                original_limit = terminal_module.TerminalManager.MAX_SESSIONS
+                terminal_module.TerminalManager.MAX_SESSIONS = 2
+                try:
+                    with self.assertRaisesRegex(ValueError, "上限"):
+                        await call("terminal.grant", {"owner": owner, "target": "host", "confirm": True})
+                finally:
+                    terminal_module.TerminalManager.MAX_SESSIONS = original_limit
 
                 async def read_closed(stream):
                     while True:
@@ -565,8 +571,13 @@ class BrokerTests(unittest.IsolatedAsyncioTestCase):
 
             first = await manager.create(["/bin/sh", "-c", "cat"], "owner", "host", "一")
             second = await manager.create(["/bin/sh", "-c", "cat"], "owner", "host", "二")
-            with self.assertRaises(TerminalRefused) as refused:
-                await manager.create(["/bin/sh", "-c", "cat"], "owner", "host", "三")
+            original_limit = manager.MAX_SESSIONS
+            manager.MAX_SESSIONS = 2
+            try:
+                with self.assertRaises(TerminalRefused) as refused:
+                    await manager.create(["/bin/sh", "-c", "cat"], "owner", "host", "三")
+            finally:
+                manager.MAX_SESSIONS = original_limit
             self.assertEqual(refused.exception.code, "limit")
             await first.close()
             await manager.expire()
