@@ -14,10 +14,10 @@ from .protocol import MAX_MESSAGE, close_writer, peer_uid, read_message, send_me
 from .terminal import TerminalManager, TerminalRefused
 from .tasks import Tasks
 
-OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.images", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "network.status", "network.preview", "network.apply", "network.confirm", "official.versions", "repair.status", "repair.check", "repair.apply", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ssh.confirm_disable", "ssh.purge_keys", "ota.status", "ota.check", "ota.install", "ota.url_install", "backups.list", "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "slots.status", "slots.switch", "diagnostics.read", "manager.credentials", "manager.listener", "images.list", "images.preview", "images.clean", "journal.status", "journal.preview", "journal.clean", "mirrors.status", "mirrors.preview", "mirrors.apply", "auth.list", "auth.reset", "core.safe_restart", "store.list", "store.add", "store.remove", "recorder.status", "recorder.preview", "recorder.apply", "time.sync", "netcheck.run", "supervisor.recover", "disk.scan", "disk.prune", "recorder.maintain", "core.upgrade", "supervisor.channels", "supervisor.channel", "health.history", "repair.history", "jobs.status"))
+OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.images", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "network.status", "network.preview", "network.apply", "network.confirm", "official.versions", "repair.status", "repair.check", "repair.apply", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ssh.confirm_disable", "ssh.purge_keys", "ota.status", "ota.check", "ota.install", "ota.url_install", "backups.list", "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "slots.status", "slots.switch", "diagnostics.read", "manager.credentials", "manager.listener", "images.list", "images.preview", "images.clean", "journal.status", "journal.preview", "journal.clean", "mirrors.status", "mirrors.preview", "mirrors.apply", "pip.status", "pip.preview", "pip.apply", "pip.rollback", "auth.list", "auth.reset", "core.safe_restart", "store.list", "store.add", "store.remove", "recorder.status", "recorder.preview", "recorder.apply", "time.sync", "netcheck.run", "supervisor.recover", "disk.scan", "disk.prune", "recorder.maintain", "core.upgrade", "supervisor.channels", "supervisor.channel", "health.history", "repair.history", "jobs.status"))
 
 # Synchronous read-only operations of the browser broker contract.
-SYNC_OPERATIONS = frozenset(("snapshot", "logs.read", "container.inspect", "container.images", "config.preview", "container.preview", "disk.preview", "disk.scan", "ota.status", "ssh.preview", "backups.list", "diagnostics.read", "slots.status", "network.status", "network.preview", "network.confirm", "images.list", "images.preview", "journal.status", "journal.preview", "mirrors.status", "mirrors.preview", "auth.list", "store.list", "recorder.status", "recorder.preview", "netcheck.run", "supervisor.channels", "health.history", "repair.history", "jobs.status"))
+SYNC_OPERATIONS = frozenset(("snapshot", "logs.read", "container.inspect", "container.images", "config.preview", "container.preview", "disk.preview", "disk.scan", "ota.status", "ssh.preview", "backups.list", "diagnostics.read", "slots.status", "network.status", "network.preview", "network.confirm", "images.list", "images.preview", "journal.status", "journal.preview", "mirrors.status", "mirrors.preview", "pip.status", "pip.preview", "auth.list", "store.list", "recorder.status", "recorder.preview", "netcheck.run", "supervisor.channels", "health.history", "repair.history", "jobs.status"))
 
 
 class Broker:
@@ -35,12 +35,16 @@ class Broker:
         self.tasks = None
         self.terminals = TerminalManager()
         self.terminal_reaper = None
+        self.pip_reconciler = None
         # The broker owns the audit log; operations only receive a bounded reader.
         self.operations.audit_history = self.audit_history
 
     HEALTH_INTERVAL = 300
     HEALTH_START_DELAY = 30
     HEALTH_SAMPLE_TIMEOUT = 45
+    PIP_RECONCILE_INTERVAL = 15
+    PIP_RECONCILE_START_DELAY = 5
+    PIP_RECONCILE_TIMEOUT = 30
 
     def credential(self):
         return private_json(self.state_dir / "admin.json")
@@ -322,6 +326,22 @@ class Broker:
                 pass
             await asyncio.sleep(self.HEALTH_INTERVAL)
 
+    async def _core_pip_loop(self):
+        """Keep the persistent Core pip source applied after container recreation/upgrade."""
+        reconcile = getattr(self.operations, "reconcile_core_pip", None)
+        if not callable(reconcile):
+            return
+        await asyncio.sleep(self.PIP_RECONCILE_START_DELAY)
+        while True:
+            try:
+                async with asyncio.timeout(self.PIP_RECONCILE_TIMEOUT):
+                    await reconcile()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            await asyncio.sleep(self.PIP_RECONCILE_INTERVAL)
+
     async def start(self, path):
         if not self.fixture and os.geteuid() != 0:
             raise ValueError("维护 broker 必须由宿主 root 启动")
@@ -345,6 +365,7 @@ class Broker:
         guard = asyncio.create_task(self._ssh_guard())
         health = asyncio.create_task(self._health_loop())
         self.terminal_reaper = asyncio.create_task(self.terminals.reaper())
+        self.pip_reconciler = asyncio.create_task(self._core_pip_loop())
         try:
             async with self.server:
                 await self.server.serve_forever()
@@ -352,6 +373,7 @@ class Broker:
             guard.cancel()
             health.cancel()
             self.terminal_reaper.cancel()
-            await asyncio.gather(guard, health, self.terminal_reaper, return_exceptions=True)
+            self.pip_reconciler.cancel()
+            await asyncio.gather(guard, health, self.terminal_reaper, self.pip_reconciler, return_exceptions=True)
             await self.terminals.close_all()
             await self.metrics.close()

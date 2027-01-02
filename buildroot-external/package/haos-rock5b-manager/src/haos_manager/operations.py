@@ -80,7 +80,8 @@ class Operations:
                  "manager.credentials", "manager.listener",
                  "images.clean", "journal.clean", "mirrors.apply", "auth.reset", "core.safe_restart",
                  "store.add", "store.remove", "recorder.apply", "time.sync", "supervisor.recover",
-                 "disk.prune", "recorder.maintain", "core.upgrade", "supervisor.channel"} | FILE_MUTATIONS
+                 "disk.prune", "recorder.maintain", "core.upgrade", "supervisor.channel",
+                 "pip.apply", "pip.rollback"} | FILE_MUTATIONS
     BACKUP_SLUG = r"[a-z0-9][a-z0-9_-]{0,79}"
     SERVICE_UNITS = {"docker", "ssh", "ntp"}
     URL_OTA_LIMIT = 2 * 1024 * 1024 * 1024
@@ -108,7 +109,107 @@ class Operations:
     RECORDER_CONFIG = "/mnt/data/supervisor/homeassistant/configuration.yaml"
     RECORDER_DB = "/mnt/data/supervisor/homeassistant/home-assistant_v2.db"
     MIRROR_LIMIT = 8
+    CORE_PIP_CONFIG = "/etc/pip.conf"
+    CORE_PIP_PRESET = "https://pypi.tuna.tsinghua.edu.cn/simple"
+    CORE_PIP_STATE = "core-pip.json"
+    CORE_PIP_TIMEOUT = 20
     PREVIEW_TTL = 300
+    # Runs only inside the running Core container through `docker exec python3 -c`.
+    # It never accepts a path, never invokes a shell and preserves unrelated pip.conf keys.
+    CORE_PIP_SCRIPT = r'''
+import hashlib, json, os, re, stat, sys, tempfile
+PATH = "/etc/pip.conf"
+action = sys.argv[1]
+
+def parse(data):
+    values = []
+    for line in data.decode("utf-8").splitlines():
+        match = re.match(r"^\s*index[-_]url\s*[=:]\s*(\S+)\s*(?:[#;].*)?$", line, re.I)
+        if match:
+            values.append(match.group(1))
+    return values
+
+def render(data, url):
+    lines = data.decode("utf-8").splitlines()
+    out = []
+    header = None
+    for line in lines:
+        match = re.match(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?$", line)
+        if match:
+            out.append(line)
+            if match.group(1).strip().lower() == "global":
+                header = len(out) - 1
+            continue
+        if re.match(r"^\s*index[-_]url\s*[=:]", line, re.I):
+            continue
+        out.append(line)
+    if url is None:
+        return ("\n".join(out) + ("\n" if out else "")).encode("utf-8")
+    if header is None:
+        if out and out[-1].strip():
+            out.append("")
+        out.extend(["[global]", "index-url = " + url])
+    else:
+        out.insert(header + 1, "index-url = " + url)
+    return ("\n".join(out) + "\n").encode("utf-8")
+
+def read():
+    try:
+        info = os.lstat(PATH)
+    except FileNotFoundError:
+        return b"", False
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+        raise ValueError("unsafe pip.conf")
+    with open(PATH, "rb") as handle:
+        return handle.read(65536), True
+
+def write(data):
+    fd, temporary = tempfile.mkstemp(prefix=".pip.conf.", dir="/etc")
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, PATH)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+try:
+    current, exists = read()
+    revision = hashlib.sha256(current).hexdigest()
+    if action == "status":
+        values = parse(current)
+        print(json.dumps({"ok": True, "exists": exists, "index_url": values[-1] if values else None,
+                          "duplicates": len(values), "revision": revision, "size": len(current)}))
+    elif action in ("set", "remove"):
+        expected = sys.argv[2]
+        target = sys.argv[3] if action == "set" else None
+        if revision != expected:
+            print(json.dumps({"ok": False, "reason": "changed", "revision": revision}))
+            sys.exit(0)
+        if action == "remove" and not exists:
+            print(json.dumps({"ok": True, "exists": False, "index_url": None, "revision": revision, "size": 0}))
+            sys.exit(0)
+        write(render(current, target))
+        readback, readback_exists = read()
+        values = parse(readback)
+        got = values[-1] if values else None
+        if got != target or len(values) > 1:
+            if exists:
+                write(current)
+            elif os.path.exists(PATH):
+                os.unlink(PATH)
+            print(json.dumps({"ok": False, "reason": "readback", "rolled_back": True}))
+            sys.exit(0)
+        print(json.dumps({"ok": True, "exists": readback_exists, "index_url": got,
+                          "revision": hashlib.sha256(readback).hexdigest(), "size": len(readback)}))
+    else:
+        print(json.dumps({"ok": False, "reason": "action"}))
+except Exception as exc:
+    print(json.dumps({"ok": False, "reason": type(exc).__name__}))
+'''
     # Supervisor folder identifiers as reported by `ha backups new --folders`; "config" is not one of them.
     BACKUP_FOLDERS = frozenset({"homeassistant", "share", "media", "ssl", "addons/local"})
     PRE_BACKUP_FOLDERS = "homeassistant"
@@ -167,8 +268,12 @@ finally:
         self._network_pending = None
         self._network_previews = {}
         self._mirrors_previews = {}
+        self._pip_previews = {}
+        self._pip_lock = asyncio.Lock()
         self._journal_previews = {}
         self._recorder_previews = {}
+        self._fixture_pip_conf = ("[global]\ndisable-pip-version-check = true\n"
+                                  "no-cache-dir = false\nprefer-binary = true\n")
         self._fixture_recorder = "default_config:\n"
         self._fixture_journal = 72 * 1024**2
         self._fixture_backups = []
@@ -809,6 +914,11 @@ finally:
                     "reason": "Supervisor 恢复任务失败：" + "；".join(f"{item['type']}: {item['message']}" for item in errors[:3])}
         running, version = await self._core_running(started + self.RESTORE_WAIT + self.RESTORE_CORE_WAIT)
         self.containers.sample_cache = None
+        if running:
+            try:
+                await asyncio.wait_for(self.reconcile_core_pip(), 25)
+            except Exception:
+                pass
         return {"ok": True, "status": "restored", **scope, "job_id": job, "core_running": running, "core_version": version,
                 "elapsed_seconds": round(asyncio.get_running_loop().time() - started, 1),
                 "reason": ("Supervisor 恢复任务已完成且无错误，Core 容器已重新运行且 CLI 可读"
@@ -2353,6 +2463,417 @@ finally:
             return {"ok": False, "rolled_back": False,
                     "reason": "新镜像源未生效且旧文件恢复失败；请检查 daemon.json 与 docker 服务"}
 
+    @staticmethod
+    def _pip_url(value):
+        if not isinstance(value, str) or len(value) > 240:
+            raise Rejected("invalid PyPI index URL")
+        if any(ord(ch) < 33 or ord(ch) > 126 for ch in value):
+            raise Rejected("PyPI 源地址只能包含可见 ASCII 字符")
+        try:
+            parts = urlsplit(value)
+            port = parts.port
+        except ValueError as exc:
+            raise Rejected("PyPI 源地址格式无效") from exc
+        if (parts.scheme != "https" or not parts.hostname or parts.username or parts.password
+                or parts.query or parts.fragment):
+            raise Rejected("PyPI 源必须是公网 https 地址，且不能包含账号、查询参数或片段")
+        host = parts.hostname.lower()
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            if (not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+", host)
+                    or host.endswith((".local", ".internal", ".lan", ".home.arpa"))):
+                raise Rejected("invalid PyPI mirror hostname")
+        else:
+            if not address.is_global:
+                raise Rejected("PyPI mirror IP must be public")
+        path = parts.path or "/simple"
+        if path == "/":
+            path = "/simple"
+        if path.endswith("/"):
+            path = path.rstrip("/")
+        if (not re.fullmatch(r"/[A-Za-z0-9._~/-]{1,200}", path)
+                or "//" in path or ".." in path.split("/")):
+            raise Rejected("PyPI 源路径无效")
+        if port is not None and not 1 <= port <= 65535:
+            raise Rejected("PyPI 源端口无效")
+        host_out = f"[{host}]" if ":" in host else host
+        suffix = f":{port}" if port and port != 443 else ""
+        return "https://" + host_out + suffix + path
+
+    @staticmethod
+    def _pip_parse(data):
+        values = []
+        for line in data.decode("utf-8", "replace").splitlines():
+            match = re.match(r"^\s*index[-_]url\s*[=:]\s*(\S+)\s*(?:[#;].*)?$", line, re.I)
+            if match:
+                values.append(match.group(1))
+        return values
+
+    @staticmethod
+    def _pip_render(data, url):
+        lines = data.decode("utf-8").splitlines()
+        out, header = [], None
+        for line in lines:
+            match = re.match(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?$", line)
+            if match:
+                out.append(line)
+                if match.group(1).strip().lower() == "global":
+                    header = len(out) - 1
+                continue
+            if re.match(r"^\s*index[-_]url\s*[=:]", line, re.I):
+                continue
+            out.append(line)
+        if url is None:
+            return ("\n".join(out) + ("\n" if out else "")).encode("utf-8")
+        if header is None:
+            if out and out[-1].strip():
+                out.append("")
+            out.extend(["[global]", "index-url = " + url])
+        else:
+            out.insert(header + 1, "index-url = " + url)
+        return ("\n".join(out) + "\n").encode("utf-8")
+
+    def _fixture_pip_status(self):
+        raw = self._fixture_pip_conf.encode("utf-8")
+        values = self._pip_parse(raw)
+        return {"ok": True, "exists": True, "index_url": values[-1] if values else None,
+                "duplicates": len(values), "revision": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+
+    def _pip_state(self):
+        try:
+            stored = self.store.read(self.CORE_PIP_STATE, {})
+        except (Rejected, OSError, ValueError):
+            stored = {}
+        if type(stored) is not dict:
+            stored = {}
+        desired = stored.get("desired")
+        if desired is not None:
+            try:
+                desired = self._pip_url(desired)
+            except Rejected:
+                desired = None
+        last = stored.get("last")
+        if type(last) is not dict:
+            last = None
+        else:
+            previous_url = last.get("previous_url")
+            if previous_url is not None:
+                try:
+                    previous_url = self._pip_url(previous_url)
+                except Rejected:
+                    previous_url = None
+            applied_url = last.get("applied_url")
+            if applied_url is not None:
+                try:
+                    applied_url = self._pip_url(applied_url)
+                except Rejected:
+                    applied_url = None
+            last = {"previous_present": last.get("previous_present") is True,
+                    "previous_url": previous_url,
+                    "previous_hidden": last.get("previous_hidden") is True or (last.get("previous_present") is True and previous_url is None),
+                    "applied_url": applied_url,
+                    "time": last.get("time") if type(last.get("time")) is int else 0}
+        return {"desired": desired, "last": last}
+
+    def _pip_state_fields(self, state):
+        last = state["last"]
+        return {"desired": state["desired"], "managed": state["desired"] is not None,
+                "preset": self.CORE_PIP_PRESET, "rollback_available": last is not None,
+                "last_applied": last.get("applied_url") if last else None,
+                "previous": (last.get("previous_url") if last and last.get("previous_present") else None),
+                "previous_hidden": bool(last and last.get("previous_present") and last.get("previous_hidden")),
+                "rollback_time": last.get("time") if last else None}
+
+    def _pip_status_fields(self, data, state):
+        raw = data.get("index_url")
+        configured = isinstance(raw, str) and bool(raw)
+        try:
+            current = self._pip_url(raw) if configured else None
+        except Rejected:
+            current = None
+        hidden = configured and current is None
+        duplicates = data.get("duplicates") if type(data.get("duplicates")) is int else 0
+        revision = data.get("revision") if isinstance(data.get("revision"), str) and re.fullmatch(r"[a-f0-9]{64}", data.get("revision")) else None
+        result = {"current": current, "current_configured": configured, "current_hidden": hidden,
+                  "duplicates": duplicates, "revision": revision,
+                  "in_sync": (state["desired"] is not None and not hidden and current == state["desired"] and duplicates <= 1)}
+        result.update(self._pip_state_fields(state))
+        return result
+
+    async def _core_pip_read(self):
+        if os.geteuid() != 0:
+            return None, None, readonly("读取 Core pip 配置需要 root broker")
+        try:
+            core = await self._core_container()
+        except (Rejected, OSError, TimeoutError):
+            core = None
+        if core is None:
+            return None, None, {"ok": True, "available": False, "writable": False,
+                                "reason": "Core 容器未运行或不可识别，无法读取 /etc/pip.conf"}
+        try:
+            data = await self._docker_pip(core, ["status"])
+        except (Rejected, OSError, TimeoutError, ValueError, subprocess.SubprocessError):
+            return None, None, {"ok": True, "available": False, "writable": False,
+                                "reason": "无法读取 Core 容器内 /etc/pip.conf；请检查 Core 状态与 docker exec"}
+        if data.get("ok") is not True or not isinstance(data.get("revision"), str):
+            return None, None, {"ok": True, "available": False, "writable": False,
+                                "reason": "Core 容器内 /etc/pip.conf 不可安全读取（可能是符号链接、超大文件或格式异常）"}
+        return core, data, None
+
+    async def _core_pip_status(self):
+        state = self._pip_state()
+        base = self._pip_state_fields(state)
+        if self.fixture:
+            if self._scenario in {"cli-offline", "supervisor-offline", "docker-offline", "ha-offline"}:
+                return {"ok": True, "available": False, "writable": False, "current": None,
+                        "current_configured": False, "current_hidden": False, "duplicates": 0,
+                        "revision": None, "in_sync": False, **base,
+                        "reason": "fixture：Core 容器不可用"}
+            data = self._fixture_pip_status()
+            return {"ok": True, "available": True, "writable": True, **self._pip_status_fields(data, state),
+                    "reason": "fixture：读取 Core /etc/pip.conf 内存状态"}
+        core, data, error = await self._core_pip_read()
+        if error is not None:
+            if error.get("readonly") is True:
+                return error
+            return {**error, "current": None, "current_configured": False, "current_hidden": False,
+                    "duplicates": 0, "revision": None, "in_sync": False, **base}
+        result = {"ok": True, "available": True, "writable": True, **self._pip_status_fields(data, state),
+                  "reason": "写入 Core 容器内 /etc/pip.conf；持久目标保存在管理器私有状态，Core 容器重建/升级后自动对账恢复"}
+        return result
+
+    async def _core_pip_preview(self, params):
+        fields(params, {"index_url"}, {"index_url"})
+        target = None if params["index_url"] is None else self._pip_url(params["index_url"])
+        status = await self._core_pip_status()
+        if status.get("readonly") is True:
+            return status
+        if status.get("ok") is not True:
+            return readonly(text(status.get("reason"), 'Core pip 状态不可用', 200))
+        if status.get("available") is not True or status.get("writable") is not True:
+            return readonly(text(status.get("reason"), 'Core 容器不可写', 200))
+        revision = status.get("revision")
+        if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision):
+            return readonly("Core /etc/pip.conf 当前版本不可读，无法生成预览")
+        current = status.get("current")
+        configured = status.get("current_configured") is True
+        hidden = status.get("current_hidden") is True
+        changed = (hidden if target is not None else configured) or target != current
+        token = secrets.token_urlsafe(24)
+        self._pip_previews[token] = {"target": target, "revision": revision, "current": current,
+                                     "current_configured": configured, "current_hidden": hidden,
+                                     "desired": status.get("desired"),
+                                     "expires": time.monotonic() + self.PREVIEW_TTL}
+        return {"ok": True, "token": token, "ttl": self.PREVIEW_TTL, "current": current,
+                "current_configured": configured, "current_hidden": hidden, "target": target,
+                "desired": status.get("desired"), "changed": changed, "preset": self.CORE_PIP_PRESET}
+
+    def _pip_previous(self, data_or_plan):
+        configured = data_or_plan.get("current_configured") is True
+        current = data_or_plan.get("current")
+        hidden = data_or_plan.get("current_hidden") is True or (configured and current is None)
+        return configured, (None if hidden else current), hidden
+
+    @staticmethod
+    def _pip_last(previous_present, previous_url, previous_hidden, target):
+        return {"previous_present": previous_present, "previous_url": previous_url,
+                "previous_hidden": previous_hidden, "applied_url": target, "time": int(time.time())}
+
+    async def _core_pip_apply(self, params):
+        fields(params, {"token", "confirm"}, {"token", "confirm"})
+        if params["confirm"] is not True:
+            raise Rejected("pip 源应用须显式确认")
+        token = text(params["token"], r"[A-Za-z0-9_-]{1,100}", 100)
+        plan = self._pip_previews.pop(token, None)
+        if not plan or plan["expires"] <= time.monotonic():
+            raise Rejected("preview expired, consumed or invalid")
+        target = plan["target"]
+        async with self._pip_lock:
+            if self.fixture:
+                if self._scenario in {"cli-offline", "supervisor-offline", "docker-offline", "ha-offline"}:
+                    return {"ok": False, "rolled_back": False, "reason": "fixture：Core 容器不可用，未修改 /etc/pip.conf"}
+                data = self._fixture_pip_status()
+                if data.get("revision") != plan["revision"]:
+                    return {"ok": False, "rolled_back": False,
+                            "reason": "预览后 Core /etc/pip.conf 已变化，未写入；请重新预览"}
+                previous_present, previous_url, previous_hidden = self._pip_previous(plan)
+                self._fixture_pip_conf = self._pip_render(self._fixture_pip_conf.encode("utf-8"), target).decode("utf-8")
+                after = self._fixture_pip_status()
+                if after.get("index_url") != target:
+                    self._fixture_pip_conf = self._pip_render(self._fixture_pip_conf.encode("utf-8"), previous_url).decode("utf-8")
+                    return {"ok": False, "rolled_back": True, "reason": "fixture：写入后回读不一致，已恢复原 /etc/pip.conf"}
+                last = self._pip_last(previous_present, previous_url, previous_hidden, target)
+                self._pip_save_state(target, last)
+                result = {"ok": True, "available": True, "writable": True, "fixture": True, "rolled_back": False,
+                          **self._pip_status_fields(after, {"desired": target, "last": last}),
+                          "reason": "fixture：已写入 Core /etc/pip.conf 并回读一致"}
+                if previous_hidden:
+                    result["reason"] += "；原 index-url 非受管公网地址，未保存其原值，回滚将移除 index-url"
+                return result
+            core, data, error = await self._core_pip_read()
+            if error is not None:
+                return error if error.get("readonly") is True else {"ok": False, "rolled_back": False, **error}
+            if data.get("revision") != plan["revision"]:
+                return {"ok": False, "rolled_back": False,
+                        "reason": "预览后 Core /etc/pip.conf 已变化，未写入；请重新预览"}
+            arguments = ["set", plan["revision"], target] if target is not None else ["remove", plan["revision"]]
+            try:
+                applied = await self._docker_pip(core, arguments)
+            except TimeoutError:
+                return self._unknown("Core pip 源写入超时；容器内进程可能仍在执行，请重新读取 /etc/pip.conf 状态后再决定是否重试")
+            except (Rejected, OSError, ValueError, subprocess.SubprocessError):
+                return {"ok": False, "rolled_back": False,
+                        "reason": "Core pip 源写入命令未能执行或返回无效结果，未确认修改"}
+            if applied.get("ok") is not True:
+                reason = self._safe_str(applied.get("reason"), 64)
+                if reason == "changed":
+                    return {"ok": False, "rolled_back": False,
+                            "reason": "预览后 Core /etc/pip.conf 已变化，未写入；请重新预览"}
+                if applied.get("rolled_back") is True or reason == "readback":
+                    return {"ok": False, "rolled_back": True,
+                            "reason": "写入后回读不一致，Core 容器内脚本已恢复原 /etc/pip.conf"}
+                return {"ok": False, "rolled_back": False, "error": reason,
+                        "reason": f"Core pip 源写入失败（{reason or '未知错误'}），未确认修改"}
+            if applied.get("index_url") != target:
+                return {"ok": False, "rolled_back": False,
+                        "reason": "写入后回读值与目标不一致；请立即检查 Core /etc/pip.conf"}
+            previous_present, previous_url, previous_hidden = self._pip_previous(plan)
+            last = self._pip_last(previous_present, previous_url, previous_hidden, target)
+            try:
+                self._pip_save_state(target, last)
+            except (Rejected, OSError, ValueError):
+                if previous_present and previous_url is None:
+                    return {"ok": False, "rolled_back": False,
+                            "reason": "无法保存 pip 源持久目标，且原 index-url 未保存，未能自动恢复 Core /etc/pip.conf"}
+                restore_args = (["set", applied.get("revision"), previous_url] if previous_present and previous_url
+                                else ["remove", applied.get("revision")])
+                try:
+                    restored = await self._docker_pip(core, restore_args)
+                except (Rejected, OSError, TimeoutError, ValueError, subprocess.SubprocessError):
+                    restored = {"ok": False}
+                if restored.get("ok") is True:
+                    return {"ok": False, "rolled_back": True,
+                            "reason": "无法保存 pip 源持久目标；已恢复 Core /etc/pip.conf 原值"}
+                return {"ok": False, "rolled_back": False,
+                        "reason": "无法保存 pip 源持久目标，且恢复 Core /etc/pip.conf 失败；请检查私有状态目录与容器"}
+            result = {"ok": True, "available": True, "writable": True, "rolled_back": False,
+                      **self._pip_status_fields(applied, {"desired": target, "last": last})}
+            if target is None:
+                result["reason"] = "已移除 Core /etc/pip.conf 中的 index-url 并回读一致；持久目标已清除，Core 容器重建/升级后不再自动设置"
+            else:
+                result["reason"] = "已写入 Core /etc/pip.conf 并回读一致；目标已持久化，Core 容器重建/升级后由管理器自动重新应用"
+            if previous_hidden:
+                result["reason"] += "；原 index-url 非受管公网地址，未保存其原值，回滚将移除 index-url"
+            return result
+
+    async def _core_pip_rollback(self, params):
+        fields(params, {"confirm"}, {"confirm"})
+        if params["confirm"] is not True:
+            raise Rejected("pip 源回滚须显式确认")
+        async with self._pip_lock:
+            state = self._pip_state()
+            last = state["last"]
+            if last is None:
+                raise Rejected("没有可回滚的 Core pip 源变更")
+            previous_present = last["previous_present"] is True
+            previous_url = last["previous_url"]
+            previous_hidden = last["previous_hidden"] is True or (previous_present and previous_url is None)
+            restore_url = previous_url if previous_present and not previous_hidden else None
+            applied_url = last.get("applied_url")
+            if self.fixture:
+                if self._scenario in {"cli-offline", "supervisor-offline", "docker-offline", "ha-offline"}:
+                    return {"ok": False, "rolled_back": False, "reason": "fixture：Core 容器不可用，未执行回滚"}
+                data = self._fixture_pip_status()
+                if data.get("index_url") != applied_url:
+                    return {"ok": False, "rolled_back": False,
+                            "reason": "当前 Core /etc/pip.conf 与上次应用值不一致（可能已被外部修改），拒绝自动回滚；请重新读取并预览"}
+                self._fixture_pip_conf = self._pip_render(self._fixture_pip_conf.encode("utf-8"), restore_url).decode("utf-8")
+                after = self._fixture_pip_status()
+                if after.get("index_url") != restore_url:
+                    return {"ok": False, "rolled_back": False, "reason": "fixture：回滚后回读不一致"}
+                self._pip_save_state(restore_url, None)
+                result = {"ok": True, "available": True, "writable": True, "fixture": True, "rolled_back": True,
+                          **self._pip_status_fields(after, {"desired": restore_url, "last": None}),
+                          "reason": "fixture：已回滚到上次修改前状态"}
+                if previous_hidden:
+                    result["reason"] += "；原 index-url 非受管公网地址，未保存其原值，已移除 index-url"
+                return result
+            core, data, error = await self._core_pip_read()
+            if error is not None:
+                return error if error.get("readonly") is True else {"ok": False, "rolled_back": False, **error}
+            if data.get("index_url") != applied_url:
+                return {"ok": False, "rolled_back": False,
+                        "reason": "当前 Core /etc/pip.conf 与上次应用值不一致（可能已被外部修改），拒绝自动回滚；请重新读取并预览"}
+            arguments = ["set", data["revision"], restore_url] if restore_url is not None else ["remove", data["revision"]]
+            try:
+                restored = await self._docker_pip(core, arguments)
+            except TimeoutError:
+                return self._unknown("Core pip 源回滚超时；容器内进程可能仍在执行，请重新读取 /etc/pip.conf 状态")
+            except (Rejected, OSError, ValueError, subprocess.SubprocessError):
+                return {"ok": False, "rolled_back": False,
+                        "reason": "Core pip 源回滚命令未能执行或返回无效结果，未确认修改"}
+            if restored.get("ok") is not True or restored.get("index_url") != restore_url:
+                return {"ok": False, "rolled_back": False,
+                        "reason": "Core pip 源回滚失败或回读不一致；请立即检查 Core /etc/pip.conf"}
+            try:
+                self._pip_save_state(restore_url, None)
+            except (Rejected, OSError, ValueError):
+                return {"ok": False, "rolled_back": False,
+                        "reason": "Core /etc/pip.conf 已回滚，但无法更新持久状态；请检查私有状态目录"}
+            result = {"ok": True, "available": True, "writable": True, "rolled_back": True,
+                      **self._pip_status_fields(restored, {"desired": restore_url, "last": None}),
+                      "reason": "已回滚到上次修改前状态"}
+            if previous_hidden:
+                result["reason"] += "；原 index-url 非受管公网地址，未保存其原值，已移除 index-url"
+            return result
+
+    def _pip_save_state(self, desired, last):
+        self.store.write(self.CORE_PIP_STATE, {"desired": desired, "last": last})
+
+    async def reconcile_core_pip(self):
+        """Reapply the persistent pip index-url after Core container recreation or upgrade."""
+        async with self._pip_lock:
+            state = self._pip_state()
+            desired = state["desired"]
+            if desired is None:
+                return {"ok": True, "changed": False, "reason": "未配置持久 Core pip 源"}
+            if self.fixture:
+                if self._scenario in {"cli-offline", "supervisor-offline", "docker-offline", "ha-offline"}:
+                    return {"ok": False, "changed": False, "reason": "fixture：Core 容器不可用"}
+                data = self._fixture_pip_status()
+                if data.get("index_url") == desired and data.get("duplicates", 0) <= 1:
+                    return {"ok": True, "changed": False, "current": desired, "reason": "fixture：Core pip 源已一致"}
+                self._fixture_pip_conf = self._pip_render(self._fixture_pip_conf.encode("utf-8"), desired).decode("utf-8")
+                after = self._fixture_pip_status()
+                ok = after.get("index_url") == desired
+                return {"ok": ok, "changed": ok, "fixture": True, "current": desired if ok else None,
+                        "reason": "fixture：已恢复持久 Core pip 源" if ok else "fixture：Core pip 源对账失败"}
+            if os.geteuid() != 0:
+                return {"ok": False, "changed": False, "reason": "Core pip 源自动对账需要 root broker"}
+            try:
+                core = await self._core_container()
+            except (Rejected, OSError, TimeoutError):
+                core = None
+            if core is None:
+                return {"ok": False, "changed": False, "reason": "Core 容器未运行或不可识别"}
+            try:
+                data = await self._docker_pip(core, ["status"])
+            except (Rejected, OSError, TimeoutError, ValueError, subprocess.SubprocessError):
+                return {"ok": False, "changed": False, "reason": "无法读取 Core /etc/pip.conf"}
+            if data.get("ok") is not True or not isinstance(data.get("revision"), str):
+                return {"ok": False, "changed": False, "reason": "Core /etc/pip.conf 不可安全读取"}
+            if data.get("index_url") == desired and data.get("duplicates", 0) <= 1:
+                return {"ok": True, "changed": False, "current": desired, "reason": "Core pip 源已与持久目标一致"}
+            try:
+                applied = await self._docker_pip(core, ["set", data["revision"], desired])
+            except (Rejected, OSError, TimeoutError, ValueError, subprocess.SubprocessError):
+                return {"ok": False, "changed": False, "reason": "Core pip 源自动对账写入失败"}
+            if applied.get("ok") is not True or applied.get("index_url") != desired:
+                return {"ok": False, "changed": False, "reason": "Core pip 源自动对账回读不一致"}
+            return {"ok": True, "changed": True, "current": desired,
+                    "reason": "Core 容器重建/升级后已自动恢复持久 pip 源"}
+
     async def _auth_list(self):
         if self.fixture:
             users = [{"username": "kylin", "name": "Kylin", "is_owner": True, "is_active": True, "local_only": True}]
@@ -2806,11 +3327,11 @@ finally:
             return None
         return identities[0]
 
-    async def _docker_exec(self, identity, action, timeout):
-        """Run the fixed maintenance script inside one container; never a shell."""
+    async def _docker_python(self, identity, script, arguments, timeout):
+        """Run a fixed Python maintenance script inside one container; never a shell."""
         try:
             proc = await asyncio.create_subprocess_exec(
-                "/usr/bin/docker", "exec", identity, "python3", "-c", self.RECORDER_MAINTAIN_SCRIPT, action,
+                "/usr/bin/docker", "exec", identity, "python3", "-c", script, *arguments,
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
                 env={"PATH": "/usr/bin:/usr/sbin:/bin:/sbin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
                 start_new_session=True)
@@ -2855,6 +3376,12 @@ finally:
         if type(data) is not dict:
             raise Rejected("container maintenance output malformed")
         return data
+
+    async def _docker_exec(self, identity, action, timeout):
+        return await self._docker_python(identity, self.RECORDER_MAINTAIN_SCRIPT, [action], timeout)
+
+    async def _docker_pip(self, identity, arguments):
+        return await self._docker_python(identity, self.CORE_PIP_SCRIPT, arguments, self.CORE_PIP_TIMEOUT)
 
     async def _recorder_maintain(self, params):
         fields(params, {"action", "confirm"}, {"action", "confirm"})
@@ -2984,6 +3511,10 @@ finally:
                     last = actual["version"]
                 if last == version and self._core_ready(state, actual):
                     self.containers.sample_cache = None
+                    try:
+                        await asyncio.wait_for(self.reconcile_core_pip(), 25)
+                    except Exception:
+                        pass
                     return {"ok": True, "version_before": current, "version": version,
                             "status": state.get("Status", "unknown"),
                             "elapsed_seconds": round(asyncio.get_running_loop().time() - started, 1),
@@ -3259,6 +3790,8 @@ finally:
         images.list: {}; images.preview: {ids:[sha256:...]}; images.clean: {token}
         journal.status: {}; journal.preview: {mode:size|time, value}; journal.clean: {token, confirm:true}
         mirrors.status: {}; mirrors.preview: {mirrors:[https URLs]}; mirrors.apply: {token, confirm:true}
+        pip.status: {}; pip.preview: {index_url:https URL|null}; pip.apply: {token, confirm:true}
+        pip.rollback: {confirm:true}
         auth.list: {}; auth.reset: {username, password, confirm:true}
         core.safe_restart: {confirm:true}
         store.list: {}; store.add: {url, confirm:true}; store.remove: {slug, confirm:true}
@@ -3461,6 +3994,15 @@ finally:
                 return await self._mirrors_preview(params)
             if operation == "mirrors.apply":
                 return await self._mirrors_apply(params)
+            if operation == "pip.status":
+                fields(params, set())
+                return await self._core_pip_status()
+            if operation == "pip.preview":
+                return await self._core_pip_preview(params)
+            if operation == "pip.apply":
+                return await self._core_pip_apply(params)
+            if operation == "pip.rollback":
+                return await self._core_pip_rollback(params)
             if operation == "auth.list":
                 fields(params, set())
                 return await self._auth_list()

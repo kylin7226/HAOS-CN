@@ -39,13 +39,13 @@
     'network.status', 'network.preview', 'network.apply', 'network.confirm',
     'official.versions', 'repair.status', 'repair.check', 'repair.apply',
     'images.list', 'images.preview', 'images.clean', 'journal.status', 'journal.preview', 'journal.clean',
-    'mirrors.status', 'mirrors.preview', 'mirrors.apply', 'auth.list', 'auth.reset', 'core.safe_restart',
+    'mirrors.status', 'mirrors.preview', 'mirrors.apply', 'pip.status', 'pip.preview', 'pip.apply', 'pip.rollback', 'auth.list', 'auth.reset', 'core.safe_restart',
     'store.list', 'store.add', 'store.remove', 'recorder.status', 'recorder.preview', 'recorder.apply',
     'time.sync', 'netcheck.run', 'supervisor.recover', 'ssh.purge_keys',
     'disk.scan', 'supervisor.channels', 'health.history', 'repair.history', 'jobs.status',
     'disk.prune', 'recorder.maintain', 'core.upgrade', 'supervisor.channel'
   ]);
-  const ASYNC_OPERATIONS = new Set(['config.apply', 'ha.action', 'container.adopt', 'container.action', 'container.rebuild', 'container.rollback', 'disk.clean', 'ota.check', 'ota.install', 'ota.url_install', 'backups.create', 'backups.restore', 'backups.remove', 'service.action', 'host.power', 'network.apply', 'official.versions', 'repair.status', 'repair.check', 'repair.apply', 'images.clean', 'journal.clean', 'mirrors.apply', 'auth.reset', 'core.safe_restart', 'store.add', 'store.remove', 'recorder.apply', 'time.sync', 'supervisor.recover', 'ssh.purge_keys', 'disk.prune', 'recorder.maintain', 'core.upgrade', 'supervisor.channel']);
+  const ASYNC_OPERATIONS = new Set(['config.apply', 'ha.action', 'container.adopt', 'container.action', 'container.rebuild', 'container.rollback', 'disk.clean', 'ota.check', 'ota.install', 'ota.url_install', 'backups.create', 'backups.restore', 'backups.remove', 'service.action', 'host.power', 'network.apply', 'official.versions', 'repair.status', 'repair.check', 'repair.apply', 'images.clean', 'journal.clean', 'mirrors.apply', 'pip.apply', 'pip.rollback', 'auth.reset', 'core.safe_restart', 'store.add', 'store.remove', 'recorder.apply', 'time.sync', 'supervisor.recover', 'ssh.purge_keys', 'disk.prune', 'recorder.maintain', 'core.upgrade', 'supervisor.channel']);
   const CORE_VERSION = /^[0-9]{4}\.(?:0|[1-9][0-9]?)\.(?:0|[1-9][0-9]{0,2})(?:b[0-9]{1,3})?$/;
   const UPGRADE_VERSION = /^[0-9]{4}\.(?:0|[1-9][0-9]?)\.(?:0|[1-9][0-9]{0,2})$/;
   const OTA_VERSION = /^(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.[1-9][0-9]{0,5}$/;
@@ -63,7 +63,8 @@
     'official.versions': '读取官方版本', 'repair.status': '读取官方修复建议', 'repair.check': 'Supervisor 健康检查', 'repair.apply': '应用官方修复建议',
     'images.list': '读取镜像清单', 'images.preview': '检查镜像清理', 'images.clean': '清理镜像', 'journal.status': '读取系统日志用量',
     'journal.preview': '检查系统日志清理', 'journal.clean': '清理系统日志', 'mirrors.status': '读取镜像源状态', 'mirrors.preview': '检查换源变更',
-    'mirrors.apply': '应用镜像源', 'auth.list': '读取 Home Assistant 用户', 'auth.reset': '重置 Home Assistant 密码', 'core.safe_restart': 'Core 安全模式重启',
+    'mirrors.apply': '应用镜像源', 'pip.status': '读取 Core pip 源状态', 'pip.preview': '检查 Core pip 源变更',
+    'pip.apply': '应用 Core pip 源', 'pip.rollback': '回滚 Core pip 源', 'auth.list': '读取 Home Assistant 用户', 'auth.reset': '重置 Home Assistant 密码', 'core.safe_restart': 'Core 安全模式重启',
     'store.list': '读取加载项仓库', 'store.add': '添加加载项仓库', 'store.remove': '删除加载项仓库', 'recorder.status': '读取历史数据保留天数',
     'recorder.preview': '检查历史数据保留天数变更', 'recorder.apply': '修改历史数据保留天数', 'time.sync': '同步时间', 'netcheck.run': '运行网络检查',
     'supervisor.recover': 'Supervisor 启动修复', 'ssh.purge_keys': '清空全部 SSH 公钥', 'supervisor.channels': '读取更新通道',
@@ -1833,7 +1834,7 @@
       root.append(p, networkPanel(), configEditor(keys)); return;
     }
     p.append(parameterTable(keys)); root.append(p, configEditor(keys));
-    if (group === '服务与环境') root.append(mirrorsPanel(), timeNetPanel());
+    if (group === '服务与环境') root.append(mirrorsPanel(), pipPanel(), timeNetPanel());
   }
 
   function mirrorsPanel() {
@@ -1895,6 +1896,90 @@
     }
     editor.addEventListener('input', invalidate);
     editorWrap.append(field('镜像源列表（每行一个 https 根地址）', editor), append(node('div', 'actions'), apply), output, execution);
+    append(p, append(node('div', 'toolbar'), loadButton), summary, reason, editorWrap);
+    sync(); if (allowed()) load();
+    return p;
+  }
+
+  function pipPanel() {
+    const p = panel('Core pip 源（PyPI 镜像）');
+    const summary = node('div'); const output = node('div'); const execution = node('div');
+    const editorWrap = node('div'); const reason = note('尚未读取 Core pip 源状态。');
+    let snapshot = null; let busy = false;
+    const allowed = () => !!S.csrf && S.authenticated && !S.stateError;
+    const url = input('text', '', 240); url.autocomplete = 'off'; url.spellcheck = false;
+    url.placeholder = 'https://pypi.tuna.tsinghua.edu.cn/simple';
+    url.setAttribute('aria-label', 'PyPI index-url，公网 https 地址');
+    const validInput = () => /^https:\/\/\S+$/.test(url.value.trim());
+    const preset = button('填入清华大学源', () => {
+      url.value = text(snapshot?.preset, 'https://pypi.tuna.tsinghua.edu.cn/simple'); sync();
+    }, 'small-button');
+    function invalidate() { output.replaceChildren(); sync(); }
+    const apply = button('预览并应用', async () => {
+      if (busy || !allowed() || !validInput() || snapshot?.available !== true || snapshot?.writable !== true) return;
+      busy = true; sync();
+      try {
+        const result = await runAt(output, 'pip.preview', { index_url: url.value.trim() }, '检查 Core pip 源变更');
+        if (!result || result.ok !== true || !validToken(result.token) || typeof result.ttl !== 'number' || result.ttl <= 0) {
+          output.replaceChildren(note(text(result?.reason, '无法应用。'), 'warning')); return;
+        }
+        await runAt(execution, 'pip.apply', { token: result.token, confirm: true }, '应用 Core pip 源');
+        busy = false;
+        await load();
+      } finally { busy = false; sync(); }
+    }, 'primary', true);
+    const rollback = button('回滚上次修改', async () => {
+      if (busy || !allowed() || snapshot?.available !== true || snapshot?.rollback_available !== true) return;
+      busy = true; sync();
+      try {
+        await runAt(execution, 'pip.rollback', { confirm: true }, '回滚 Core pip 源');
+        busy = false;
+        await load();
+      } finally { busy = false; sync(); }
+    });
+    async function load() {
+      if (busy || !allowed()) return;
+      busy = true; sync();
+      summary.replaceChildren();
+      try {
+        const result = await action('pip.status', {}, 'Core pip 源状态');
+        snapshot = result?.ok === true ? result : null;
+        if (snapshot) {
+          const currentText = snapshot.available === true
+            ? (snapshot.current || (snapshot.current_hidden ? '已配置自定义/非受管地址（已隐藏）' : (snapshot.current_configured ? '已配置（已隐藏）' : '（未配置 index-url）')))
+            : `N/A · ${text(snapshot.reason, 'Core 容器不可用')}`;
+          const syncText = snapshot.managed === true ? (snapshot.in_sync === true ? '已一致' : '待对账 / 与持久目标不一致') : '未启用';
+          summary.replaceChildren(kv([
+            ['Core 容器 /etc/pip.conf', currentText],
+            ['管理器持久目标', snapshot.desired || '（未启用持久固定）'],
+            ['持久目标状态', syncText],
+            ['清华大学源预设', snapshot.preset || 'N/A'],
+            ['上次应用', snapshot.last_applied || '（无）'],
+            ['可回滚到', snapshot.rollback_available === true
+              ? (snapshot.previous || (snapshot.previous_hidden ? '移除 index-url（原值未保存）' : '（无 index-url）'))
+              : '（无历史记录）']
+          ]));
+          if (snapshot.available === true && !url.value) url.value = snapshot.current || snapshot.desired || snapshot.preset || '';
+        } else { summary.replaceChildren(resultBlock(result)); }
+      } catch (error) { snapshot = null; summary.replaceChildren(note(error.message, 'danger')); }
+      finally { busy = false; sync(); }
+    }
+    const loadButton = button('读取 Core pip 源状态', load);
+    function sync() {
+      const available = snapshot?.ok === true && snapshot.available === true && snapshot.writable === true;
+      loadButton.disabled = busy || !allowed();
+      preset.disabled = busy || !allowed();
+      editorWrap.hidden = !available;
+      apply.disabled = busy || !allowed() || !available || !validInput();
+      rollback.disabled = busy || !allowed() || !available || snapshot?.rollback_available !== true;
+      if (!allowed()) reason.textContent = '请先登录独立管理器并确保会话与 CSRF 有效。';
+      else if (!snapshot) reason.textContent = '尚未读取状态或状态读取失败；修改入口保持禁用。';
+      else if (!available) reason.textContent = text(snapshot.reason, 'Core 容器不可用；修改入口保持禁用。');
+      else if (!validInput()) reason.textContent = '请输入公网 https PyPI index-url，例如 https://pypi.tuna.tsinghua.edu.cn/simple；不接受账号、查询参数或片段。';
+      else reason.textContent = text(snapshot.reason, '写入 Core 容器内 /etc/pip.conf，并持久化目标用于容器重建/升级后自动恢复。');
+    }
+    url.addEventListener('input', invalidate);
+    editorWrap.append(field('PyPI index-url（公网 https）', url), append(node('div', 'actions'), preset, apply, rollback), output, execution);
     append(p, append(node('div', 'toolbar'), loadButton), summary, reason, editorWrap);
     sync(); if (allowed()) load();
     return p;

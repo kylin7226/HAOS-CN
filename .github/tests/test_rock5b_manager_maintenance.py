@@ -509,6 +509,25 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(loop, return_exceptions=True)
         self.assertEqual((await self.call("health.history"))["total"], 2)
 
+    async def test_broker_core_pip_loop_survives_errors_and_cancels_cleanly(self):
+        self.assertTrue({"pip.status", "pip.preview"} <= SYNC_OPERATIONS)
+        self.assertTrue({"pip.status", "pip.preview", "pip.apply", "pip.rollback"} <= OPERATIONS)
+        self.assertFalse({"pip.apply", "pip.rollback"} & SYNC_OPERATIONS)
+        broker = Broker(self.base, os.geteuid(), self.ops, fixture=True)
+        self.ops.reconcile_core_pip = AsyncMock(side_effect=[RuntimeError("core restarting"), {"ok": True}])
+        with patch.object(Broker, "PIP_RECONCILE_START_DELAY", 0), patch.object(Broker, "PIP_RECONCILE_INTERVAL", 0.01):
+            loop = asyncio.create_task(broker._core_pip_loop())
+            try:
+                for _ in range(100):
+                    if self.ops.reconcile_core_pip.await_count >= 2:
+                        break
+                    await asyncio.sleep(0.01)
+            finally:
+                loop.cancel()
+                await asyncio.gather(loop, return_exceptions=True)
+        self.assertGreaterEqual(self.ops.reconcile_core_pip.await_count, 2)
+        self.assertTrue(loop.cancelled())
+
     async def test_health_sample_fixture_shape_and_tasks_budget(self):
         sample = await self.ops.health_sample({})
         self.assertEqual(sample["status"], "ok")

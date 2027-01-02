@@ -1,6 +1,7 @@
 """Isolated operation fixtures: no board, Docker daemon, HA token or host writes."""
 import asyncio
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -2188,6 +2189,83 @@ assert.equal(sidebar.attrs['aria-hidden'], undefined);
 assert.equal(toggle.attrs['aria-expanded'], 'false');
 """)
 
+    def test_pip_panel_status_preview_apply_and_rollback_flow(self):
+        self.run_node(r"""
+const fs = require('node:fs');
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+const target = 'https://pypi.tuna.tsinghua.edu.cn/simple';
+const S = {authenticated: true, csrf: 'csrf', demo: false, stateError: ''};
+const calls = [];
+let statusCalls = 0;
+const initial = {ok: true, available: true, writable: true, current: null, current_configured: false,
+  current_hidden: false, desired: null, managed: false, in_sync: false, preset: target,
+  rollback_available: false, last_applied: null, previous: null, previous_hidden: false,
+  reason: '写入 Core 容器内 /etc/pip.conf'};
+const afterApply = {...initial, current: target, current_configured: true, desired: target,
+  managed: true, in_sync: true, rollback_available: true, last_applied: target};
+const afterRollback = {...initial, rollback_available: false};
+const node = (tag, cls, value) => ({tag, cls, value, textContent: value, children: [], hidden: false,
+  append(...items) { this.children.push(...items); return this; },
+  replaceChildren(...items) { this.children = [...items]; return this; },
+  addEventListener(type, handler) { this.listener = handler; }, setAttribute() {}});
+const button = (label, handler, cls, disabled) => ({tag: 'button', label, handler, cls, disabled: !!disabled});
+const panel = (title) => ({tag: 'section', title, children: [], append(...items) { this.children.push(...items); return this; }});
+const input = (type, value, max) => Object.assign(node('input'), {type, value, maxLength: max});
+const field = (label, control) => ({tag: 'div', label, control});
+const kv = (rows) => ({tag: 'kv', rows});
+const note = (value, kind) => ({tag: 'note', text: value, kind});
+const append = (parent, ...items) => { parent.append(...items); return parent; };
+const context = {
+  S, node, button, panel, input, field, kv, note, append,
+  text: (value, fallback = '') => (value === null || value === undefined || value === '' ? fallback : String(value)),
+  validToken: (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value),
+  resultBlock: (result) => ({tag: 'result', result}),
+  action: async (operation) => { calls.push({operation}); statusCalls += 1;
+    return statusCalls === 1 ? initial : statusCalls === 2 ? afterApply : afterRollback; },
+  runAt: async (destination, operation, params, title) => { calls.push({operation, params, title});
+    if (operation === 'pip.preview') return {ok: true, token: 'preview-token-123', ttl: 300};
+    if (operation === 'pip.apply') return {ok: true};
+    if (operation === 'pip.rollback') return {ok: true};
+    return null; }
+};
+vm.createContext(context);
+vm.runInContext(source.slice(source.indexOf('  function pipPanel()'), source.indexOf('  function timeNetPanel()')), context);
+(async () => {
+  const p = context.pipPanel();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(statusCalls, 1);
+  const toolbar = p.children.find((item) => item.tag === 'div' && item.cls === 'toolbar');
+  const editorWrap = p.children[p.children.length - 1];
+  const [urlField, actions] = editorWrap.children;
+  const [preset, apply, rollback] = actions.children;
+  const url = urlField.control;
+  assert.equal(url.value, target);
+  assert.equal(apply.disabled, false);
+  assert.equal(rollback.disabled, true);
+  url.value = 'http://insecure.invalid/simple';
+  url.listener();
+  assert.equal(apply.disabled, true);
+  preset.handler();
+  assert.equal(url.value, target);
+  assert.equal(apply.disabled, false);
+  await apply.handler();
+  assert.deepEqual(calls.filter((item) => ['pip.preview', 'pip.apply', 'pip.rollback'].includes(item.operation)).map((item) => item.operation),
+    ['pip.preview', 'pip.apply']);
+  const applied = calls.find((item) => item.operation === 'pip.apply');
+  assert.equal(applied.params.token, 'preview-token-123');
+  assert.equal(applied.params.confirm, true);
+  assert.equal(statusCalls, 2);
+  assert.equal(rollback.disabled, false);
+  await rollback.handler();
+  const rolled = calls.find((item) => item.operation === 'pip.rollback');
+  assert.equal(rolled.params.confirm, true);
+  assert.equal(statusCalls, 3);
+  assert.equal(rollback.disabled, true);
+})().catch((error) => { console.error(error); process.exit(1); });
+""")
+
     def test_companion_operations_registered_in_frontend_contracts(self):
         from haos_manager.broker import OPERATIONS as BROKER_OPERATIONS
         app = (ROOT / "buildroot-external/package/haos-rock5b-manager/assets/app.js").read_text(encoding="utf-8")
@@ -2198,10 +2276,11 @@ assert.equal(toggle.attrs['aria-expanded'], 'false');
             return set(re.findall(r"'([a-z][a-z._]*)'", match.group(1)))
 
         operations, asynchronous = frontend_set("OPERATIONS"), frontend_set("ASYNC_OPERATIONS")
-        mutations = {"images.clean", "journal.clean", "mirrors.apply", "auth.reset", "core.safe_restart",
-                     "store.add", "store.remove", "recorder.apply", "time.sync", "supervisor.recover"}
+        mutations = {"images.clean", "journal.clean", "mirrors.apply", "pip.apply", "pip.rollback", "auth.reset",
+                     "core.safe_restart", "store.add", "store.remove", "recorder.apply", "time.sync", "supervisor.recover"}
         reads = {"images.list", "images.preview", "journal.status", "journal.preview", "mirrors.status",
-                 "mirrors.preview", "auth.list", "store.list", "recorder.status", "recorder.preview", "netcheck.run"}
+                 "mirrors.preview", "pip.status", "pip.preview", "auth.list", "store.list", "recorder.status",
+                 "recorder.preview", "netcheck.run"}
         companion = mutations | reads
         self.assertTrue(companion <= BROKER_OPERATIONS)
         self.assertTrue(companion <= operations)
@@ -2209,9 +2288,9 @@ assert.equal(toggle.attrs['aria-expanded'], 'false');
         self.assertTrue(mutations <= asynchronous)
         self.assertFalse(reads & asynchronous)
         for marker in ("function imagesCleanupPanel()", "function journalPanel()", "function mirrorsPanel()",
-                       "function timeNetPanel()", "function storePanel()", "function authPanel()",
+                       "function pipPanel()", "function timeNetPanel()", "function storePanel()", "function authPanel()",
                        "function recorderPanel()", "imagesCleanupPanel(), journalPanel()",
-                       "mirrorsPanel(), timeNetPanel()", "storePanel(), authPanel(), recorderPanel()",
+                       "mirrorsPanel(), pipPanel(), timeNetPanel()", "storePanel(), authPanel(), recorderPanel()",
                        "'core.safe_restart'", "'supervisor.recover'"):
             self.assertIn(marker, app)
         self.assertNotIn("切换门禁", app)
@@ -2457,6 +2536,82 @@ class CompanionCapabilityTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((await self.call("mirrors.preview", mirrors=[url]))["ok"])
         self.assertFalse((await self.call("mirrors.preview", mirrors=[]))["ok"])
 
+    async def test_core_pip_fixture_flow_reconcile_and_rollback(self):
+        target = "https://pypi.tuna.tsinghua.edu.cn/simple"
+        alternate = "https://mirrors.aliyun.com/pypi/simple"
+        status = await self.call("pip.status")
+        self.assertTrue(status["ok"], status)
+        self.assertTrue(status["available"])
+        self.assertIsNone(status["current"])
+        self.assertEqual(status["preset"], target)
+        self.assertFalse(status["managed"])
+        self.assertFalse(status["rollback_available"])
+        for url in ("http://pypi.tuna.tsinghua.edu.cn/simple", "https://user:pass@pypi.tuna.tsinghua.edu.cn/simple",
+                    "https://127.0.0.1/simple", "https://192.168.1.2/simple", "https://pypi.org/simple?x=1",
+                    "https://pypi.org/simple#frag", "https://pypi.org/simple/../x", "https://localhost/simple",
+                    "https://pypi.org/simple\n[global]"):
+            self.assertFalse((await self.call("pip.preview", index_url=url))["ok"], url)
+        preview = await self.call("pip.preview", index_url=target + "/")
+        self.assertTrue(preview["ok"], preview)
+        self.assertEqual(preview["target"], target)
+        self.assertTrue(preview["changed"])
+        self.assertFalse((await self.call("pip.apply", token=preview["token"], confirm=False))["ok"])
+        preview = await self.call("pip.preview", index_url=target)
+        applied = await self.call("pip.apply", token=preview["token"], confirm=True)
+        self.assertTrue(applied["ok"], applied)
+        self.assertEqual(applied["current"], target)
+        self.assertEqual(applied["desired"], target)
+        self.assertTrue(applied["in_sync"])
+        self.assertTrue(applied["rollback_available"])
+        self.assertIn("index-url = " + target, self.ops._fixture_pip_conf)
+        self.assertIn("disable-pip-version-check = true", self.ops._fixture_pip_conf)
+        self.assertIn("prefer-binary = true", self.ops._fixture_pip_conf)
+        replay = await self.call("pip.apply", token=preview["token"], confirm=True)
+        self.assertFalse(replay["ok"])
+
+        # Core container recreation loses /etc/pip.conf changes; the reconciler restores the persistent target.
+        self.ops._fixture_pip_conf = ("[global]\ndisable-pip-version-check = true\n"
+                                      "no-cache-dir = false\nprefer-binary = true\n")
+        after_recreate = await self.call("pip.status")
+        self.assertFalse(after_recreate["in_sync"])
+        reconciled = await self.ops.reconcile_core_pip()
+        self.assertTrue(reconciled["ok"], reconciled)
+        self.assertTrue(reconciled["changed"])
+        self.assertIn("index-url = " + target, self.ops._fixture_pip_conf)
+        self.assertFalse((await self.ops.reconcile_core_pip())["changed"])
+
+        preview = await self.call("pip.preview", index_url=alternate)
+        applied = await self.call("pip.apply", token=preview["token"], confirm=True)
+        self.assertTrue(applied["ok"], applied)
+        self.assertEqual(applied["current"], alternate)
+        self.assertEqual(applied["previous"], target)
+        rolled = await self.call("pip.rollback", confirm=True)
+        self.assertTrue(rolled["ok"], rolled)
+        self.assertTrue(rolled["rolled_back"])
+        self.assertEqual(rolled["current"], target)
+        self.assertEqual(rolled["desired"], target)
+        self.assertFalse(rolled["rollback_available"])
+        self.assertIn("index-url = " + target, self.ops._fixture_pip_conf)
+        self.assertFalse((await self.call("pip.rollback", confirm=True))["ok"])
+
+        preview = await self.call("pip.preview", index_url=None)
+        self.assertTrue(preview["ok"], preview)
+        self.assertIsNone(preview["target"])
+        removed = await self.call("pip.apply", token=preview["token"], confirm=True)
+        self.assertTrue(removed["ok"], removed)
+        self.assertIsNone(removed["current"])
+        self.assertIsNone(removed["desired"])
+        self.assertNotIn("index-url", self.ops._fixture_pip_conf)
+        self.assertIn("disable-pip-version-check = true", self.ops._fixture_pip_conf)
+
+        self.ops._pip_save_state(target, None)
+        await self.call("demo.scenario", name="docker-offline")
+        offline = await self.call("pip.status")
+        self.assertTrue(offline["ok"])
+        self.assertFalse(offline["available"])
+        self.assertFalse((await self.call("pip.preview", index_url=target))["ok"])
+        self.assertFalse((await self.ops.reconcile_core_pip())["ok"])
+
     async def test_auth_list_reset_never_echoes_password(self):
         listing = await self.call("auth.list")
         self.assertTrue(listing["ok"])
@@ -2620,6 +2775,174 @@ class CompanionProductionTests(unittest.IsolatedAsyncioTestCase):
         preview = await self.call("mirrors.preview", mirrors=["https://new.example.invalid"])
         self.assertFalse(preview["ok"])
         self.assertTrue(preview.get("readonly"))
+
+    async def test_core_pip_apply_persists_readback_rollback_and_reconciles(self):
+        state = self.base / "prod"
+        state.mkdir(mode=0o700)
+        state.chmod(0o700)
+        self.ops.store._check = lambda: None
+        target = "https://pypi.tuna.tsinghua.edu.cn/simple"
+        r0 = hashlib.sha256(b"base-pip-conf").hexdigest()
+        r1 = hashlib.sha256(b"tuna-pip-conf").hexdigest()
+        container = {"index_url": None, "revision": r0}
+        calls = []
+
+        async def pip(identity, arguments):
+            self.assertEqual(identity, MANAGED_ID)
+            calls.append(list(arguments))
+            action = arguments[0]
+            if action == "status":
+                return {"ok": True, "duplicates": 1 if container["index_url"] else 0, **container}
+            if action == "set":
+                self.assertEqual(arguments[1], container["revision"])
+                self.assertEqual(arguments[2], target)
+                container.update(index_url=target, revision=r1)
+                return {"ok": True, "duplicates": 1, **container}
+            if action == "remove":
+                self.assertEqual(arguments[1], container["revision"])
+                container.update(index_url=None, revision=r0)
+                return {"ok": True, "duplicates": 0, **container}
+            raise AssertionError(arguments)
+
+        self.ops._core_container = AsyncMock(return_value=MANAGED_ID)
+        self.ops._docker_pip = pip
+        status = await self.call("pip.status")
+        self.assertTrue(status["ok"], status)
+        self.assertTrue(status["available"])
+        self.assertIsNone(status["current"])
+        preview = await self.call("pip.preview", index_url=target)
+        self.assertTrue(preview["ok"], preview)
+        self.assertTrue(preview["changed"])
+        applied = await self.call("pip.apply", token=preview["token"], confirm=True)
+        self.assertTrue(applied["ok"], applied)
+        self.assertEqual(applied["current"], target)
+        self.assertEqual(applied["desired"], target)
+        self.assertTrue(applied["in_sync"])
+        self.assertTrue(applied["rollback_available"])
+        self.assertEqual(container["index_url"], target)
+        self.assertTrue((state / "core-pip.json").exists())
+        self.assertEqual(calls[-1], ["set", r0, target])
+
+        # Simulate Core container recreation: /etc/pip.conf loses the setting; reconciliation restores it.
+        container.update(index_url=None, revision=r0)
+        reconciled = await self.ops.reconcile_core_pip()
+        self.assertTrue(reconciled["ok"], reconciled)
+        self.assertTrue(reconciled["changed"])
+        self.assertEqual(container["index_url"], target)
+        self.assertEqual(calls[-1], ["set", r0, target])
+        self.assertFalse((await self.ops.reconcile_core_pip())["changed"])
+
+        rolled = await self.call("pip.rollback", confirm=True)
+        self.assertTrue(rolled["ok"], rolled)
+        self.assertTrue(rolled["rolled_back"])
+        self.assertIsNone(rolled["current"])
+        self.assertIsNone(rolled["desired"])
+        self.assertFalse(rolled["rollback_available"])
+        self.assertIsNone(container["index_url"])
+        self.assertEqual(calls[-1], ["remove", r1])
+
+    async def test_core_pip_apply_rejects_stale_preview_and_reports_script_rollback(self):
+        state = self.base / "prod"
+        state.mkdir(mode=0o700)
+        state.chmod(0o700)
+        self.ops.store._check = lambda: None
+        target = "https://pypi.tuna.tsinghua.edu.cn/simple"
+        r0 = hashlib.sha256(b"base-pip-conf").hexdigest()
+        r9 = hashlib.sha256(b"changed-pip-conf").hexdigest()
+        container = {"index_url": None, "revision": r0}
+        calls = []
+
+        async def pip(identity, arguments):
+            calls.append(list(arguments))
+            if arguments[0] == "status":
+                return {"ok": True, "duplicates": 0, **container}
+            if arguments[0] == "set":
+                return {"ok": False, "reason": "readback", "rolled_back": True}
+            raise AssertionError(arguments)
+
+        self.ops._core_container = AsyncMock(return_value=MANAGED_ID)
+        self.ops._docker_pip = pip
+        preview = await self.call("pip.preview", index_url=target)
+        container["revision"] = r9
+        stale = await self.call("pip.apply", token=preview["token"], confirm=True)
+        self.assertFalse(stale["ok"])
+        self.assertFalse(stale["rolled_back"])
+        self.assertIn("已变化", stale["reason"])
+        self.assertFalse(any(call[0] == "set" for call in calls))
+
+        preview = await self.call("pip.preview", index_url=target)
+        failed = await self.call("pip.apply", token=preview["token"], confirm=True)
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed["rolled_back"])
+        self.assertFalse((state / "core-pip.json").exists())
+
+    async def test_core_pip_state_save_failure_restores_container(self):
+        state = self.base / "prod"
+        state.mkdir(mode=0o700)
+        state.chmod(0o700)
+        self.ops.store._check = lambda: None
+        target = "https://pypi.tuna.tsinghua.edu.cn/simple"
+        r0 = hashlib.sha256(b"base-pip-conf").hexdigest()
+        r1 = hashlib.sha256(b"tuna-pip-conf").hexdigest()
+        container = {"index_url": None, "revision": r0}
+        calls = []
+
+        async def pip(identity, arguments):
+            calls.append(list(arguments))
+            if arguments[0] == "status":
+                return {"ok": True, "duplicates": 1 if container["index_url"] else 0, **container}
+            if arguments[0] == "set":
+                container.update(index_url=arguments[2], revision=r1)
+                return {"ok": True, "duplicates": 1, **container}
+            if arguments[0] == "remove":
+                container.update(index_url=None, revision=r0)
+                return {"ok": True, "duplicates": 0, **container}
+            raise AssertionError(arguments)
+
+        self.ops._core_container = AsyncMock(return_value=MANAGED_ID)
+        self.ops._docker_pip = pip
+        preview = await self.call("pip.preview", index_url=target)
+        with patch.object(self.ops, "_pip_save_state", side_effect=Rejected("state write failed")):
+            failed = await self.call("pip.apply", token=preview["token"], confirm=True)
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed["rolled_back"])
+        self.assertIsNone(container["index_url"])
+        self.assertEqual(calls[-1], ["remove", r1])
+
+    async def test_core_pip_script_preserves_keys_and_detects_revision_change(self):
+        directory = self.base / "pip-script"
+        directory.mkdir()
+        conf = directory / "pip.conf"
+        original = ("[global]\ndisable-pip-version-check = true\nno-cache-dir = false\n"
+                    "prefer-binary = true\n")
+        conf.write_text(original, encoding="utf-8")
+        script = Operations.CORE_PIP_SCRIPT.replace('PATH = "/etc/pip.conf"', f'PATH = "{conf}"')
+        script = script.replace('dir="/etc"', f'dir="{directory}"')
+        self.assertNotIn("shell", script.lower())
+        self.assertNotIn("subprocess", script)
+
+        def run(*arguments):
+            proc = subprocess.run([sys.executable, "-c", script, *arguments],
+                                  capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return json.loads(proc.stdout)
+
+        target = "https://pypi.tuna.tsinghua.edu.cn/simple"
+        status = run("status")
+        self.assertIsNone(status["index_url"])
+        applied = run("set", status["revision"], target)
+        self.assertTrue(applied["ok"], applied)
+        content = conf.read_text(encoding="utf-8")
+        self.assertIn("index-url = " + target, content)
+        self.assertIn("disable-pip-version-check = true", content)
+        self.assertIn("prefer-binary = true", content)
+        stale = run("set", status["revision"], "https://pypi.org/simple")
+        self.assertFalse(stale["ok"])
+        self.assertEqual(stale["reason"], "changed")
+        current = run("status")
+        removed = run("remove", current["revision"])
+        self.assertTrue(removed["ok"], removed)
+        self.assertEqual(conf.read_text(encoding="utf-8"), original)
 
     async def test_auth_reset_production_argv_and_readback(self):
         secret = "prod-secret-password-456"

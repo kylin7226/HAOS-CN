@@ -104,7 +104,7 @@
 1. **系统信息**：显示接口返回与组件存在证据，并明确「不代表 GPU 渲染、NPU 推理、媒体或 OTA 已实测通过」。
 2. **基础参数**：选择「主机名 / 时区 / NTP」，当前值与持久化 overlay 路径一并显示。填新值后点「保存」，后端校验可写并回读持久化值，失败恢复旧值。主机名不修改 `/etc/hosts`，常驻服务可能保留旧名；时区改变仅新进程生效。
 3. **网络**：见 1.4。按钮为「读取网络配置」→「应用」，新连接可达后点「确认」。
-4. **服务与环境**：仅固定服务字段，禁止全局环境注入、任意 unit、`LD_PRELOAD`、`PYTHONPATH`，敏感值遮蔽。镜像源面板先「读取镜像源状态」，填公网 https 根地址后点「应用」；写入 `/mnt/overlay/etc/docker/daemon.json` 绑定挂载并热加载，失败回滚。「同步时间」重启时间同步服务；「网络检查」只探测默认网关、`resolv.conf` DNS 与 `daemon.json` 镜像源主机，不接受任意地址。
+4. **服务与环境**：仅固定服务字段，禁止全局环境注入、任意 unit、`LD_PRELOAD`、`PYTHONPATH`，敏感值遮蔽。镜像源面板先「读取镜像源状态」，填公网 https 根地址后点「应用」；写入 `/mnt/overlay/etc/docker/daemon.json` 绑定挂载并热加载，失败回滚。「Core pip 源」面板用于设置 Core 容器内 `/etc/pip.conf` 的 `index-url`：先「读取 Core pip 源状态」，可点「填入清华大学源」或输入其他公网 https PyPI 源，再「预览并应用」；保留原 `pip.conf` 的其他设置，写入后回读校验，失败由容器内脚本恢复原文件，并支持「回滚上次修改」。持久目标保存在 `/mnt/data/haos-manager/private/core-pip.json`，broker 会在 Core 容器重建/升级后自动重新应用（只管理 `index-url`，不覆盖 Supervisor 注入的 `PIP_EXTRA_INDEX_URL`）。「同步时间」重启时间同步服务；「网络检查」只探测默认网关、`resolv.conf` DNS 与 `daemon.json` 镜像源主机，不接受任意地址。
 5. **OS 更新**：见 1.5。「刷新」不触发远程检查；「检查更新」与「安装」分离提交；URL 安装仅接受明确提供的 `.raucb` URL 与 SHA256，校验后安装，不自动重启。
 
 ## 5. SSH 与 TTY（access）
