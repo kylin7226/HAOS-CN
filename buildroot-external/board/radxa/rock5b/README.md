@@ -1,11 +1,17 @@
 # Radxa Rock 5B (RK3588) 移植说明
 
-本文件是 Rock 5B 移植的总入口。板级移植代码位于分支 `rock5b-port`：在官方
+本文件是 Rock 5B 移植的总入口。板级移植代码位于分支 `rock5b-19`（18.5 历史源码在
+`rock5b-port`，19.x dev 线在 `rock5b-dev-19`）：在官方
 [home-assistant/operating-system](https://github.com/home-assistant/operating-system)
-之上叠加 `buildroot-external/`；独立宿主管理器外挂在 `rock5b-manager` 分支（当前分支
-同时包含两者）。其余文件（`scripts/`、`ota/`、`meta`、
+之上叠加 `buildroot-external/`；独立宿主管理器已纳入 `rock5b-19` 与 `rock5b-dev-19`
+分支。其余文件（`scripts/`、`ota/`、`meta`、
 Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里维护。
 
+> **19.0 stable 状态**：`rock5b-19` 分支以官方 `19.0`（`05a7eff`）为基线、内核
+> `6.18.71`、`ROCK5B_REVISION=1`、`ROCK5B_OTA_MIN_VERSION=19.0`，含宿主管理器。
+> 正式版 CI 构建、签名发布和板端验收尚待完成；18.5 设备因 OTA 主版本门控不能直接
+> 自动升级到 19.x，需刷机或经管理器 URL OTA 手动安装。
+>
 > **验证状态**：实机当前为 `rock5b-dev-19` 分支的 19.1 dev 镜像
 > `19.1.dev530461001220001`（A 槽，提交 `7857389`，CI `53046100122`，2027-01-01
 > 经管理器 URL OTA 安装并显式重启进入 A 槽，`BOOT_ORDER=A B`、A/B left 3/3 均 good；
@@ -440,8 +446,8 @@ A/B 槽位面板已在隔离演示浏览器检查渲染、刷新与门禁禁用�
 
 | 工作流 | 触发条件 | 作用 | 所需密钥 |
 |--------|----------|------|----------|
-| [`rock5b-kernel-verify`](../../../../.github/workflows/rock5b-kernel-verify.yml) | 推送到 `rock5b-port`、`dev`、`main`，且改动了板级目录、`rock5b_defconfig` 或该工作流 | 应用补丁、合并配置、检查符号，交叉编译 `Image`、设备树和全部模块 | 无 |
-| [`rock5b-image-build`](../../../../.github/workflows/rock5b-image-build.yml) | 推送到 `rock5b-port`，且改动了 `buildroot-external/**`、该工作流、`.github/scripts/**` 或 `.github/tests/**`；也可手动触发 | 完整的 Buildroot 构建，并发布到 GitHub Releases | 仅 `full` 阶段需要 |
+| [`rock5b-kernel-verify`](../../../../.github/workflows/rock5b-kernel-verify.yml) | 推送到 `rock5b-19`、`rock5b-dev-19`、`dev`、`main`，且改动了板级目录、`rock5b_defconfig` 或该工作流 | 应用补丁、合并配置、检查符号，交叉编译 `Image`、设备树和全部模块 | 无 |
+| [`rock5b-image-build`](../../../../.github/workflows/rock5b-image-build.yml) | 推送到 `rock5b-19`，且改动了 `buildroot-external/**`、该工作流、`.github/scripts/**` 或 `.github/tests/**`；也可手动触发 | 完整的 Buildroot 构建，并发布到 GitHub Releases | 仅 `full` 阶段需要 |
 | [`rock5b-manager-build`](../../../../.github/workflows/rock5b-manager-build.yml) | 推送到 `rock5b-manager`（同样的路径过滤），或手动触发 | 经本地 `workflow_call` 以 dev 通道、full 阶段调用 `rock5b-image-build`，构建含管理器外挂的镜像；只发 `rock5b-dev` prerelease 与日期历史标签，不占 stable 修订号、不改 OTA 索引 | 同 `full` 阶段 |
 
 ### 构建阶段
@@ -499,17 +505,19 @@ Buildroot（`5c344b37`）生成实际 Rock 5B 配置，验证正确目标/依赖
 
 | 通道 | 启用方式 | 上游版本 | 发布目标 |
 |------|----------|----------|----------|
-| dev | 默认 | 固定为 `18.5` | `rock5b-dev` 和一个历史版本 |
+| dev | 默认 | 固定为 `19.0` | `rock5b-dev` 和一个历史版本 |
 | stable | 提交信息带 `[release:stable]`，或由 `rock5b-stable-release` 调用 | 官方最新正式版，或 `[upstream:N.N[.N]]` 指定的版本 | `rock5b-stable` 和 `rock5b-<官方版本>-r<修订号>` |
 
 - stable 通道始终执行 `full` 阶段，并需要签名密钥。
-- stable 构建前，`sync-rock5b-upstream.py` 会把上游 `green_defconfig` 中的内核和
-  U-Boot 版号写入构建树里的 `rock5b_defconfig`（不回写本仓库）。如果上游换了内核
-  大版本（例如 6.18 换成 6.20），脚本会报错终止，此时需要先移植补丁系列。
+- stable 构建前，`sync-rock5b-upstream.py` 会把上游 `green_defconfig` 中的 U-Boot
+  版号写入构建树里的 `rock5b_defconfig`（不回写本仓库）；内核只在同系列且上游版号
+  更高时跟进，否则保留板级已验证的 `6.18.71`。如果上游换了内核大版本（例如 6.18
+  换成 6.20），脚本会报错终止，此时需要先移植补丁系列。
 - `rock5b-stable-release` 每 6 小时运行一次（定时任务只在默认分支 `dev` 上生效，
-  所以 `dev` 分支上保留了这份工作流的副本），调用 `rock5b-port` 上的构建工作流。
+  所以 `dev` 分支上保留了这份工作流的副本），调用 `rock5b-19` 上的构建工作流。
   如果 `rock5b-<官方版本>-r<修订号>` 已包含全部五个文件，则跳过构建。
-  同一官方基线发布修正时，先在本分支 `meta` 中递增 `ROCK5B_REVISION`；CI 不根据运行次数自动升号。
+  每个新的官方版本都从 `ROCK5B_REVISION=1` 起号；同一官方基线发布修正时，先在本分支
+  `meta` 中递增 `ROCK5B_REVISION`；CI 不根据运行次数自动升号。
   定时入口保持原样，不需要改默认分支或迁移到 `dev` 开发。
 
 构建树的组装方式：克隆官方仓库的对应标签，初始化 Buildroot 子模块，把本仓库的

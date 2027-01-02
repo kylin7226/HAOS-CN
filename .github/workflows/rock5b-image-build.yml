@@ -16,7 +16,7 @@ on:
           - kernel
           - full
       upstream_ref:
-        description: 'Upstream ref (empty = latest stable for stable channel, 18.5 for dev)'
+        description: 'Upstream ref (empty = latest stable for stable channel, 19.0 for dev)'
         required: false
         type: string
       channel:
@@ -44,7 +44,7 @@ on:
       RAUC_PRIVATE_KEY:
         required: true
   push:
-    branches: [rock5b-port]
+    branches: [rock5b-19]
     paths:
       - 'buildroot-external/**'
       - '.github/workflows/rock5b-image-build.yml'
@@ -117,7 +117,7 @@ jobs:
                 UPSTREAM_REF="${BASH_REMATCH[1]}"
               fi
               ;;
-            dev) UPSTREAM_REF="${UPSTREAM_REF:-18.5}" ;;
+            dev) UPSTREAM_REF="${UPSTREAM_REF:-19.0}" ;;
             *) echo '::error::Unknown release channel'; exit 1 ;;
           esac
           case "${STAGE}" in

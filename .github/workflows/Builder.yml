@@ -18,7 +18,7 @@ on:
 #    types: [started]
 
 env:
-  UPSTREAM_REF: '18.5'
+  UPSTREAM_REF: '19.0'
 
 jobs:
   prepare:

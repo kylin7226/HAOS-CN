@@ -28,7 +28,7 @@ name: Rock 5B kernel verify
 
 on:
   push:
-    branches: [rock5b-port, rock5b-dev-19, dev, main]
+    branches: [rock5b-19, rock5b-dev-19, dev, main]
     paths:
       - 'buildroot-external/board/radxa/rock5b/**'
       - 'buildroot-external/configs/rock5b_defconfig'
@@ -46,7 +46,7 @@ env:
   ARCH: arm64
   CROSS_COMPILE: aarch64-linux-gnu-
   KVER: "6.18.71"
-  UPSTREAM_REF: 'dev'
+  UPSTREAM_REF: '19.0'
 
 jobs:
   verify:

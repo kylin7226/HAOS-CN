@@ -264,7 +264,7 @@ class StableBuildTests(unittest.TestCase):
             env["INPUT_CHANNEL"] = "dev"
             result = run("bash", "-c", script, env=env, cwd=ROOT)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("upstream_ref=18.5\n", output.read_text())
+            self.assertIn("upstream_ref=19.0\n", output.read_text())
             self.assertIn("build=true\n", output.read_text())
             for channel, stage, ref in (("invalid", "full", "18.5"), ("dev", "invalid", "18.5"),
                                          ("dev", "full", "18.5\nchannel=stable")):
@@ -351,19 +351,25 @@ class StableBuildTests(unittest.TestCase):
 
     def test_sync_pinned_kernel_and_uboot_without_overwriting_board_features(self):
         original = (ROOT / "buildroot-external/configs/rock5b_defconfig").read_text()
-        upstream = original.replace('VALUE="6.18.71"', 'VALUE="6.18.59"').replace(
-            'VALUE="2026.04"', 'VALUE="2026.07"')
+        cases = (
+            (original.replace('VALUE="6.18.71"', 'VALUE="6.18.59"'), 'VALUE="6.18.71"'),
+            (original.replace('VALUE="6.18.71"', 'VALUE="6.18.72"'), 'VALUE="6.18.72"'),
+        )
         with tempfile.TemporaryDirectory() as tmp:
             tree = Path(tmp)
             board = tree / "buildroot-external/configs/rock5b_defconfig"
             board.parent.mkdir(parents=True)
-            board.write_text(original)
-            with patch.object(synchronizer.subprocess, "run", return_value=
-                              subprocess.CompletedProcess([], 0, stdout=upstream)):
-                synchronizer.synchronize(tree)
-            self.assertEqual(board.read_text(), upstream)
-            self.assertIn('BR2_TARGET_UBOOT_BOARD_DEFCONFIG="rock5b-rk3588"', board.read_text())
-            self.assertIn("BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF=y", board.read_text())
+            for upstream, kernel in cases:
+                upstream = upstream.replace('VALUE="2026.04"', 'VALUE="2026.07"')
+                expected = original.replace('VALUE="6.18.71"', kernel).replace(
+                    'VALUE="2026.04"', 'VALUE="2026.07"')
+                board.write_text(original)
+                with patch.object(synchronizer.subprocess, "run", return_value=
+                                  subprocess.CompletedProcess([], 0, stdout=upstream)):
+                    synchronizer.synchronize(tree)
+                self.assertEqual(board.read_text(), expected)
+                self.assertIn('BR2_TARGET_UBOOT_BOARD_DEFCONFIG="rock5b-rk3588"', board.read_text())
+                self.assertIn("BR2_PACKAGE_LINUX_FIRMWARE_ARM_MALI_CSF=y", board.read_text())
 
     def test_kernel_series_change_or_missing_pin_fails_without_writing(self):
         original = (ROOT / "buildroot-external/configs/rock5b_defconfig").read_text()
@@ -394,8 +400,8 @@ class StableBuildTests(unittest.TestCase):
         self.assertIn("Upstream release tag moved", workflow)
         scheduler = (ROOT / ".github/workflows/rock5b-stable-release.yml").read_text()
         self.assertIn("cron: '23 */6 * * *'", scheduler)
-        self.assertIn("rock5b-image-build.yml@rock5b-port", scheduler)
-        self.assertIn("overlay_ref: rock5b-port", scheduler)
+        self.assertIn("rock5b-image-build.yml@rock5b-19", scheduler)
+        self.assertIn("overlay_ref: rock5b-19", scheduler)
         self.assertIn("channel: stable", scheduler)
 
 

@@ -4,6 +4,11 @@
 必须遵守的规则、改完如何验证，以及已经踩过的坑。技术细节不在这里展开，见
 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
+- 2027-01-02 起 stable 线切到新分支 `rock5b-19`：以官方 HAOS `19.0` 为上游基线、内核
+  保持已验证的 `6.18.71`、`ROCK5B_REVISION=1`、`ROCK5B_OTA_MIN_VERSION=19.0`；每个新
+  官方版本都从 `r1` 重新起号。该分支的 19.0 正式版 CI 构建与板端验收尚待完成，以下
+  dev 与 18.5 实机记录仍是既往验证依据，构建与发布结果以对应 CI 为准。
+
 - 本文件最后核对：2027-01-01，实机为 `rock5b-dev-19` 分支的 19.1 dev 镜像
   `19.1.dev530461001220001`（A 槽，提交 `7857389`，CI `53046100122`，2027-01-01
   经管理器 URL OTA 安装并显式重启，`BOOT_ORDER=A B`、A/B left 3/3 均 good；B 槽保留
@@ -251,23 +256,24 @@ Rock 5B 的镜像实际由 `rock5b-image-build.yml` 构建，不经过 `Builder.
 
 | 名称 | 内容 | 用途 |
 |------|------|------|
-| 分支 `rock5b-port` | Rock 5B 移植的全部代码和文档 | **stable 维护与日常开发在这里** |
+| 分支 `rock5b-19` | HAOS 19.x 的 Rock 5B 移植、管理器与文档 | **当前 stable 维护分支**；每个新官方版本从 `r1` 起号 |
+| 分支 `rock5b-port` | 18.5 时期的移植与文档 | 历史稳定分支，保留 18.5 Release 对应源码 |
+| 分支 `rock5b-dev-19` | 19.x dev 通道镜像 | 上游 `dev` 基线的日常开发与板端验证 |
 | 分支 `rock5b-manager` | r3 修订、管理器外挂与专用打包 workflow `rock5b-manager-build` | dev 通道镜像打包与管理器验证 |
 | 分支 `dev` | 上游 HAOS-CN 的内容，加上 `rock5b-stable-release.yml` | 仓库默认分支，只为了让定时任务能运行 |
-| 远程 `fork` | `git@github.com:kylin7226/HAOS-CN.git`（SSH） | 可写，**推送到这里** |
-| 远程 `origin` | `https://github.com/ha-china/HAOS-CN.git` | 上游，只读，不要推送 |
+| 远程 `origin` | `https://github.com/kylin7226/HAOS-CN` | 可写 fork，**推送到这里** |
 
 说明：
 
 - GitHub 的定时任务只在默认分支上运行，所以 `rock5b-stable-release.yml` 在 `dev` 和
-  `rock5b-port` 上各有一份，两份内容相同。修改它时两个分支都要改。
+  `rock5b-19` 上各有一份，两份内容相同（均以 `rock5b-19` 为 `overlay_ref`）。修改它时两个分支都要改。
 - `dev` 分支不包含 Rock 5B 的板级代码，不要在那里改移植相关的内容。
 
 ## 必须遵守的规则
 
 1. **提交和推送需要用户明确授权。** 未授权时只修改工作区，并在汇报中说明。用户同意提交后，
-   提交和推送到 `fork` 在同一步完成，不要只提交再询问是否推送。
-2. **只推送到 `fork`**，不推送到 `origin`，不强制推送，不删除 Release 或分支，
+   提交和推送到 `origin`（可写 fork）在同一步完成，不要只提交再询问是否推送。
+2. **只推送到 `origin` 指向的 fork**，不强制推送，不删除 Release 或分支，
    除非用户明确要求。
 3. **RAUC 签名私钥不能重新生成，不能提交到仓库，不能输出到聊天或日志。** 证书和私钥
    存放在仓库之外，CI 通过仓库 Secret `RAUC_CERTIFICATE`、`RAUC_PRIVATE_KEY` 获取。
@@ -341,7 +347,7 @@ python3 -m unittest discover -s .github/tests -v
 
 注意：
 
-- `rock5b-image-build` 只在推送分支为 `rock5b-port`、且改动命中
+- `rock5b-image-build` 只在推送分支为 `rock5b-19`、且改动命中
   `buildroot-external/**`、该工作流、`.github/scripts/**`、`.github/tests/**` 时触发。
   空提交不会触发它；要重新构建，需要有一处实际改动。
 - `rock5b-manager-build` 在推送 `rock5b-manager` 分支（同样的路径过滤，另含两个
