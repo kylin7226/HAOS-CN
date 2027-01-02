@@ -507,19 +507,18 @@ Buildroot（`5c344b37`）生成实际 Rock 5B 配置，验证正确目标/依赖
 | 通道 | 启用方式 | 上游版本 | 发布目标 |
 |------|----------|----------|----------|
 | dev | 默认 | 固定为 `19.0` | `rock5b-dev` 和一个历史版本 |
-| stable | 提交信息带 `[release:stable]`，或由 `rock5b-stable-release` 调用 | 官方最新正式版，或 `[upstream:N.N[.N]]` 指定的版本 | `rock5b-stable` 和 `rock5b-<官方版本>-r<修订号>` |
+| stable | 提交信息带 `[release:stable]`，或手动运行 `rock5b-stable-release` | 官方最新正式版，或 `[upstream:N.N[.N]]` 指定的版本 | `rock5b-stable` 和 `rock5b-<官方版本>-r<修订号>` |
 
 - stable 通道始终执行 `full` 阶段，并需要签名密钥。
 - stable 构建前，`sync-rock5b-upstream.py` 会把上游 `green_defconfig` 中的 U-Boot
   版号写入构建树里的 `rock5b_defconfig`（不回写本仓库）；内核只在同系列且上游版号
   更高时跟进，否则保留板级已验证的 `6.18.71`。如果上游换了内核大版本（例如 6.18
   换成 6.20），脚本会报错终止，此时需要先移植补丁系列。
-- `rock5b-stable-release` 每 6 小时运行一次（定时任务只在默认分支 `dev` 上生效，
-  所以 `dev` 分支上保留了这份工作流的副本），调用 `rock5b-19` 上的构建工作流。
-  如果 `rock5b-<官方版本>-r<修订号>` 已包含全部五个文件，则跳过构建。
+- `rock5b-stable-release` 已取消定时触发，保留手动 `workflow_dispatch`，调用 `rock5b-19`
+  上的构建工作流；`dev` 与 `rock5b-19` 上各保留一份相同副本。如果
+  `rock5b-<官方版本>-r<修订号>` 已包含全部五个文件，则跳过构建。
   每个新的官方版本都从 `ROCK5B_REVISION=1` 起号；同一官方基线发布修正时，先在本分支
   `meta` 中递增 `ROCK5B_REVISION`；CI 不根据运行次数自动升号。
-  定时入口保持原样，不需要改默认分支或迁移到 `dev` 开发。
 
 构建树的组装方式：克隆官方仓库的对应标签，初始化 Buildroot 子模块，把本仓库的
 `buildroot-external/` 覆盖上去，构建 `haos-builder` 容器镜像，然后依次执行
@@ -944,9 +943,9 @@ cd /mnt/data && curl -sf -m 60 -O http://<电脑IP>:8765/<文件名>
 
 ### 跟进官方 HAOS 版本
 
-- stable 通道会自动跟进官方最新正式版，无需操作；解析器要求官方版本主版本与板级
-  `ROCK5B_UPSTREAM_MAJOR`（当前 `19`）一致，否则拒绝构建。想指定版本时，在提交信息中写
-  `[release:stable] [upstream:N.N[.N]]`。
+- stable 通道不再定时自动构建；需要发布时手动运行 `rock5b-stable-release`（`upstream_ref`
+  留空表示最新正式版），或提交带 `[release:stable] [upstream:N.N[.N]]` 的更改触发。
+  解析器要求官方版本主版本与板级 `ROCK5B_UPSTREAM_MAJOR`（当前 `19`）一致，否则拒绝构建。
 - dev 通道基于固定版本：需要跟进时，修改 `rock5b-image-build.yml` 中 dev 通道的
   默认上游版本，修改 `rock5b_defconfig` 中的内核和 U-Boot 版本使其与官方对应版本
   一致，并同步 `rock5b-kernel-verify.yml` 中的 `KVER`。
@@ -962,8 +961,8 @@ cd /mnt/data && curl -sf -m 60 -O http://<电脑IP>:8765/<文件名>
 3. **本地回归**：运行 `python3 -m unittest discover -s .github/tests -v`，并检查
    workflow YAML 语法和脚本差异；本地通过不能替代完整构建和实机验证。
 4. **触发 stable full**：确认仓库 Secret `RAUC_CERTIFICATE`、`RAUC_PRIVATE_KEY` 存在，
-   再经 `rock5b-stable-release` 定时任务或手动 `workflow_dispatch`（`channel=stable`、
-   `stage=full`、`upstream_ref=<官方标签>`）触发；完整构建需要数小时，执行前先确认。
+   再手动触发 `rock5b-stable-release` 或 `rock5b-image-build`（`channel=stable`、
+   `stage=full`、`upstream_ref=<官方标签>`）；完整构建需要数小时，执行前先确认。
 5. **核对构建与发布**：构建成功后确认版本化 Release `rock5b-<上游版本>-r<修订号>`、
    滚动 `rock5b-stable` 与历史标签均已生成；五个资产（`.img.xz`、`.raucb`、
    `SHA256SUMS.rock5b`、`build-info.txt`、`rock5b-ota.json`）齐全且校验通过。

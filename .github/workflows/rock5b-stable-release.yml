@@ -1,9 +1,7 @@
 name: Follow official HAOS releases (Rock 5B)
 
-# GitHub schedules only the default branch; keep this entry point on dev too.
+# Manual dispatch only: scheduled stable releases were removed.
 on:
-  schedule:
-    - cron: '23 */6 * * *'
   workflow_dispatch:
     inputs:
       upstream_ref:

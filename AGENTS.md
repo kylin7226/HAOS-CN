@@ -107,7 +107,7 @@
 | 使用主线内核 | 不使用 Rockchip 的 BSP 内核，厂商驱动以补丁方式前向移植到主线 | 已采用 Linux 6.18.71 |
 | CI 可以在 fork 上独立运行 | 不依赖私有脚本仓库；只有完整镜像的签名需要密钥 | 已实现 |
 | 发布的镜像可以回滚 | 每个镜像都有签名、在线升级包和校验值；保留按日期命名的历史版本 | 正式 r1/r2/r3 已构建发布，r3 已装板完成冷启动复核；实机 OTA 升级/回滚未验 |
-| 自动跟进官方版本 | 官方发布新的正式版后，自动构建对应的 stable 镜像 | 已实现，尚未经历一次官方新版本 |
+| 跟进官方版本 | 官方发布新的正式版后，手动触发构建对应的 stable 镜像 | 已实现手动 `workflow_dispatch`，定时任务已取消 |
 | 修改范围受控 | 只新增 Rock 5B 相关内容，不改上游已有的板级目录 | 只改动了两个上游工作流和 `.gitignore` |
 | 文档齐全 | clone 之后可以快速修订和使用，AI 工具可以接手 | 已补齐；实机验证命令已覆盖 GPU、音频日志、NPU、编解码、风扇和网络 |
 | 实机验证通过 | 启动、网络、各项硬件功能和在线升级在板子上确认可用 | r2 启动、网络、Core/Supervisor 与正常媒体短流已确认；r3 冷启动复核 jq 正则、`/version` 200、`haos-rock5b-update` ready、槽位 mark-good；VP9/AV1 小样本 10bit 解码像素匹配参考；AV1 循环断言、AFBC、高分辨率 10bit、并发、长稳、GPU 渲染及在线升级仍未验 |
@@ -261,13 +261,13 @@ Rock 5B 的镜像实际由 `rock5b-image-build.yml` 构建，不经过 `Builder.
 | 分支 `rock5b-port` | 18.5 时期的移植与文档 | 历史稳定分支，保留 18.5 Release 对应源码 |
 | 分支 `rock5b-dev-19` | 19.x dev 通道镜像 | 上游 `dev` 基线的日常开发与板端验证 |
 | 分支 `rock5b-manager` | r3 修订、管理器外挂与专用打包 workflow `rock5b-manager-build` | dev 通道镜像打包与管理器验证 |
-| 分支 `dev` | 上游 HAOS-CN 的内容，加上 `rock5b-stable-release.yml` | 仓库默认分支，只为了让定时任务能运行 |
+| 分支 `dev` | 上游 HAOS-CN 的内容，加上 `rock5b-stable-release.yml` | 仓库默认分支，保留 stable 手动发布入口 |
 | 远程 `origin` | `https://github.com/kylin7226/HAOS-CN` | 唯一推送目标，**推送到这里** |
 
 说明：
 
-- GitHub 的定时任务只在默认分支上运行，所以 `rock5b-stable-release.yml` 在 `dev` 和
-  `rock5b-19` 上各有一份，两份内容相同（均以 `rock5b-19` 为 `overlay_ref`）。修改它时两个分支都要改。
+- `rock5b-stable-release.yml` 已取消定时触发，`dev` 和 `rock5b-19` 上各保留一份相同副本
+  （均为手动 `workflow_dispatch`，以 `rock5b-19` 为 `overlay_ref`）。修改它时两个分支都要改。
 - `dev` 分支不包含 Rock 5B 的板级代码，不要在那里改移植相关的内容。
 
 ## 必须遵守的规则
@@ -387,7 +387,7 @@ python3 -m unittest discover -s .github/tests -v
 - **内核大版本不能随意升级。** 官方全局补丁和板级补丁都针对 6.18.x。升级小版本时，
   `rock5b_defconfig` 中的内核版本和 `rock5b-kernel-verify.yml` 中的 `KVER` 要一起改。
 - **stable 构建按官方基线和自有修订号去重。** `rock5b-<官方版本>-r<修订号>` 已包含
-  镜像、签名包、构建信息、校验清单及 `rock5b-ota.json` 五个资产时，定时任务直接跳过。
+  镜像、签名包、构建信息、校验清单及 `rock5b-ota.json` 五个资产时，发布工作流直接跳过。
   同基线修正需在板级 `meta` 递增 `ROCK5B_REVISION`；旧 Release 和资产保持不动。
   稳定线的上游主版本由 `ROCK5B_UPSTREAM_MAJOR` 守卫，解析到其他主版本会拒绝构建。
 - **同步上游版本时不能无条件覆盖板级内核版本。** stable 构建的
