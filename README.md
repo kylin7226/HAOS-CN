@@ -105,12 +105,12 @@ development channel, `rock5b-stable` the stable one). The port overview, build
 instructions, flashing steps and current verification status are documented in the
 [Rock 5B port notes](buildroot-external/board/radxa/rock5b/README.md) (Chinese).
 
-> The device currently runs the `rock5b-19` 19.0 dev image
-> `19.0.dev533036172020001` (slot B, built from commit `9acfd66` / CI `53303617202` and
-> installed by RAUC with explicit reboot: kernel `6.18.71-haos`, U-Boot `2026.04`,
-> Supervisor/Core, 26 read-only manager API checks, metrics token and 11-page desktop/mobile
-> browser regression all pass; slot A keeps `19.1.dev530461001220001` for rollback). The
-> 19.0 stable r1 CI build and board verification are still pending. The 18.5 stable line remains at r3
+> The device currently runs the `rock5b-19` 19.0 stable r1 release `19.0.0.1`
+> (slot A, built from commit `0a1819b` / CI `53324634363`, installed by RAUC with
+> explicit reboot: kernel `6.18.71-haos`, U-Boot `2026.04`, Supervisor/Core,
+> 24/26 read-only manager API checks, metrics token, 5 concurrent terminal sessions,
+> container deep-link and 11-page desktop/mobile browser regression all pass; slot B
+> keeps `19.0.dev533036172020001` for rollback). The 18.5 stable line remains at r3
 > (18.5.0.3) with cold-boot verification; r4 (18.5.0.4) is built and listed in the stable
 > index but not flashed. Media evidence comes from r2: host FFmpeg 8.1.3 passed 28 hardware
 > paths / 72 checks covering H.264/HEVC at three resolutions, RGA scaling and MJPEG; four

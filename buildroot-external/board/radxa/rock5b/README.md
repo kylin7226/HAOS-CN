@@ -9,20 +9,19 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 
 > **19.0 stable 状态**：`rock5b-19` 分支以官方 `19.0`（`05a7eff`）为基线、内核
 > `6.18.71`、`ROCK5B_REVISION=1`、`ROCK5B_OTA_MIN_VERSION=19.0`、
-> `ROCK5B_UPSTREAM_MAJOR=19`，含宿主管理器。
-> 正式版 CI 构建、签名发布和板端验收尚待完成；18.5 设备因 OTA 主版本门控不能直接
+> `ROCK5B_UPSTREAM_MAJOR=19`，含宿主管理器。正式版 `rock5b-19.0-r1`（`19.0.0.1`）
+> 已由 CI `53324634363` 构建、签名发布并装板验收；18.5 设备因 OTA 主版本门控不能直接
 > 自动升级到 19.x，需刷机或经管理器 URL OTA 手动安装。
 >
-> **验证状态**：实机当前为 `rock5b-19` 分支的 19.0 dev 镜像
-> `19.0.dev533036172020001`（B 槽，提交 `9acfd66`，CI `53303617202`，
-> 2027-01-02 经 RAUC 安装签名 bundle 并显式重启进入 B 槽；A/B left 3/3 均 good，
-> A 槽保留 `19.1.dev530461001220001` 可回滚）；上游 `19.0`（`05a7eff`）、
-> 内核 `6.18.71-haos`、U-Boot `2026.04`。板端复核：RAUC/h/supervisor/Core、
-> 26 项只读 API、指标令牌签发/校验/撤销与 `/api/public/metrics`、CSP、
-> 11 页桌面/390/320 界面与独立 `/terminal` 均通过；前端四个资源 SHA256 与
-> 提交 `9acfd66` 一致。该轮还发现 `webapi.py` 的 WebSocket 上限 4 小于
-> 终端会话上限 5，已改为跟随 `TerminalManager.MAX_SESSIONS` 并补测试；
-> 连同 `terminal-client.js` 上限文案，将在随后的 19.0 正式版镜像中验证。
+> **验证状态**：实机当前为 `rock5b-19` 分支的 19.0 正式版 `19.0.0.1`（A 槽，提交
+> `0a1819b`，CI `53324634363` 与内核校验 `53324634345` 全绿，RAUC 安装签名 bundle
+> 并显式重启进入 A 槽；A/B left 3/3 均 good，B 槽保留 `19.0.dev533036172020001`
+> 可回滚）；上游 `19.0`（`05a7eff`）、内核 `6.18.71-haos`、U-Boot `2026.04`。
+> 板端复核：RAUC/h/supervisor/Core、`ha os info` 指向 `19.0.0.1` 且
+> `update_available: false`、24/26 只读 API（2 项故意传入无效参数）、metrics 令牌与
+> `/api/public/metrics`、CSP、11 页桌面/390/320 界面与独立 `/terminal`、5 个并发终端
+> 会话及第 6 个按「最多 5 个」拒绝、「进入容器」直达容器会话、硬件节点与
+> go2rtc `h264/h265/mjpeg_rkmpp` 探测均通过；前端四个资源 SHA256 与 `0a1819b` 一致。
 > 以下 18.5 记录保留作为既往验证依据。
 >
 > 既往 18.5 记录：实机曾为正式 r3（18.5.0.3），已完成断电冷启动复核：jq 正则恢复、
@@ -989,9 +988,9 @@ cd /mnt/data && curl -sf -m 60 -O http://<电脑IP>:8765/<文件名>
 
 ### 已由 CI 验证
 
-- **19.0 stable r1 待验证**：`rock5b-19` 分支的 `rock5b-19.0-r1`（`19.0.0.1`）尚未由
-  CI 完成构建、签名与发布，也未在实机验收；完成前不要将其视为已验证版本。构建与验收
-  状态以对应 CI 运行和后续实机记录为准。
+- **19.0 stable r1 已验证**：`rock5b-19` 分支的 `rock5b-19.0-r1`（`19.0.0.1`）由 CI
+  `53324634363` 完成构建、签名与发布，并经 RAUC 装板验收（见下文「19.0 正式版
+  r1 构建与板端验收」）；后续版本仍以对应 CI 与实机记录为准。
 - 既有 `92c40b4` 的 kernel 运行 `47966602586` 和 full 运行 `47966602564` 均成功，
   验证了 109 个上游补丁及当时的 ASoC 补丁，编译了内核、设备树及全部模块；
   完整镜像包含 `rknpu.ko` 和 `panthor.ko`，此前单模块编译的 Panthor 链接问题已修复。
@@ -1715,4 +1714,36 @@ CSP（`/` 为 `frame-ancestors 'none'`，`/terminal` 为 `'self' http: https:`�
 `TERMINAL_SOCKET_LIMIT=4` 小于 `TerminalManager.MAX_SESSIONS=5`，使第 5 个并发终端
 WebSocket 连接在握手阶段即被拒绝。现改为 `TERMINAL_SOCKET_LIMIT = TerminalManager.MAX_SESSIONS`
 并在 `test_socket_capacity_is_reserved_before_handshake_await` 中断言两者不倒挂；
-连同文案修正纳入下一次 19.0 正式版 CI 构建后实测。
+连同文案修正已纳入 19.0 正式版 r1 镜像并完成板端实测，见下节。
+
+### 19.0 正式版 r1 构建与板端验收（2027-01-02）
+
+提交 `0a1819b` 以 `[release:stable]` 推送，激活正式通道全量构建：CI
+`53324634363`（prepare、`Rock 5B stable 19.0 (full)`、`sign-and-publish`）
+与内核校验 `53324634345` 全部成功。发布版本 `rock5b-19.0-r1` / `19.0.0.1`
+（`overlay_commit=0a1819bfbecec0941b1cad264b674c21c2748fc7`，上游 `19.0`
+`05a7eff`，内核 `6.18.71-haos`，U-Boot `2026.04`，Buildroot `c3ac9875`）；
+bundle `haos_rock5b-19.0.0.1.raucb` SHA256
+`7e46dbcb57d613bd5fdd4a36f7272a109b78deec9d49242fd665bc117241cc9b`，
+与 `SHA256SUMS.rock5b` 一致，签名由 `HAOS-CN Rock 5B RAUC Signer` 验签通过。
+
+板端经 `/mnt/data/haos-ota-stage` 暂存 bundle，RAUC 安装到 A 槽并显式重启，
+随后 `rauc status mark-good booted`：`BOOT_ORDER=A B`、A/B left 3/3 均 good，
+B 槽保留 `19.0.dev533036172020001` 可回滚。板端回归结果：
+
+- `ha os info`：`version: 19.0.0.1`、`version_latest: 19.0.0.1`、
+  `update_available: false`；Supervisor/Core 与各系统容器 running；
+  `dmesg` 无 SError/panic。
+- 管理器：登录、CSP（`/` 为 `frame-ancestors 'none'`，`/terminal` 为
+  `'self' http: https:`）、`/api/state`、`/api/metrics`（292 条指标）、
+  26 项只读 API（24 项通过，2 项因故意传入无效参数失败）、`metrics.token`
+  轮换/校验/撤销与 `/api/public/metrics` 有效/无效令牌、终端目标与会话、
+  `app.js`/`terminal-client.js`/`keygen.js`/`terminal.js` SHA256 与 `0a1819b` 一致。
+- 终端功能：5 个并发 WebSocket/PTY 会话全部建立，第 6 个在授权阶段被拒并返回
+  「终端会话数量已达上限（最多 5 个）」；关闭后名额释放；加载项「进入容器」点击后
+  在浏览器登录身份下创建并接入对应 Frigate 容器终端会话。
+- 浏览器无头 Chrome：11 页在 1440×800、390×844、320×700 无横向溢出、
+  无 console/HTTP ≥400 错误，独立 `/terminal` 加载 xterm 正常。
+- 硬件：`/dev/mali0`、`/dev/mpp_service`、`/dev/rga`、
+  `/dev/dma_heap/system-uncached` 存在，`valhall_kbase` 与 `rknpu` 已加载；
+  go2rtc `h264_rkmpp`、`h265_rkmpp`、`mjpeg_rkmpp` 探测均为 OK。
