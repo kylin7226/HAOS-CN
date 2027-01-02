@@ -13,18 +13,16 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 > 正式版 CI 构建、签名发布和板端验收尚待完成；18.5 设备因 OTA 主版本门控不能直接
 > 自动升级到 19.x，需刷机或经管理器 URL OTA 手动安装。
 >
-> **验证状态**：实机当前为 `rock5b-dev-19` 分支的 19.1 dev 镜像
-> `19.1.dev530461001220001`（A 槽，提交 `7857389`，CI `53046100122`，2027-01-01
-> 经管理器 URL OTA 安装并显式重启进入 A 槽，`BOOT_ORDER=A B`、A/B left 3/3 均 good；
-> B 槽保留 `19.1.dev530226738210001` 可回滚）；内核 `6.18.71-haos`，宿主 Python 3.12.16，
-> 构建基线为上游 `22fca76e`、Buildroot `c3ac9875`。6.18.71 实机复核：管理器 HTTP 200、
-> Supervisor/Core healthy、MPP/RGA 设备节点与 Mali Valhall kbase/RKNPU 模块正常；
-> go2rtc `h264/hevc/mjpeg_rkmpp` 探测全部 OK，Frigate 容器 healthy 且 RKNN 模型加载成功，
-> Redroid `sys.boot_completed=1`、`pid_max=65535`、Mali-G610 Vulkan 渲染；ASoC/ELD
-> 限速计数稳定，`/dev/dma_heap/system-uncached` 存在且 Redroid 无 DMA-BUF heap 报错，
-> dmesg 无 SError/panic。管理器 11 页桌面与 390/320 移动端浏览器回归、46 项板端 API
-> （42 项成功，4 项既有预览限制）、终端确认弹窗、只读文件编辑区、8 个日志来源与 8 个
-> TTY 核对为此前 `19.1.dev523296158610001` 的验证记录。
+> **验证状态**：实机当前为 `rock5b-19` 分支的 19.0 dev 镜像
+> `19.0.dev533036172020001`（B 槽，提交 `9acfd66`，CI `53303617202`，
+> 2027-01-02 经 RAUC 安装签名 bundle 并显式重启进入 B 槽；A/B left 3/3 均 good，
+> A 槽保留 `19.1.dev530461001220001` 可回滚）；上游 `19.0`（`05a7eff`）、
+> 内核 `6.18.71-haos`、U-Boot `2026.04`。板端复核：RAUC/h/supervisor/Core、
+> 26 项只读 API、指标令牌签发/校验/撤销与 `/api/public/metrics`、CSP、
+> 11 页桌面/390/320 界面与独立 `/terminal` 均通过；前端四个资源 SHA256 与
+> 提交 `9acfd66` 一致。该轮还发现 `webapi.py` 的 WebSocket 上限 4 小于
+> 终端会话上限 5，已改为跟随 `TerminalManager.MAX_SESSIONS` 并补测试；
+> 连同 `terminal-client.js` 上限文案，将在随后的 19.0 正式版镜像中验证。
 > 以下 18.5 记录保留作为既往验证依据。
 >
 > 既往 18.5 记录：实机曾为正式 r3（18.5.0.3），已完成断电冷启动复核：jq 正则恢复、
@@ -43,7 +41,7 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 |------|------|
 | `meta` | 板级元数据、`ROCK5B_REVISION` 发行修订号、`ROCK5B_OTA_MIN_VERSION` 最低升级版本和 `ROCK5B_UPSTREAM_MAJOR` 稳定线上游主版本守卫；板名 `rock5b`，Supervisor 机型仍为 `qemuarm-64` / `aarch64` |
 | `kernel.config` | 内核配置片段，与官方基础配置合并。包含存储、网络、电源管理芯片（SPI 接口）、HDMI、USB-C、IOMMU、MPP/RGA、Mali Valhall kbase、Android binder、风扇、NPU 依赖等选项 |
-| `patches/linux/` | 原样保留上游 ysp 的 `rk3588-fwport-0001..0109`，追加 `rock5b-0001`（ASoC 日志限速）、`0002`（RGA 1.3.13 定向回移）、`0003`（VEPU2 JPEG 后端）、`0004`（RGA2 DMA32 预检）和 `0005`（ELD 提示限速），见 [patches/linux/README](patches/linux/README) |
+| `patches/linux/` | 原样保留上游 ysp 的 `rk3588-fwport-0001..0109`，追加 `rock5b-0001`（ASoC 日志限速）、`0002`（RGA 1.3.13 定向回移）、`0003`（VEPU2 JPEG 后端）、`0004`（RGA2 DMA32 预检）、`0005`（ELD 提示限速）和 `0006`（`system-uncached` DMA-BUF heap），见 [patches/linux/README](patches/linux/README) |
 | `patches/ffmpeg-rockchip/` | 固定 FFmpeg 源码的编码异步帧/导入 buffer 生命周期修复，以及解码 EOS/drain、背压与 flush/close 清理修复 |
 | `patches/rockchip-mpp/` | 固定 MPP 源码的 VEPU2 JPEG HAL 选择修复，以及 AV1 参考生命周期、reset 状态与必需参考校验；保留通用 slot 断言 |
 | `uboot.config` | U-Boot 配置片段：LED、NVMe/PCIe/SCSI 支持、Realtek/Gigadevice PHY |
@@ -1692,3 +1690,29 @@ Buildroot `c3ac9875`、Python 3.12.16；bundle SHA256
 
 本轮未重跑 46 项管理器 API、11 页浏览器回归、长时媒体压力与 AV1/高分辨率媒体边界；
 这些仍以前述 `19.1.dev523296158610001` / r2 的既往验证记录为准。
+
+### 19.0 dev 全量 CI 与板端回归（2027-01-02）
+
+提交 `4348a3f`、`e808cbe`、`9acfd66` 完成刷新防跳动、SSH 一键删除确认、终端 5 会话、
+加载项「进入容器」直达会话、只读 metrics 令牌与 `/terminal` 内嵌；首次 CI
+`53302529951` 因两项终端测试写死 2 会话上限失败，`9acfd66` 改为测试内临时调整上限后，
+CI `53303617202`（prepare、`Rock 5B dev 19.0 (full)`、sign-and-publish）全绿，发布
+`v2027.01.02-rock5b.53303617202.1` 与 `19.0.dev533036172020001`（overlay `9acfd66`、
+上游 `05a7eff`、内核 `6.18.71-haos`、U-Boot `2026.04`；bundle SHA256
+`999f06ab77f7100b482f9d8a3c753686d1bac620ee9c5dde9d9c2bd6a68923dc`）。
+
+经 `/mnt/data/haos-ota-stage` 暂存并核对 SHA256 后，RAUC 安装该 bundle 到 B 槽并显式重启；
+`rauc status` 显示 B 槽 booted/good、A/B left 3/3，A 槽保留 `19.1.dev530461001220001`。
+板端回归：`ha info`、`ha supervisor info`、Docker、Kernel 无 SError/panic；管理器登录、
+CSP（`/` 为 `frame-ancestors 'none'`，`/terminal` 为 `'self' http: https:`）、
+`/api/state`、`/api/metrics`、26 项只读 API（24 项通过，2 项因故意传入无效参数失败）、
+`metrics.token` 轮换/校验/撤销与 `/api/public/metrics` 有效/无效令牌、终端目标与会话；
+`app.js`、`terminal-client.js`、`keygen.js`、`terminal.js` 的 SHA256 与 `9acfd66` 一致；
+无头 Chrome 11 页在 1440×800、390×844、320×700 无横向溢出、无 console/HTTP ≥400 错误，
+独立 `/terminal` 加载 xterm 正常。
+
+本轮发现并修复：`terminal-client.js` 上限文案仍写「最多 2 个」，以及 `webapi.py`
+`TERMINAL_SOCKET_LIMIT=4` 小于 `TerminalManager.MAX_SESSIONS=5`，使第 5 个并发终端
+WebSocket 连接在握手阶段即被拒绝。现改为 `TERMINAL_SOCKET_LIMIT = TerminalManager.MAX_SESSIONS`
+并在 `test_socket_capacity_is_reserved_before_handshake_await` 中断言两者不倒挂；
+连同文案修正纳入下一次 19.0 正式版 CI 构建后实测。

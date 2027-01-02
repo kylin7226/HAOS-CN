@@ -1019,6 +1019,7 @@ class WebSessionResponseTests(unittest.IsolatedAsyncioTestCase):
     async def test_socket_capacity_is_reserved_before_handshake_await(self):
         from types import SimpleNamespace
         from unittest.mock import AsyncMock
+        from haos_manager.terminal import TerminalManager
         from haos_manager.webapi import WebAPI, COOKIE
         prepared = asyncio.Event()
 
@@ -1036,11 +1037,14 @@ class WebSessionResponseTests(unittest.IsolatedAsyncioTestCase):
         token, _ = api.sessions.create()
         request = SimpleNamespace(host="127.0.0.1:58765", headers={"Origin": "http://127.0.0.1:58765"}, query_string="", cookies={COOKIE: token})
         module = SimpleNamespace(web=SimpleNamespace(WebSocketResponse=lambda **kwargs: Socket()), WSMsgType=SimpleNamespace(TEXT=1))
+        import haos_manager.webapi as webapi_module
+        limit = webapi_module.TERMINAL_SOCKET_LIMIT
+        self.assertGreaterEqual(limit, TerminalManager.MAX_SESSIONS)
         with patch.dict(sys.modules, {"aiohttp": module}):
-            tasks = [asyncio.create_task(api.terminal(request)) for _ in range(4)]
+            tasks = [asyncio.create_task(api.terminal(request)) for _ in range(limit)]
             try:
                 await asyncio.sleep(0)
-                self.assertEqual(sum(len(items) for items in api.sockets.values()), 4)
+                self.assertEqual(sum(len(items) for items in api.sockets.values()), limit)
                 with self.assertRaisesRegex(ValueError, "数量"):
                     await api.terminal(request)
             finally:

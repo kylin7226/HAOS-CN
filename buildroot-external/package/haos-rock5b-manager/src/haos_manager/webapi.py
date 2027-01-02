@@ -14,12 +14,12 @@ from urllib.parse import urlsplit
 from .auth import Sessions
 from .broker import OPERATIONS
 from .protocol import close_writer, connect, read_message, rpc, send_message
-from .terminal import TerminalRefused
+from .terminal import TerminalManager, TerminalRefused
 
 COOKIE = "haos_manager_session"
 FILE_BODY_LIMIT = 512 * 1024
 TERMINAL_KEEPALIVE_SECONDS = 30
-TERMINAL_SOCKET_LIMIT = 4
+TERMINAL_SOCKET_LIMIT = TerminalManager.MAX_SESSIONS
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; "
        "style-src-elem 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; connect-src 'self'{ws}; "
        "img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")

@@ -10,7 +10,19 @@
   CI 构建与板端验收尚待完成，以下 dev 与 18.5 实机记录仍是既往验证依据，构建与发布结果
   以对应 CI 为准。
 
-- 本文件最后核对：2027-01-01，实机为 `rock5b-dev-19` 分支的 19.1 dev 镜像
+- 本文件最后核对：2027-01-02，实机为 `rock5b-19` 分支的 19.0 dev 镜像
+  `19.0.dev533036172020001`（B 槽，提交 `9acfd66`，CI `53303617202` 全绿并发布
+  `v2027.01.02-rock5b.53303617202.1`，RAUC 安装签名 bundle 并显式重启，A/B left 3/3
+  均 good，A 槽保留 `19.1.dev530461001220001` 可回滚）；上游 `19.0`（`05a7eff`）、
+  内核 `6.18.71-haos`、U-Boot `2026.04`。板端完成系统/RAUC/Supervisor/Core、
+  26 项只读 API、metrics 令牌与 `/api/public/metrics`、CSP、11 页桌面/390/320
+  与独立 `/terminal` 回归；并据此发现 `webapi.py` 终端 WebSocket 上限 4 小于
+  5 会话上限，已修正为跟随 `TerminalManager.MAX_SESSIONS` 并补测试，与
+  `terminal-client.js` 上限文案一并纳入下一次正式版构建验证。19.0 正式版 CI 与板端
+  验收仍待完成。以下 2027-01-01 与 18.5 实机记录保留作为既往验证依据，构建与发布结果
+  以对应 CI 为准。
+
+- 本文件最后核对（既往）：2027-01-01，实机为 `rock5b-dev-19` 分支的 19.1 dev 镜像
   `19.1.dev530461001220001`（A 槽，提交 `7857389`，CI `53046100122`，2027-01-01
   经管理器 URL OTA 安装并显式重启，`BOOT_ORDER=A B`、A/B left 3/3 均 good；B 槽保留
   `19.1.dev530226738210001` 可回滚）；内核为 ysp 6.18.71 前向移植系列（109 个
@@ -130,7 +142,7 @@
 
 ## 内核上的变更
 
-对照基准是官方 home-assistant/operating-system 的 18.5 版本。除了下面第 1 条的板级
+对照基准是官方 home-assistant/operating-system 的 19.0 版本（内核 6.18.71）。除了下面第 1 条的板级
 补丁之外，本分支**没有修改内核源码，也没有更换内核版本**，内核上的变更只有下面三类。
 
 1. **新增板级内核补丁。** `buildroot-external/board/radxa/rock5b/patches/linux/` 下有两类
@@ -245,7 +257,7 @@
 
 | 文件 | 改动内容 |
 |------|----------|
-| `.github/workflows/Builder.yml` | 构建目标列表加入 `rock5b`；上游版本固定为 `18.5`；签名材料的检查改为调用 `prepare-rauc-signing.sh`（因此需要私钥）；构建前把 5 个新软件包登记到 `Config.in`；测试任务改为只在构建目标包含 `ova` 时运行 |
+| `.github/workflows/Builder.yml` | 构建目标列表加入 `rock5b`；上游版本固定为 `19.0`；签名材料的检查改为调用 `prepare-rauc-signing.sh`（因此需要私钥）；构建前把 5 个新软件包登记到 `Config.in`；测试任务改为只在构建目标包含 `ova` 时运行 |
 | `.github/workflows/rootfs-analysis.yml` | 上游版本固定为正式发布标签；只允许分析 `generic_x86_64`（Rock 5B 没有可对照的官方镜像）；文件比较改为按内容哈希 |
 | `.gitignore` | 增加 `__pycache__/` |
 

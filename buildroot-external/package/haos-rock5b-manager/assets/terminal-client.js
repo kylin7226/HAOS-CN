@@ -6,7 +6,7 @@
     confirm: '终端授权缺少确认',
     target: '终端目标无效',
     owner: '终端身份无效',
-    limit: '终端会话数量已达上限（最多 2 个）',
+    limit: '终端会话数量已达上限（最多 5 个）',
     container_missing: '容器不存在或信息不可读',
     container_not_running: '容器未运行，请先启动容器',
     container_unmanaged: '容器身份未经确认，不允许进入终端',

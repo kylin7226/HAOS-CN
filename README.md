@@ -97,18 +97,20 @@ Thank you again for your understanding and support! 🙏
 
 ## 🖥️ Radxa Rock 5B (RK3588)
 
-The Rock 5B port is developed on the `rock5b-port` branch; the optional host manager
-add-on lives on `rock5b-manager`. Images are published under
+The Rock 5B port is maintained on the `rock5b-19` branch (with the host manager add-on
+included); 19.x dev builds live on `rock5b-dev-19`, and 18.5 history is on `rock5b-port`.
+Images are published under
 [Releases](https://github.com/kylin7226/HAOS-CN/releases) (`rock5b-dev` is the
 development channel, `rock5b-stable` the stable one). The port overview, build
 instructions, flashing steps and current verification status are documented in the
 [Rock 5B port notes](buildroot-external/board/radxa/rock5b/README.md) (Chinese).
 
-> The device currently runs the `rock5b-dev-19` 19.1 dev image
-> `19.1.dev523296158610001` (slot B, built from commit `4f48369` / CI `52329615861` and
-> URL OTA verified and rebooted: `ha` CLI, Python 3.12.16, MPP/RGA/Panthor/RKNPU and the
-> manager HTTP service all work; slot A keeps `19.0.dev523026564860001` for rollback). The
-> 18.5 stable line remains at r3
+> The device currently runs the `rock5b-19` 19.0 dev image
+> `19.0.dev533036172020001` (slot B, built from commit `9acfd66` / CI `53303617202` and
+> installed by RAUC with explicit reboot: kernel `6.18.71-haos`, U-Boot `2026.04`,
+> Supervisor/Core, 26 read-only manager API checks, metrics token and 11-page desktop/mobile
+> browser regression all pass; slot A keeps `19.1.dev530461001220001` for rollback). The
+> 19.0 stable r1 CI build and board verification are still pending. The 18.5 stable line remains at r3
 > (18.5.0.3) with cold-boot verification; r4 (18.5.0.4) is built and listed in the stable
 > index but not flashed. Media evidence comes from r2: host FFmpeg 8.1.3 passed 28 hardware
 > paths / 72 checks covering H.264/HEVC at three resolutions, RGA scaling and MJPEG; four
@@ -117,7 +119,7 @@ instructions, flashing steps and current verification status are documented in t
 > rendering, AFBC, high-resolution 10-bit, concurrency, long-run stability and real-device
 > OTA/rollback remain unverified. The optional host manager add-on is packaged only when
 > `BR2_PACKAGE_HAOS_ROCK5B_MANAGER=y`; its dev images are built by `rock5b-image-build` on
-> `rock5b-dev-19` and have been verified on hardware. On first boot the manager initializes
+> `rock5b-19` and `rock5b-dev-19` and have been verified on hardware. On first boot the manager initializes
 > automatically: it listens on all interfaces/IPs over HTTP port 58765 with default account
 > `admin` and a default password provided through release/deployment channels (not recorded
 > here); the settings page can change account, password and port, and an existing v1 listener
