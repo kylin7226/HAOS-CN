@@ -125,7 +125,7 @@
     const pasteActions = el('div', 'terminal-paste-actions');
     pasteActions.append(pasteSend, pasteCancel);
     pastePanel.append(pasteInput, pasteActions);
-    const note = el('p', 'terminal-note muted small', '会话由宿主 root 维护服务保留；断开连接不会结束进程，空闲 30 分钟后自动回收；最多同时保留 2 个会话。');
+    const note = el('p', 'terminal-note muted small', '会话由宿主 root 维护服务保留；断开连接不会结束进程，空闲 30 分钟后自动回收；最多同时保留 5 个会话。');
     root.append(top, actions, status, viewport, keybar, pastePanel, note);
     container.replaceChildren(root);
 
@@ -411,6 +411,9 @@
         return;
       }
       if (message.type === 'ready') {
+        // The server replays the session buffer after ready; clear the shared
+        // xterm first so switching or reconnecting never mixes sessions.
+        if (term) { try { term.reset(); } catch (error) { /* ignore */ } }
         state.sessionId = typeof message.session === 'string' ? message.session : '';
         state.activeId = state.sessionId;
         state.target = typeof message.target === 'string' ? message.target : state.target;
@@ -562,7 +565,7 @@
       setStatus('等待确认新建终端会话…');
       let confirmed = false;
       try {
-        confirmed = await confirmAction('新建终端会话', `将在“${targetLabel(target)}”上打开新的终端会话（root shell）。会话在后台保留，空闲 30 分钟自动回收，最多同时保留 2 个会话；关闭会话会结束其中进程。确认打开？`);
+        confirmed = await confirmAction('新建终端会话', `将在“${targetLabel(target)}”上打开新的终端会话（root shell）。会话在后台保留，空闲 30 分钟自动回收，最多同时保留 5 个会话；关闭会话会结束其中进程。确认打开？`);
       } catch (error) { confirmed = false; }
       if (!confirmed || state.disposed) {
         state.connecting = false;
@@ -841,7 +844,16 @@
       await refreshSessions(true);
       if (state.disposed) return;
       if (!ensureTerminal()) return;
-      if (state.sessions.length) {
+      // An explicit target (e.g. "进入容器") must land on that target: reuse a
+      // live session for it, otherwise create one; plain visits keep attaching
+      // the most recent session.
+      const wanted = typeof options.initialTarget === 'string' && options.initialTarget ? options.initialTarget : '';
+      const match = wanted ? state.sessions.find((item) => item.target === wanted) : null;
+      if (match) {
+        await attachSession(match.id);
+      } else if (wanted) {
+        await createSession();
+      } else if (state.sessions.length) {
         const latest = state.sessions.slice().sort((a, b) => (Number(b.last_activity) || 0) - (Number(a.last_activity) || 0))[0];
         await attachSession(latest.id);
       } else {

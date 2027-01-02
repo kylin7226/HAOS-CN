@@ -176,6 +176,7 @@
 - 修改 HTTP 端口：1024–65535 且不得为 4357/8123，点「保存并切换端口」后约 2 秒切换监听，当前连接断开，需按新地址重新登录；切换失败后端尝试恢复旧端口。
 - 后端禁用上述修改时（`manager.editable:false`），页面会明确说明禁用原因，不会误报为演示提示；相应表单保持禁用。
 - 操作审计：真实 broker 注入最近 50 条审计（仅时间、操作与结果，动作显示为中文名称）；隔离演示不注入审计，显示「N/A · 后端未提供审计。顶部任务仅是本次会话的响应记录，不冒充持久审计。」属正确行为。
+- 只读监控令牌：「管理设置 → 只读监控令牌」可读取 / 生成新令牌 / 撤销。用令牌构造 `http://<板子IP>:<端口>/api/public/metrics?token=<令牌>`，在 Home Assistant 的 `configuration.yaml` 用 `rest` + `template` 平台轮询生成传感器（CPU / GPU / NPU / 温度 / 风扇 / 磁盘等只读指标），即可在 Lovelace 卡片展示；该端点不接受任何写操作，令牌更换后旧令牌立即失效。独立终端页 `/terminal` 允许被局域网页面（如 HA iframe 卡片）嵌入，其余页面禁止被 frame。
 - 演示故障场景控件仅 `demo:true` 时出现，用于切换 normal / ha-offline / cli-offline / supervisor-offline / docker-offline / metrics-offline / metrics-recovered（指标采集恢复）/ npu-partial / rebuild-failure / uninitialized / login。
 
 ## 14. 故障排查

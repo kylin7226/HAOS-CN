@@ -1651,6 +1651,45 @@ finally:
         return {"username": username, "listen": "全部网卡 (0.0.0.0 / ::)", "port": port,
                 "protocol": "HTTP", "editable": True}
 
+    def _metrics_token_path(self):
+        return self.state_dir / "metrics-token.json"
+
+    async def _metrics_token(self, params):
+        fields(params, {"action", "token"}, {"action"})
+        action = params["action"]
+        if action not in {"status", "rotate", "revoke", "verify"}:
+            raise Rejected("metrics token action 无效")
+        if self.fixture:
+            if action == "verify":
+                return {"ok": True, "valid": params.get("token") == "fixture-metrics-token"}
+            return readonly("metrics token is production only")
+        path = self._metrics_token_path()
+        if action == "verify":
+            token = params.get("token")
+            valid = False
+            if isinstance(token, str) and 1 <= len(token) <= 128:
+                try:
+                    stored = private_json(path).get("token")
+                    valid = isinstance(stored, str) and secrets.compare_digest(token, stored)
+                except (OSError, ValueError, TypeError):
+                    valid = False
+            return {"ok": True, "valid": valid}
+        if action == "status":
+            try:
+                stored = private_json(path).get("token")
+            except (OSError, ValueError, TypeError):
+                stored = None
+            return {"ok": True, "token": stored if isinstance(stored, str) and stored else None}
+        if action == "rotate":
+            token = secrets.token_urlsafe(32)
+            atomic_json(path, {"version": 1, "token": token})
+            return {"ok": True, "token": token}
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        return {"ok": True, "token": None}
+
     async def _manager_credentials(self, params):
         fields(params, {"current_password", "username", "password"}, {"current_password", "username"})
         if self.fixture:
@@ -3831,6 +3870,8 @@ finally:
                 return await asyncio.to_thread(self.ssh.purge_keys, params["password"])
             if operation == "manager.credentials":
                 return await self._manager_credentials(params)
+            if operation == "metrics.token":
+                return await self._metrics_token(params)
             if operation == "manager.listener":
                 return await self._manager_listener(params)
             if operation == "demo.sshproof":

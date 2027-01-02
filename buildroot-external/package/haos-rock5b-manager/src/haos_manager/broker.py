@@ -15,7 +15,7 @@ from .protocol import MAX_MESSAGE, close_writer, peer_uid, read_message, send_me
 from .terminal import TerminalManager, TerminalRefused
 from .tasks import Tasks
 
-OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.images", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "network.status", "network.preview", "network.apply", "network.confirm", "official.versions", "repair.status", "repair.check", "repair.apply", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ssh.confirm_disable", "ssh.purge_keys", "ota.status", "ota.check", "ota.install", "ota.url_install", "backups.list", "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "slots.status", "slots.switch", "diagnostics.read", "manager.credentials", "manager.listener", "images.list", "images.preview", "images.clean", "journal.status", "journal.preview", "journal.clean", "mirrors.status", "mirrors.preview", "mirrors.apply", "pip.status", "pip.preview", "pip.apply", "pip.rollback", "auth.list", "auth.reset", "core.safe_restart", "store.list", "store.add", "store.remove", "recorder.status", "recorder.preview", "recorder.apply", "time.sync", "netcheck.run", "supervisor.recover", "disk.scan", "disk.prune", "recorder.maintain", "core.upgrade", "supervisor.channels", "supervisor.channel", "health.history", "repair.history", "jobs.status"))
+OPERATIONS = frozenset(("snapshot", "tasks.read", "logs.read", "config.preview", "config.apply", "ha.action", "container.inspect", "container.images", "container.adopt", "container.action", "container.preview", "container.rebuild", "container.rollback", "disk.preview", "disk.clean", "network.status", "network.preview", "network.apply", "network.confirm", "official.versions", "repair.status", "repair.check", "repair.apply", "ssh.apply", "ssh.preview", "ssh.snapshot", "ssh.rollback", "ssh.confirm_disable", "ssh.purge_keys", "ota.status", "ota.check", "ota.install", "ota.url_install", "backups.list", "backups.create", "backups.restore", "backups.remove", "service.action", "host.power", "slots.status", "slots.switch", "diagnostics.read", "manager.credentials", "manager.listener", "metrics.token", "images.list", "images.preview", "images.clean", "journal.status", "journal.preview", "journal.clean", "mirrors.status", "mirrors.preview", "mirrors.apply", "pip.status", "pip.preview", "pip.apply", "pip.rollback", "auth.list", "auth.reset", "core.safe_restart", "store.list", "store.add", "store.remove", "recorder.status", "recorder.preview", "recorder.apply", "time.sync", "netcheck.run", "supervisor.recover", "disk.scan", "disk.prune", "recorder.maintain", "core.upgrade", "supervisor.channels", "supervisor.channel", "health.history", "repair.history", "jobs.status"))
 
 # Synchronous read-only operations of the browser broker contract.
 SYNC_OPERATIONS = frozenset(("snapshot", "logs.read", "container.inspect", "container.images", "config.preview", "container.preview", "disk.preview", "disk.scan", "ota.status", "ssh.preview", "backups.list", "diagnostics.read", "slots.status", "network.status", "network.preview", "network.confirm", "images.list", "images.preview", "journal.status", "journal.preview", "mirrors.status", "mirrors.preview", "pip.status", "pip.preview", "auth.list", "store.list", "recorder.status", "recorder.preview", "netcheck.run", "supervisor.channels", "health.history", "repair.history", "jobs.status"))
@@ -256,9 +256,12 @@ class Broker:
                 title = self.terminals.rename(session_id, owner, params.get("title"))
                 self.audit("terminal.rename", True)
                 result = {"title": title}
-            elif operation in {"manager.credentials", "manager.listener"}:
+            elif operation in {"manager.credentials", "manager.listener", "metrics.token"}:
                 result = await asyncio.wait_for(self.operations.dispatch(operation, params), 30)
-                self.audit(operation, result.get("ok") is True)
+                # Token verification runs on every public metrics poll; auditing it
+                # would fill the audit log with HA poller entries.
+                if not (operation == "metrics.token" and params.get("action") == "verify"):
+                    self.audit(operation, result.get("ok") is True)
             elif operation == "metrics":
                 result = self.metrics.snapshot()
             elif operation == "tasks.read":

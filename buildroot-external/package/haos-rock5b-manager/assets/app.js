@@ -40,6 +40,7 @@
     'official.versions', 'repair.status', 'repair.check', 'repair.apply',
     'images.list', 'images.preview', 'images.clean', 'journal.status', 'journal.preview', 'journal.clean',
     'mirrors.status', 'mirrors.preview', 'mirrors.apply', 'pip.status', 'pip.preview', 'pip.apply', 'pip.rollback', 'auth.list', 'auth.reset', 'core.safe_restart',
+    'metrics.token',
     'store.list', 'store.add', 'store.remove', 'recorder.status', 'recorder.preview', 'recorder.apply',
     'time.sync', 'netcheck.run', 'supervisor.recover', 'ssh.purge_keys',
     'disk.scan', 'supervisor.channels', 'health.history', 'repair.history', 'jobs.status',
@@ -72,7 +73,7 @@
     'ssh.confirm_disable': '确认停用 SSH', 'manager.credentials': '修改登录账号或密码', 'manager.listener': '修改监听端口', 'snapshot': '读取宿主快照',
     'health.history': '读取健康历史', 'repair.history': '读取修复历史', 'jobs.status': '读取后台任务', 'recorder.maintain': '整理历史数据库',
     'core.upgrade': '升级 Core 到指定版本', 'supervisor.channel': '切换 Supervisor 更新通道',
-    'demo.sshproof': '模拟新连接确认'
+    'demo.sshproof': '模拟新连接确认', 'metrics.token': '管理只读监控令牌'
   };
   const opLabel = (operation) => OP_LABELS[operation] || text(operation, '未提供操作');
   const validToken = (value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,100}$/.test(value);
@@ -1465,7 +1466,11 @@
     const all = p.trendOptions();
     const series = chosenTrendIds(p).map((id) => all.find((m) => m.id === id)).filter(Boolean);
     const legend = p.querySelector('.chart-legend');
-    if (legend) legend.replaceChildren(...series.map((m, idx) => {
+    if (legend) {
+      const legendSig = JSON.stringify(series.map((m) => m.id));
+      if (legend.dataset.sig !== legendSig) {
+        legend.dataset.sig = legendSig;
+        legend.replaceChildren(...series.map((m, idx) => {
       const b = button('', () => {
         S.trendSelection[p.trendStateKey] = series.length > 1 ? series.filter((s) => s.id !== m.id).map((s) => s.id) : [m.id];
         updateMultiTrend(p, true);
@@ -1473,7 +1478,9 @@
       b.append(node('span', `series-dot series-${idx % 12}`), node('span', '', trendMetricLabel(m)), node('span', 'muted mono', text(m.unit, '')));
       b.title = '点击切换该指标';
       return b;
-    }));
+      }));
+      }
+    }
     const graphic = p.querySelector('.trend-graphic'); const tableTarget = p.querySelector('.trend-table');
     const caption = p.querySelector('.chart-caption');
     const data = series.map((m) => ({ m, points: pointsForMetric(m) }));
@@ -1509,9 +1516,42 @@
     if (tableTarget && !tableTarget.contains(document.activeElement)) {
       const times = [...new Set(allTimes)].sort((a, b) => a - b).slice(-120);
       const byTime = data.map((s) => new Map(s.points.map((v) => [v.t, v])));
-      tableTarget.replaceChildren(table(['采样时间', ...series.map((m) => `${trendMetricLabel(m)}（${text(m.unit, '单位未提供')}）`)],
-        times.map((t) => [time(t), ...byTime.map((map, idx) => { const v = map.get(t); return v && v.value !== null ? number(v.value) : v?.reason || 'N/A'; })]),
-        '最近 120 个历史点；图表上限 15 分钟'));
+      const headers = ['采样时间', ...series.map((m) => `${trendMetricLabel(m)}（${text(m.unit, '单位未提供')}）`)];
+      const cellValue = (t, idx) => { const v = byTime[idx].get(t); return v && v.value !== null ? number(v.value) : v?.reason || 'N/A'; };
+      const existingTable = tableTarget.querySelector('table');
+      const tableSig = JSON.stringify(headers);
+      if (!existingTable || existingTable.dataset.series !== tableSig) {
+        const wrap = table(headers, [], '最近 120 个历史点；图表上限 15 分钟');
+        const body = wrap.querySelector('tbody');
+        times.forEach((t) => {
+          const tr = node('tr'); tr.dataset.t = String(t);
+          [time(t), ...series.map((m, idx) => cellValue(t, idx))].forEach((v, index) => {
+            const td = node('td'); td.dataset.label = headers[index] || ''; td.append(node('span', '', v)); tr.append(td);
+          });
+          body.append(tr);
+        });
+        tableTarget.replaceChildren(wrap);
+        const built = tableTarget.querySelector('table');
+        if (built) built.dataset.series = tableSig;
+      } else {
+        // Rows are keyed by immutable sample time; a rolling window only adds/removes edge rows,
+        // so in-place sync avoids rebuilding the table (and its scroll height) every poll.
+        const body = existingTable.querySelector('tbody');
+        const old = new Map();
+        body.querySelectorAll('tr[data-t]').forEach((tr) => old.set(tr.dataset.t, tr));
+        const frag = document.createDocumentFragment();
+        times.forEach((t) => {
+          const values = [time(t), ...series.map((m, idx) => cellValue(t, idx))];
+          let tr = old.get(String(t));
+          if (tr) { old.delete(String(t)); }
+          else {
+            tr = node('tr'); tr.dataset.t = String(t);
+            values.forEach((v, index) => { const td = node('td'); td.dataset.label = headers[index] || ''; td.append(node('span', '', v)); tr.append(td); });
+          }
+          frag.append(tr);
+        });
+        body.replaceChildren(frag);
+      }
     }
   }
 
@@ -2171,27 +2211,32 @@
       const result = {};
       if (configured.enabled !== true) result.enabled = true;
       if (lines.length) result.add_keys = lines;
-      const remove = [...removals].filter(([, entry]) => entry.control.checked && !entry.locked).map(([fingerprint]) => fingerprint).sort();
-      if (remove.length) result.remove_keys = remove;
-      if (enabled.value === 'true') {
-        const kept = new Set(list(snapshot.public_keys).map((key) => key.fingerprint));
-        remove.forEach((fingerprint) => kept.delete(fingerprint));
-        if (kept.size + lines.length === 0) throw new Error('请至少保留一把公钥。');
-      }
-      if (!Object.keys(result).length) throw new Error('请先生成、粘贴或选择要删除的公钥。');
+      if (!Object.keys(result).length) throw new Error('请先生成、粘贴或选择要添加的公钥。');
       return result;
+    }
+    function keyRemovable(key) {
+      return key.readonly === false && key.protected === false && key.verified === true;
+    }
+    async function deleteKey(fingerprint) {
+      if (busy || keyBusy || !authorized() || pending) return;
+      const keys = list(snapshot.public_keys);
+      const target = keys.find((key) => key.fingerprint === fingerprint);
+      if (!target || !keyRemovable(target)) return;
+      if (snapshot.configured?.enabled === true && keys.length <= 1) { formOut.replaceChildren(note('这是最后一把公钥；请先添加新公钥，应用后再删除。', 'warning')); return; }
+      if (!window.confirm(`确认删除公钥 ${text(target.comment) || fingerprint}？提交后可在待确认事务里撤销。`)) return;
+      await submitSshChanges({ remove_keys: [fingerprint] });
     }
     function renderKeys() {
       const keys = list(snapshot.public_keys);
-      const lockedFingerprints = new Set(keys.filter((key) => key.readonly !== false || key.protected !== false || key.verified !== true).map((key) => key.fingerprint));
+      const lockedFingerprints = new Set(keys.filter((key) => !keyRemovable(key)).map((key) => key.fingerprint));
       removals.clear();
-      keysView.replaceChildren(keys.length ? table(['公钥', '注释', '删除'], keys.map((key) => {
+      keysView.replaceChildren(keys.length ? table(['公钥', '注释', '操作'], keys.map((key) => {
         const fingerprint = text(key.fingerprint, '');
         const locked = !fingerprint || lockedFingerprints.has(fingerprint);
-        const control = input('checkbox'); control.checked = false; control.disabled = true;
+        const control = button('删除', () => deleteKey(fingerprint), 'small-button');
         control.setAttribute('aria-label', `删除公钥 ${fingerprint}`);
         if (!removals.has(fingerprint)) removals.set(fingerprint, { control, locked });
-        else { control.disabled = true; control.setAttribute('aria-label', `重复公钥 ${fingerprint}`); }
+        else control.disabled = true;
         return [append(node('div'), node('span', '', key.algorithm), node('p', 'mono', fingerprint)), key.comment || '—', locked ? node('span', 'muted', '—') : control];
       })) : empty('暂无公钥。'));
     }
@@ -2336,9 +2381,7 @@
       } catch (error) { if (live()) keyResult.replaceChildren(note(error.message, 'danger')); }
       finally { keyBusy = false; if (live()) sync(); }
     });
-    const apply = button('应用', async () => {
-      if (busy || keyBusy || !authorized() || pending) return;
-      let requested; try { requested = changes(); } catch (error) { formOut.replaceChildren(note(error.message, 'warning')); return; }
+    async function submitSshChanges(requested) {
       busy = true; sync(); clearCode();
       try {
         const preview = await request('ssh.preview', { changes: requested });
@@ -2357,6 +2400,11 @@
         await reloadSnapshot(true);
       } catch (error) { if (live()) formOut.replaceChildren(note(error.message || '应用未完成，请刷新状态。', 'warning')); }
       finally { busy = false; if (live()) sync(); }
+    }
+    const apply = button('应用', async () => {
+      if (busy || keyBusy || !authorized() || pending) return;
+      let requested; try { requested = changes(); } catch (error) { formOut.replaceChildren(note(error.message, 'warning')); return; }
+      await submitSshChanges(requested);
     }, 'primary', true);
     const refresh = button('刷新', reloadSnapshot, 'small-button', true);
     const purgeBlock = node('div'); purgeBlock.hidden = true;
@@ -2568,6 +2616,20 @@
   function renderMetricRows(body) {
     const labels = ['指标 / 设备', '值 / 单位', '状态 / 原因', '来源', '采样时间'];
     const metrics = hardwareSelectedMetrics();
+    const rowSig = JSON.stringify(metrics.map((m) => [m.id, m.device ?? '']));
+    // Same metric set: refresh only the changing cells; a full tbody rebuild resets
+    // hover/selection and shifts the table height on every 2s poll.
+    if (body.dataset.rowSig === rowSig) {
+      const trs = body.querySelectorAll('tr');
+      metrics.forEach((m, i) => {
+        const tr = trs[i]; if (!tr) return;
+        const reason = metricReason(m); const reading = metricReading(m);
+        const values = [null, `${reason ? 'N/A' : `${number(reading.value)}${reading.unit ? ` ${reading.unit}` : ''}`}`, reason || '有效采样', text(m.source, 'N/A · 来源未提供'), time(S.metrics.sample_time)];
+        tr.querySelectorAll('td').forEach((td, index) => { if (index && td.firstChild) td.firstChild.textContent = values[index]; });
+      });
+      return;
+    }
+    body.dataset.rowSig = rowSig;
     const rows = metrics.map((m) => {
       const reason = metricReason(m); const reading = metricReading(m); const row = node('tr');
       [append(node('div'), node('span', '', metricTitle(m)), node('span', 'mono', m.id), node('span', 'muted mono', text(m.device, '设备未提供'))), `${reason ? 'N/A' : `${number(reading.value)}${reading.unit ? ` ${reading.unit}` : ''}`}`, reason || '有效采样', text(m.source, 'N/A · 来源未提供'), time(S.metrics.sample_time)].forEach((v, index) => {
@@ -3685,6 +3747,9 @@
           banner.textContent = banner.hidden ? '' : `${value} · 离开此页会断开当前窗口，会话保留在后台`;
         },
       });
+      // One-shot deep link: only an explicit "进入容器 / 选择此终端目标" click
+      // pins the target; later plain visits attach the latest session again.
+      t.target = '';
     });
   }
 
@@ -3750,6 +3815,46 @@
     portPanel.append(portForm, note('监听范围固定为全部网卡和 IP（0.0.0.0 / ::）；修改端口后浏览器当前页面会断开，需使用新地址重新登录。'));
     if (!editable) portPanel.append(note(S.demo ? '隔离演示不修改真实监听端口。' : '当前管理器后端禁用了监听端口修改；请通过宿主命令行调整后重新访问。', S.demo ? '' : 'warning'));
     root.append(portPanel);
+
+    const tokenPanel = panel('只读监控令牌（HA Lovelace 数据源）');
+    const tokenOut = node('div');
+    const tokenView = node('p', 'mono result-code');
+    tokenView.hidden = true;
+    const tokenShow = button('读取令牌', async () => {
+      tokenShow.disabled = true; tokenOut.replaceChildren();
+      try {
+        const result = await api('/api/action', 'POST', { operation: 'metrics.token', params: { action: 'status' } });
+        const r = obj(result.result);
+        if (r.ok !== true) throw new Error(text(r.reason, '读取失败'));
+        const value = text(r.token, '');
+        tokenView.hidden = !value; tokenView.textContent = value || '尚未生成令牌。';
+      } catch (error) { tokenOut.replaceChildren(note(error.message, 'danger')); }
+      finally { tokenShow.disabled = false; }
+    }, 'small-button');
+    const tokenRotate = button('生成新令牌', () => {
+      if (!window.confirm('生成新令牌会使旧令牌立即失效，HA 侧需要更新地址。确认？')) return;
+      metricsTokenMutation('rotate');
+    }, 'small-button');
+    const tokenRevoke = button('撤销令牌', () => {
+      if (!window.confirm('撤销后 HA 将无法读取监控数据。确认？')) return;
+      metricsTokenMutation('revoke');
+    }, 'small-button', !editable);
+    async function metricsTokenMutation(action) {
+      tokenShow.disabled = tokenRotate.disabled = tokenRevoke.disabled = true; tokenOut.replaceChildren();
+      try {
+        const result = await api('/api/action', 'POST', { operation: 'metrics.token', params: { action } });
+        const r = obj(result.result);
+        if (r.ok !== true) throw new Error(text(r.reason, '操作未完成'));
+        const value = text(r.token, '');
+        tokenView.hidden = !value; tokenView.textContent = value || '令牌已撤销。';
+        tokenOut.replaceChildren(note(action === 'rotate' ? '新令牌已生成；旧令牌已失效。' : '令牌已撤销。'));
+      } catch (error) { tokenOut.replaceChildren(note(error.message, 'danger')); }
+      finally { tokenShow.disabled = tokenRevoke.disabled = false; tokenRotate.disabled = false; }
+    }
+    tokenPanel.append(
+      note('用该令牌构造只读地址：http://<板子IP>:<端口>/api/public/metrics?token=<令牌>，在 HA 的 configuration.yaml 用 rest + template 平台轮询生成传感器；仅提供 CPU / GPU / NPU / 温度 / 风扇 / 磁盘等只读指标，不能执行任何维护操作。'),
+      append(node('div', 'form-actions'), tokenShow, tokenRotate, tokenRevoke), tokenView, tokenOut);
+    root.append(tokenPanel);
 
     const audit = panel('操作审计'); const records = list(settings.audit || settings.audit_events);
     audit.append(records.length ? table(['时间', '对象 / 动作', '实际结果', '说明'], records.slice(0, 50).map((r) => [time(r.time || r.timestamp), `${text(r.target)} / ${opLabel(r.operation)}`, statusBadge(r.status), text(r.reason || r.message)])) : empty('N/A · 后端未提供审计。顶部任务仅是本次会话的响应记录，不冒充持久审计。'));

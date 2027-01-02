@@ -341,7 +341,7 @@ class TerminalSession:
 
 
 class TerminalManager:
-    MAX_SESSIONS = 2
+    MAX_SESSIONS = 5
     IDLE_SECONDS = 30 * 60
     REAP_INTERVAL = 30
 
@@ -369,7 +369,7 @@ class TerminalManager:
     async def ensure_capacity(self):
         await self.expire()
         if sum(1 for session in self.sessions.values() if not session.closed) >= self.MAX_SESSIONS:
-            raise TerminalRefused("limit", "终端会话数量已达上限（最多 2 个），请先关闭已有会话")
+            raise TerminalRefused("limit", "终端会话数量已达上限（最多 5 个），请先关闭已有会话")
 
     async def create(self, argv, owner, target, title=None):
         await self.ensure_capacity()
@@ -435,7 +435,7 @@ class Terminal:
 
     async def run(self, reader, writer):
         if Terminal.active >= TerminalManager.MAX_SESSIONS:
-            raise TerminalRefused("limit", "终端会话数量已达上限（最多 2 个），请先关闭已有会话")
+            raise TerminalRefused("limit", "终端会话数量已达上限（最多 5 个），请先关闭已有会话")
         Terminal.active += 1
         manager = TerminalManager()
         session = None

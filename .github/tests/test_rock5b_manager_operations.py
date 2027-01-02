@@ -129,6 +129,41 @@ class OperationTests(unittest.IsolatedAsyncioTestCase):
             "manager.credentials", {"current_password": "x", "username": "admin"})
         self.assertTrue(readonly["readonly"])
 
+    async def test_metrics_token_lifecycle_and_verification(self):
+        ops = Operations(self.base / "prod", fixture=False)
+        (self.base / "prod").mkdir()
+        token_path = self.base / "prod/metrics-token.json"
+        with patch("haos_manager.operations.os", types.SimpleNamespace(geteuid=lambda: 0)):
+            status = await ops.dispatch("metrics.token", {"action": "status"})
+            self.assertEqual(status, {"ok": True, "token": None})
+            rotated = await ops.dispatch("metrics.token", {"action": "rotate"})
+            self.assertTrue(rotated["ok"])
+            token = rotated["token"]
+            self.assertRegex(token, r"^[A-Za-z0-9_-]{43}$")
+            self.assertEqual(private_json(token_path).get("token"), token)
+            self.assertEqual(token_path.stat().st_mode & 0o777, 0o600)
+            verified = await ops.dispatch("metrics.token", {"action": "verify", "token": token})
+            self.assertEqual(verified, {"ok": True, "valid": True})
+            wrong = await ops.dispatch("metrics.token", {"action": "verify", "token": "bogus"})
+            self.assertEqual(wrong, {"ok": True, "valid": False})
+            again = await ops.dispatch("metrics.token", {"action": "status"})
+            self.assertEqual(again["token"], token)
+            fresh = await ops.dispatch("metrics.token", {"action": "rotate"})
+            self.assertNotEqual(fresh["token"], token)
+            stale = await ops.dispatch("metrics.token", {"action": "verify", "token": token})
+            self.assertEqual(stale, {"ok": True, "valid": False})
+            revoked = await ops.dispatch("metrics.token", {"action": "revoke"})
+            self.assertEqual(revoked, {"ok": True, "token": None})
+            missing = await ops.dispatch("metrics.token", {"action": "verify", "token": fresh["token"]})
+            self.assertEqual(missing, {"ok": True, "valid": False})
+            bad_action = await ops.dispatch("metrics.token", {"action": "nope"})
+            self.assertFalse(bad_action["ok"])
+        fixture_status = await Operations(self.base / "fixture", fixture=True).dispatch("metrics.token", {"action": "rotate"})
+        self.assertTrue(fixture_status["readonly"])
+        fixture_verify = await Operations(self.base / "fixture", fixture=True).dispatch(
+            "metrics.token", {"action": "verify", "token": "fixture-metrics-token"})
+        self.assertEqual(fixture_verify, {"ok": True, "valid": True})
+
     async def test_manager_listener_persists_port_and_schedules_restart(self):
         ops = Operations(self.base / "prod", fixture=False)
         (self.base / "web").mkdir()

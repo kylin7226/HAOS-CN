@@ -49,7 +49,13 @@ class WebAPI:
             host = self.request_origin(request)[len("http://"):]
         except (ValueError, AttributeError):
             host = ""
-        return CSP.format(ws=f" ws://{host}" if re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", host) else "")
+        ws = f" ws://{host}" if re.fullmatch(r"[A-Za-z0-9.\-:\[\]]+", host) else ""
+        csp = CSP.format(ws=ws)
+        if getattr(request, "path", "") == "/terminal":
+            # The standalone terminal page may be embedded by a LAN dashboard
+            # (e.g. a Home Assistant iframe card); every other page stays unf framed.
+            csp = csp.replace("frame-ancestors 'none'", "frame-ancestors 'self' http: https:")
+        return csp
 
     def request_origin(self, request):
         host = request.host
@@ -146,6 +152,16 @@ class WebAPI:
     async def metrics(self, request):
         from aiohttp import web
         self.session(request)
+        return web.json_response(await self.call("metrics"))
+
+    async def public_metrics(self, request):
+        from aiohttp import web
+        token = request.query.get("token")
+        if not isinstance(token, str) or not 1 <= len(token) <= 128:
+            raise ValueError("metrics token 无效")
+        check = await self.call("metrics.token", {"action": "verify", "token": token})
+        if not (isinstance(check, dict) and check.get("valid") is True):
+            raise ValueError("metrics token 无效")
         return web.json_response(await self.call("metrics"))
 
     async def action(self, request):
@@ -525,6 +541,7 @@ class WebAPI:
         app.router.add_post("/api/logout", self.logout)
         app.router.add_get("/api/state", self.state)
         app.router.add_get("/api/metrics", self.metrics)
+        app.router.add_get("/api/public/metrics", self.public_metrics)
         app.router.add_post("/api/action", self.action)
         app.router.add_get("/api/files/roots", self.file_roots)
         for name in ("list", "read", "save", "mkdir", "rename", "delete"):

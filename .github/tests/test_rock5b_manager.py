@@ -1765,6 +1765,15 @@ class DemoTests(unittest.TestCase):
         finally:
             client.close()
 
+    def test_public_metrics_requires_valid_token_and_serves_same_payload(self):
+        self.assertEqual(self.request("GET", "/api/public/metrics")[0], 403)
+        self.assertEqual(self.request("GET", "/api/public/metrics?token=wrong")[0], 403)
+        code, data = self.request("GET", "/api/public/metrics?token=fixture-metrics-token")
+        self.assertEqual(code, 200)
+        _, authed = self.request("GET", "/api/metrics")
+        self.assertEqual(set(data), set(authed))
+        self.assertEqual([m["id"] for m in data["metrics"]], [m["id"] for m in authed["metrics"]])
+
     def test_boundary_and_compact_trend_contract(self):
         self.assertEqual(self.request("GET", "/api/state", headers={"Host": "localhost:8765"})[0], 403)
         self.assertEqual(self.action("logs.read", {"source": "host"})[0], 200)

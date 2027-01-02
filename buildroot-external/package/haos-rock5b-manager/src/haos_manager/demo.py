@@ -151,6 +151,12 @@ def serve(port=8765, vendor=None):
                     self.respond(200, data)
                 elif path == "/api/metrics":
                     self.respond(200, _metrics_snapshot(scenario["name"]))
+                elif path == "/api/public/metrics":
+                    query = dict(pair.split("=", 1) for pair in urlsplit(self.path).query.split("&") if "=" in pair)
+                    if query.get("token") == "fixture-metrics-token":
+                        self.respond(200, _metrics_snapshot(scenario["name"]))
+                    else:
+                        self.respond(403, {"error": "metrics token 无效"})
                 elif path in ("/api/terminal", "/api/terminal/sessions", "/api/terminal/targets"):
                     self.respond(503, {"error": "演示不开放宿主 PTY；真实 PTY 已由隔离测试验证"})
                 elif path == "/api/files/roots":
