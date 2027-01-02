@@ -514,19 +514,34 @@ class MaintenanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue({"pip.status", "pip.preview", "pip.apply", "pip.rollback"} <= OPERATIONS)
         self.assertFalse({"pip.apply", "pip.rollback"} & SYNC_OPERATIONS)
         broker = Broker(self.base, os.geteuid(), self.ops, fixture=True)
-        self.ops.reconcile_core_pip = AsyncMock(side_effect=[RuntimeError("core restarting"), {"ok": True}])
-        with patch.object(Broker, "PIP_RECONCILE_START_DELAY", 0), patch.object(Broker, "PIP_RECONCILE_INTERVAL", 0.01):
+        calls = 0
+
+        async def reconcile():
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                raise RuntimeError("core restarting")
+            return {"ok": True}
+
+        self.ops.reconcile_core_pip = AsyncMock(side_effect=reconcile)
+        with patch.object(Broker, "PIP_RECONCILE_START_DELAY", 0), \
+                patch.object(Broker, "PIP_RECONCILE_INTERVAL", 0.01), \
+                patch("builtins.print") as printed:
             loop = asyncio.create_task(broker._core_pip_loop())
             try:
                 for _ in range(100):
-                    if self.ops.reconcile_core_pip.await_count >= 2:
+                    if self.ops.reconcile_core_pip.await_count >= 3:
                         break
                     await asyncio.sleep(0.01)
             finally:
                 loop.cancel()
                 await asyncio.gather(loop, return_exceptions=True)
-        self.assertGreaterEqual(self.ops.reconcile_core_pip.await_count, 2)
+        self.assertGreaterEqual(self.ops.reconcile_core_pip.await_count, 3)
         self.assertTrue(loop.cancelled())
+        failures = [call for call in printed.call_args_list
+                    if "Core pip 源自动对账失败：RuntimeError: core restarting" in str(call.args[0])]
+        self.assertEqual(len(failures), 1)
+        self.assertIs(failures[0].kwargs.get("file"), sys.stderr)
 
     async def test_health_sample_fixture_shape_and_tasks_budget(self):
         sample = await self.ops.health_sample({})

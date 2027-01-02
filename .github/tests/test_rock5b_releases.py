@@ -123,6 +123,26 @@ class ReleaseDetectionTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.resolve(requested="18.5")
 
+    def test_upstream_major_must_match_board_branch_target(self):
+        self.upstream["tag_name"] = "19.0"
+        with patch.object(resolver, "api", side_effect=[json.dumps(self.upstream),
+                                                       json.dumps({"sha": SHA}), ""]):
+            result = resolver.resolve("owner/repo", "19.0", 1, 19)
+        self.assertEqual(result["release_tag"], "rock5b-19.0-r1")
+        self.assertEqual(result["distribution_version"], "19.0.0.1")
+        for version in ("18.5", "20.0"):
+            self.upstream["tag_name"] = version
+            with self.subTest(version=version), patch.object(
+                    resolver, "api", side_effect=[json.dumps(self.upstream)]) as api:
+                with self.assertRaisesRegex(ValueError, "target major 19"):
+                    resolver.resolve("owner/repo", version, 1, 19)
+                api.assert_called_once()
+        with patch.object(resolver, "api") as api:
+            for invalid in (0, 65536, True, "019", 19.0):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    resolver.resolve("owner/repo", "19.0", 1, invalid)
+            api.assert_not_called()
+
     def test_api_errors_are_not_treated_as_missing_releases(self):
         for status in (403, 404, 429, 500):
             result = subprocess.CompletedProcess([], 1, stdout="", stderr=f"HTTP {status}")
@@ -221,6 +241,24 @@ class ReleaseDetectionTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(output.read_text(), "")
 
+    def test_board_upstream_major_is_literal_validated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = Path(tmp) / "meta"
+            for literal, expected in (("19", 19), ('"20"', 20)):
+                meta.write_text(f"ROCK5B_UPSTREAM_MAJOR={literal}\n")
+                self.assertEqual(resolver.read_upstream_major(meta), expected)
+            for text in ("BOARD_ID=rock5b\n", "ROCK5B_UPSTREAM_MAJOR=0\n",
+                         "ROCK5B_UPSTREAM_MAJOR=65536\n", "ROCK5B_UPSTREAM_MAJOR=019\n",
+                         "ROCK5B_UPSTREAM_MAJOR=19;touch x\n",
+                         "ROCK5B_UPSTREAM_MAJOR=19\nROCK5B_UPSTREAM_MAJOR=20\n"):
+                meta.write_text(text)
+                with self.subTest(text=text), self.assertRaises((ValueError, KeyError)):
+                    resolver.read_upstream_major(meta)
+
+    def test_repository_board_meta_targets_haos_19(self):
+        self.assertEqual(resolver.read_revision(resolver.BOARD_META), 1)
+        self.assertEqual(resolver.read_upstream_major(resolver.BOARD_META), 19)
+
     def test_main_outputs_and_failure_do_not_mark_a_build_complete(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
@@ -228,7 +266,7 @@ class ReleaseDetectionTests(unittest.TestCase):
             env = {"GITHUB_REPOSITORY": "owner/repo", "GITHUB_OUTPUT": str(output),
                    "GITHUB_STEP_SUMMARY": str(summary), "UPSTREAM_REF": ""}
             meta = Path(tmp) / "meta"
-            meta.write_text('BOARD_ID=rock5b\nROCK5B_REVISION="2" # literal\n')
+            meta.write_text('BOARD_ID=rock5b\nROCK5B_REVISION="2" # literal\nROCK5B_UPSTREAM_MAJOR="18"\n')
             result = {"upstream_ref": "18.5", "upstream_sha": SHA,
                       "release_tag": "rock5b-18.5-r2", "distribution_version": "18.5.0.2",
                       "revision": "2", "build": "true"}
@@ -236,7 +274,7 @@ class ReleaseDetectionTests(unittest.TestCase):
             with patch.dict(os.environ, env), patch.object(resolver.sys, "argv", argv), \
                     patch.object(resolver, "resolve", return_value=result) as resolve:
                 resolver.main()
-            resolve.assert_called_once_with("owner/repo", "", 2)
+            resolve.assert_called_once_with("owner/repo", "", 2, 18)
             self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()), result)
             self.assertIn("18.5", summary.read_text())
             output.write_text("")
@@ -352,6 +390,7 @@ class StableBuildTests(unittest.TestCase):
     def test_sync_pinned_kernel_and_uboot_without_overwriting_board_features(self):
         original = (ROOT / "buildroot-external/configs/rock5b_defconfig").read_text()
         cases = (
+            (original, 'VALUE="6.18.71"'),
             (original.replace('VALUE="6.18.71"', 'VALUE="6.18.59"'), 'VALUE="6.18.71"'),
             (original.replace('VALUE="6.18.71"', 'VALUE="6.18.72"'), 'VALUE="6.18.72"'),
         )
@@ -398,6 +437,9 @@ class StableBuildTests(unittest.TestCase):
         self.assertIn("target_commitish: ${{ env.OVERLAY_SHA }}", workflow)
         self.assertIn("if: needs.prepare.outputs.build == 'true'", workflow)
         self.assertIn("Upstream release tag moved", workflow)
+        self.assertIn("name: Report build timeout or failure", workflow)
+        self.assertIn("name: Report signing or publication failure", workflow)
+        self.assertEqual(workflow.count("if: cancelled() || failure()"), 2)
         scheduler = (ROOT / ".github/workflows/rock5b-stable-release.yml").read_text()
         self.assertIn("cron: '23 */6 * * *'", scheduler)
         self.assertIn("rock5b-image-build.yml@rock5b-19", scheduler)

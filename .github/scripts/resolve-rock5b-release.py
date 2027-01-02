@@ -8,15 +8,15 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from rock5b_versions import distribution_version, official_version, parse_revision, release_tag
+from rock5b_versions import MAX_COMPONENT, distribution_version, official_version, parse_revision, release_tag
 
 
 UPSTREAM = "home-assistant/operating-system"
 BOARD_META = Path(__file__).resolve().parents[2] / "buildroot-external/board/radxa/rock5b/meta"
 
 
-def read_revision(meta):
-    """Read a literal key/value, never execute board metadata as shell code."""
+def read_metadata(meta):
+    """Read literal key/value pairs, never execute board metadata as shell code."""
     values = {}
     for line in Path(meta).read_text().splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
@@ -28,7 +28,25 @@ def read_revision(meta):
         if len(fields) != 1:
             raise ValueError("Board metadata must contain literal key/value assignments")
         values[match[1]] = fields[0]
-    return parse_revision(values["ROCK5B_REVISION"])
+    return values
+
+
+def parse_upstream_major(value):
+    if isinstance(value, bool):
+        raise ValueError("Rock 5B target upstream major must be an integer in 1..65535")
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,4}", value):
+        value = int(value)
+    if type(value) is not int or not 1 <= value <= MAX_COMPONENT:
+        raise ValueError("Rock 5B target upstream major must be an integer in 1..65535")
+    return value
+
+
+def read_revision(meta):
+    return parse_revision(read_metadata(meta)["ROCK5B_REVISION"])
+
+
+def read_upstream_major(meta):
+    return parse_upstream_major(read_metadata(meta)["ROCK5B_UPSTREAM_MAJOR"])
 
 
 def publication_allowed(repository, upstream_ref, revision):
@@ -73,8 +91,10 @@ def api(path, *args):
     return result.stdout
 
 
-def resolve(repository, requested, revision):
+def resolve(repository, requested, revision, expected_major=None):
     revision = parse_revision(revision)
+    if expected_major is not None:
+        expected_major = parse_upstream_major(expected_major)
     if not isinstance(requested, str):
         raise ValueError("Requested upstream ref must be a string")
     if requested:
@@ -88,6 +108,9 @@ def resolve(repository, requested, revision):
     if (release.get("draft") is not False or release.get("prerelease") is not False
             or (requested and version != requested)):
         raise ValueError("Upstream release is not a published stable version")
+    if expected_major is not None and official_version(version)[0] != expected_major:
+        raise ValueError(
+            f"Official HAOS {version} does not match board target major {expected_major}.x")
     commit_data = json.loads(api(f"repos/{UPSTREAM}/commits/{version}"))
     commit = commit_data.get("sha") if isinstance(commit_data, dict) else None
     if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -111,8 +134,11 @@ def main():
             output.write(f"publish={str(allowed).lower()}\n")
         print("Versioned release is empty or absent" if allowed else "Keep the completed versioned release unchanged")
         return
-    revision = read_revision(args.board_meta)
-    result = resolve(os.environ["GITHUB_REPOSITORY"], os.environ.get("UPSTREAM_REF", ""), revision)
+    metadata = read_metadata(args.board_meta)
+    revision = parse_revision(metadata["ROCK5B_REVISION"])
+    expected_major = parse_upstream_major(metadata["ROCK5B_UPSTREAM_MAJOR"])
+    result = resolve(os.environ["GITHUB_REPOSITORY"], os.environ.get("UPSTREAM_REF", ""),
+                     revision, expected_major)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
         for key, value in result.items():
             output.write(f"{key}={value}\n")

@@ -5,9 +5,10 @@
 [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)。
 
 - 2027-01-02 起 stable 线切到新分支 `rock5b-19`：以官方 HAOS `19.0` 为上游基线、内核
-  保持已验证的 `6.18.71`、`ROCK5B_REVISION=1`、`ROCK5B_OTA_MIN_VERSION=19.0`；每个新
-  官方版本都从 `r1` 重新起号。该分支的 19.0 正式版 CI 构建与板端验收尚待完成，以下
-  dev 与 18.5 实机记录仍是既往验证依据，构建与发布结果以对应 CI 为准。
+  保持已验证的 `6.18.71`、`ROCK5B_REVISION=1`、`ROCK5B_OTA_MIN_VERSION=19.0`、
+  `ROCK5B_UPSTREAM_MAJOR=19`；每个新官方版本都从 `r1` 重新起号。该分支的 19.0 正式版
+  CI 构建与板端验收尚待完成，以下 dev 与 18.5 实机记录仍是既往验证依据，构建与发布结果
+  以对应 CI 为准。
 
 - 本文件最后核对：2027-01-01，实机为 `rock5b-dev-19` 分支的 19.1 dev 镜像
   `19.1.dev530461001220001`（A 槽，提交 `7857389`，CI `53046100122`，2027-01-01
@@ -78,7 +79,7 @@
 ## 先读什么
 
 1. [Rock 5B 移植说明](buildroot-external/board/radxa/rock5b/README.md)：板级文件、软件栈、
-   构建、发布、维护流程、验证状态。
+   构建、发布、维护流程、19.x stable 发布检查清单、验证状态。
 2. [内核补丁说明](buildroot-external/board/radxa/rock5b/patches/linux/README)：补丁系列的
    来源、更新方法、配置取舍。
 3. `.github/workflows/rock5b-kernel-verify.yml` 和 `rock5b-image-build.yml`：实际构建逻辑，
@@ -86,10 +87,11 @@
 
 ## 项目是什么
 
-本仓库是 HAOS-CN（Home Assistant OS 极速版）的 fork，目标是把 Home Assistant OS 移植到
-Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operating-system 的对应标签，
-再把本仓库的 `buildroot-external/` 覆盖上去，所以本仓库里只有叠加层，没有 Buildroot、
-`scripts/`、`ota/` 等官方文件。
+本仓库按独立 Rock 5B 发行版维护，目标是把 Home Assistant OS 移植到 Radxa Rock 5B
+（RK3588）。不向上游 HAOS-CN 或 home-assistant/operating-system 提交补丁或 PR；上游仓库
+只作为构建基线来源：CI 会克隆官方 home-assistant/operating-system 的对应标签，再把本仓库
+的 `buildroot-external/` 覆盖上去，所以本仓库里只有叠加层，没有 Buildroot、`scripts/`、
+`ota/` 等官方文件。
 
 ## 分支的修改目标
 
@@ -119,8 +121,7 @@ Radxa Rock 5B（RK3588）。构建时 CI 会克隆官方 home-assistant/operatin
   设备树节点、NPU 的设备树节点），直接使用，不再自己写补丁。
 - **改动放在规定的位置。** 板级文件放在 `buildroot-external/board/radxa/rock5b/`，
   构建配置放在 `buildroot-external/configs/rock5b_defconfig`，软件包放在
-  `buildroot-external/package/<名称>/`，CI 放在 `.github/`。上游 HAOS-CN 的机型适配
-  提交规范也是这样要求的。
+  `buildroot-external/package/<名称>/`，CI 放在 `.github/`。
 - **每次发布的镜像都要能追溯到来源。** 镜像对应的确切提交、上游版本和签名证书要
   记录在构建说明中（历史/版本化发布为 `build-info.txt`，滚动渠道为
   `build-info.<run_id>.<attempt>.txt`）。
@@ -261,7 +262,7 @@ Rock 5B 的镜像实际由 `rock5b-image-build.yml` 构建，不经过 `Builder.
 | 分支 `rock5b-dev-19` | 19.x dev 通道镜像 | 上游 `dev` 基线的日常开发与板端验证 |
 | 分支 `rock5b-manager` | r3 修订、管理器外挂与专用打包 workflow `rock5b-manager-build` | dev 通道镜像打包与管理器验证 |
 | 分支 `dev` | 上游 HAOS-CN 的内容，加上 `rock5b-stable-release.yml` | 仓库默认分支，只为了让定时任务能运行 |
-| 远程 `origin` | `https://github.com/kylin7226/HAOS-CN` | 可写 fork，**推送到这里** |
+| 远程 `origin` | `https://github.com/kylin7226/HAOS-CN` | 唯一推送目标，**推送到这里** |
 
 说明：
 
@@ -272,8 +273,8 @@ Rock 5B 的镜像实际由 `rock5b-image-build.yml` 构建，不经过 `Builder.
 ## 必须遵守的规则
 
 1. **提交和推送需要用户明确授权。** 未授权时只修改工作区，并在汇报中说明。用户同意提交后，
-   提交和推送到 `origin`（可写 fork）在同一步完成，不要只提交再询问是否推送。
-2. **只推送到 `origin` 指向的 fork**，不强制推送，不删除 Release 或分支，
+   提交和推送到 `origin`（唯一推送目标）在同一步完成，不要只提交再询问是否推送。
+2. **只推送到 `origin` 指向的仓库**，不强制推送，不删除 Release 或分支，
    除非用户明确要求。
 3. **RAUC 签名私钥不能重新生成，不能提交到仓库，不能输出到聊天或日志。** 证书和私钥
    存放在仓库之外，CI 通过仓库 Secret `RAUC_CERTIFICATE`、`RAUC_PRIVATE_KEY` 获取。
@@ -388,6 +389,12 @@ python3 -m unittest discover -s .github/tests -v
 - **stable 构建按官方基线和自有修订号去重。** `rock5b-<官方版本>-r<修订号>` 已包含
   镜像、签名包、构建信息、校验清单及 `rock5b-ota.json` 五个资产时，定时任务直接跳过。
   同基线修正需在板级 `meta` 递增 `ROCK5B_REVISION`；旧 Release 和资产保持不动。
+  稳定线的上游主版本由 `ROCK5B_UPSTREAM_MAJOR` 守卫，解析到其他主版本会拒绝构建。
+- **同步上游版本时不能无条件覆盖板级内核版本。** stable 构建的
+  `sync-rock5b-upstream.py` 只同步 U-Boot 版号；内核只在同系列且上游更高时升级，
+  上游更低或相等时保留板级已固定的 `6.18.71`，跨系列直接报错。此前无条件跟随上游会把
+  内核降级（19.0 的 `green_defconfig` 为 6.18.70，板级为 6.18.71）；发布前还要确认
+  `rock5b_defconfig` 与 `rock5b-kernel-verify.yml` 的内核版本一致。
 - **只编译单个模块时，它依赖的模块不会被一起编译。** 内核树内模块（如 `panthor.ko`）
   依赖的 `gpu_sched`、`drm_gpuvm`、`drm_shmem_helper` 在 Linux 6.18 中也是模块。用
   `make <路径>/<名称>.ko` 单独编译时这些依赖模块不会生成，链接阶段报一串符号未定义，

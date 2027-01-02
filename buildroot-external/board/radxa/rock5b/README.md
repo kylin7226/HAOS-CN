@@ -8,7 +8,8 @@
 Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里维护。
 
 > **19.0 stable 状态**：`rock5b-19` 分支以官方 `19.0`（`05a7eff`）为基线、内核
-> `6.18.71`、`ROCK5B_REVISION=1`、`ROCK5B_OTA_MIN_VERSION=19.0`，含宿主管理器。
+> `6.18.71`、`ROCK5B_REVISION=1`、`ROCK5B_OTA_MIN_VERSION=19.0`、
+> `ROCK5B_UPSTREAM_MAJOR=19`，含宿主管理器。
 > 正式版 CI 构建、签名发布和板端验收尚待完成；18.5 设备因 OTA 主版本门控不能直接
 > 自动升级到 19.x，需刷机或经管理器 URL OTA 手动安装。
 >
@@ -40,7 +41,7 @@ Buildroot 子模块、上游软件包）全部来自官方仓库，不在这里�
 
 | 文件 | 作用 |
 |------|------|
-| `meta` | 板级元数据、`ROCK5B_REVISION` 发行修订号和 `ROCK5B_OTA_MIN_VERSION` 最低升级版本；板名 `rock5b`，Supervisor 机型仍为 `qemuarm-64` / `aarch64` |
+| `meta` | 板级元数据、`ROCK5B_REVISION` 发行修订号、`ROCK5B_OTA_MIN_VERSION` 最低升级版本和 `ROCK5B_UPSTREAM_MAJOR` 稳定线上游主版本守卫；板名 `rock5b`，Supervisor 机型仍为 `qemuarm-64` / `aarch64` |
 | `kernel.config` | 内核配置片段，与官方基础配置合并。包含存储、网络、电源管理芯片（SPI 接口）、HDMI、USB-C、IOMMU、MPP/RGA、Mali Valhall kbase、Android binder、风扇、NPU 依赖等选项 |
 | `patches/linux/` | 原样保留上游 ysp 的 `rk3588-fwport-0001..0109`，追加 `rock5b-0001`（ASoC 日志限速）、`0002`（RGA 1.3.13 定向回移）、`0003`（VEPU2 JPEG 后端）、`0004`（RGA2 DMA32 预检）和 `0005`（ELD 提示限速），见 [patches/linux/README](patches/linux/README) |
 | `patches/ffmpeg-rockchip/` | 固定 FFmpeg 源码的编码异步帧/导入 buffer 生命周期修复，以及解码 EOS/drain、背压与 flush/close 清理修复 |
@@ -943,12 +944,36 @@ cd /mnt/data && curl -sf -m 60 -O http://<电脑IP>:8765/<文件名>
 
 ### 跟进官方 HAOS 版本
 
-- stable 通道会自动跟进官方最新正式版，无需操作；想指定版本时，在提交信息中写
+- stable 通道会自动跟进官方最新正式版，无需操作；解析器要求官方版本主版本与板级
+  `ROCK5B_UPSTREAM_MAJOR`（当前 `19`）一致，否则拒绝构建。想指定版本时，在提交信息中写
   `[release:stable] [upstream:N.N[.N]]`。
 - dev 通道基于固定版本：需要跟进时，修改 `rock5b-image-build.yml` 中 dev 通道的
   默认上游版本，修改 `rock5b_defconfig` 中的内核和 U-Boot 版本使其与官方对应版本
   一致，并同步 `rock5b-kernel-verify.yml` 中的 `KVER`。
 - 官方换了内核大版本时，需要先移植补丁系列（见上一小节）。
+
+### 19.x stable 发布检查清单
+
+1. **分支与元数据**：确认在 `rock5b-19` 分支，`meta` 中 `ROCK5B_REVISION` 为新官方基线
+   的 `1`（同基线修正才递增）、`ROCK5B_OTA_MIN_VERSION=19.0`、
+   `ROCK5B_UPSTREAM_MAJOR=19`；跨主版本（如 20.x）不能复用本分支。
+2. **上游基线**：官方 Release 已发布且不是 draft/prerelease；`rock5b_defconfig` 与
+   `rock5b-kernel-verify.yml` 的内核版本一致，补丁能应用到该系列内核。
+3. **本地回归**：运行 `python3 -m unittest discover -s .github/tests -v`，并检查
+   workflow YAML 语法和脚本差异；本地通过不能替代完整构建和实机验证。
+4. **触发 stable full**：确认仓库 Secret `RAUC_CERTIFICATE`、`RAUC_PRIVATE_KEY` 存在，
+   再经 `rock5b-stable-release` 定时任务或手动 `workflow_dispatch`（`channel=stable`、
+   `stage=full`、`upstream_ref=<官方标签>`）触发；完整构建需要数小时，执行前先确认。
+5. **核对构建与发布**：构建成功后确认版本化 Release `rock5b-<上游版本>-r<修订号>`、
+   滚动 `rock5b-stable` 与历史标签均已生成；五个资产（`.img.xz`、`.raucb`、
+   `SHA256SUMS.rock5b`、`build-info.txt`、`rock5b-ota.json`）齐全且校验通过。
+6. **核对元数据**：`build-info.txt` 记录的 overlay 提交、上游基线、内核 `6.18.71`、
+   U-Boot 版本和证书指纹正确；`rock5b-ota.json` 的版本、基线、最低升级版本和 bundle
+   哈希与资产一致；版本化 Release 非 prerelease，历史/滚动资产未被覆盖。
+7. **实机验收**：18.5 设备需刷机或经管理器 URL OTA 手动升级到 19.x（OTA 主版本门控会
+   阻止自动跨版本升级）；检查 A/B 槽启动、mark-good、回滚、网络、媒体/NPU/GPU、风扇、
+   Core/Supervisor 与管理器，然后更新 README/AGENTS 的验证状态。未实测的内容不要写成
+   已验证。
 
 ### 升级软件包版本
 
@@ -967,6 +992,9 @@ cd /mnt/data && curl -sf -m 60 -O http://<电脑IP>:8765/<文件名>
 
 ### 已由 CI 验证
 
+- **19.0 stable r1 待验证**：`rock5b-19` 分支的 `rock5b-19.0-r1`（`19.0.0.1`）尚未由
+  CI 完成构建、签名与发布，也未在实机验收；完成前不要将其视为已验证版本。构建与验收
+  状态以对应 CI 运行和后续实机记录为准。
 - 既有 `92c40b4` 的 kernel 运行 `47966602586` 和 full 运行 `47966602564` 均成功，
   验证了 109 个上游补丁及当时的 ASoC 补丁，编译了内核、设备树及全部模块；
   完整镜像包含 `rknpu.ko` 和 `panthor.ko`，此前单模块编译的 Panthor 链接问题已修复。

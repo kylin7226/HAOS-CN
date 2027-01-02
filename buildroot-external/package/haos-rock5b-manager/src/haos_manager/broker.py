@@ -5,6 +5,7 @@ from pathlib import Path
 import pwd
 import secrets
 import stat
+import sys
 import time
 
 from .auth import Throttle, private_json, verify_password
@@ -332,14 +333,19 @@ class Broker:
         if not callable(reconcile):
             return
         await asyncio.sleep(self.PIP_RECONCILE_START_DELAY)
+        last_failure = None
         while True:
             try:
                 async with asyncio.timeout(self.PIP_RECONCILE_TIMEOUT):
                     await reconcile()
+                last_failure = None
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                failure = f"{type(exc).__name__}: {exc}"
+                if failure != last_failure:
+                    print(f"Core pip 源自动对账失败：{failure}", file=sys.stderr, flush=True)
+                    last_failure = failure
             await asyncio.sleep(self.PIP_RECONCILE_INTERVAL)
 
     async def start(self, path):

@@ -637,6 +637,11 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      - name: Report build timeout or failure
+        if: cancelled() || failure()
+        run: |
+          echo "::warning title=Rock 5B build interrupted::${CHANNEL:-unknown} ${UPSTREAM_REF:-unknown} (${STAGE:-unknown}) did not complete; inspect this run and the rock5b-image-logs artifact."
+
   sign-and-publish:
     needs: [prepare, build]
     if: needs.prepare.outputs.build == 'true' && needs.prepare.outputs.stage == 'full'
@@ -799,3 +804,8 @@ jobs:
             ${{ env.CHANNEL == 'stable' && format('{0}/rock5b-ota.json', env.IMAGES) || '' }}
           retention-days: 7
           if-no-files-found: error
+
+      - name: Report signing or publication failure
+        if: cancelled() || failure()
+        run: |
+          echo "::warning title=Rock 5B release interrupted::Signing or publication for ${CHANNEL:-unknown} ${UPSTREAM_REF:-unknown} did not complete; inspect this run before retrying."
