@@ -17,12 +17,12 @@ permissions:
 jobs:
   release:
     if: github.repository == 'kylin7226/HAOS-CN'
-    uses: kylin7226/HAOS-CN/.github/workflows/rock5b-image-build.yml@rock5b-port
+    uses: kylin7226/HAOS-CN/.github/workflows/rock5b-image-build.yml@rock5b-19
     with:
       channel: stable
       stage: full
       upstream_ref: ${{ inputs.upstream_ref || '' }}
-      overlay_ref: rock5b-port
+      overlay_ref: rock5b-19
     secrets:
       RAUC_CERTIFICATE: ${{ secrets.RAUC_CERTIFICATE }}
       RAUC_PRIVATE_KEY: ${{ secrets.RAUC_PRIVATE_KEY }}
